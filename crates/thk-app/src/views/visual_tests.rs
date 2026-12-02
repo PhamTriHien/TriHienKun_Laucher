@@ -5644,3 +5644,309 @@ fn virtual_port_host_and_join_ui_and_copy_regression() {
         });
     }
 }
+
+#[test]
+fn auto_update_banner_renders_states_without_overflow_and_dismisses_cleanly() {
+    use crate::updater::{UpdateReleaseInfo, VerifiedUpdate};
+
+    let _render_guard = VISUAL_RENDER_LOCK.lock().expect("visual renderer lock");
+    with_isolated_app(Language::Vi, |app| {
+        app.settings.setup_completed = true;
+        app.updater.available = Some(UpdateReleaseInfo {
+            version: "1.9.9".into(),
+            tag_name: "v1.9.9".into(),
+            html_url: "https://github.com/PhamTriHien/TriHienKun_Laucher".into(),
+            release_notes: String::new(),
+            asset_name: "trihienkun-laucher-windows-x64.exe".into(),
+            asset_url: "https://example.invalid/app.exe".into(),
+            asset_size: 12_500_000,
+            sha256: Some("a".repeat(64)),
+            sha256sums_url: None,
+        });
+
+        // 1. Available state
+        let h_avail = harness(1080.0, 720.0, |ui| {
+            crate::views::render_root_ui(app, ui, None);
+        });
+        assert!(h_avail.query_by_label("Có phiên bản mới v1.9.9").is_some());
+        let dl_btn_rect = h_avail
+            .get_by_role_and_label(egui::Role::Button, "Tải cập nhật")
+            .rect();
+        assert!(
+            dl_btn_rect.right() <= 1080.5 && dl_btn_rect.left() >= 0.0,
+            "update banner button overflows desktop: {dl_btn_rect:?}"
+        );
+        drop(h_avail);
+
+        // 2. Downloading state
+        app.updater.downloading = true;
+        let cancel_lbl = app.i18n.t("common.cancel").to_string();
+        let h_dl = harness(393.0, 852.0, |ui| {
+            crate::views::render_root_ui(app, ui, None);
+        });
+        assert!(h_dl
+            .query_by_label("Đang tải bản cập nhật v1.9.9... (0%)")
+            .is_some());
+        let cancel_rect = h_dl
+            .get_by_role_and_label(egui::Role::Button, &cancel_lbl)
+            .rect();
+        assert!(
+            cancel_rect.right() <= 393.5 && cancel_rect.left() >= 0.0,
+            "downloading update banner overflows portrait 393pt: {cancel_rect:?}"
+        );
+        drop(h_dl);
+
+        // 3. Ready countdown state + dismiss
+        app.updater.downloading = false;
+        app.updater.downloaded_file = Some(VerifiedUpdate::for_test(
+            app.paths.cache_dir.join("updates/test.exe"),
+            "a".repeat(64),
+        ));
+        app.updater.auto_apply_deadline =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
+
+        let mut h_ready = harness(1080.0, 720.0, |ui| {
+            crate::views::render_root_ui(app, ui, None);
+        });
+        let now_btn = h_ready
+            .get_by_role_and_label(egui::Role::Button, "Cập nhật ngay")
+            .rect();
+        assert!(now_btn.right() <= 1080.5);
+        let later_pos = h_ready
+            .get_by_role_and_label(egui::Role::Button, "Để sau")
+            .rect()
+            .center();
+        h_ready
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(later_pos));
+        h_ready.run_steps(2);
+        h_ready.input_mut().events.push(egui::Event::PointerButton {
+            pos: later_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h_ready.run_steps(2);
+        h_ready.input_mut().events.push(egui::Event::PointerButton {
+            pos: later_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h_ready.run_steps(2);
+        assert!(
+            h_ready
+                .query_by_role_and_label(egui::Role::Button, "Cập nhật ngay")
+                .is_none(),
+            "banner must hide after clicking Later"
+        );
+        drop(h_ready);
+        assert_eq!(
+            app.updater.banner_dismissed_version.as_deref(),
+            Some("1.9.9")
+        );
+        assert!(app.updater.auto_apply_deadline.is_none());
+    });
+}
+
+#[test]
+fn settings_modal_toggles_auto_download_and_auto_apply_and_persists() {
+    let _render_guard = VISUAL_RENDER_LOCK.lock().expect("visual renderer lock");
+    with_isolated_app(Language::Vi, |app| {
+        app.settings.setup_completed = true;
+        app.show_settings_modal = true;
+        assert!(app.settings.auto_download_updates);
+        assert!(app.settings.auto_apply_updates);
+
+        let mut h = Harness::builder()
+            .with_size(vec2(980.0, 760.0))
+            .with_pixels_per_point(1.0)
+            .with_theme(egui::Theme::Light)
+            .with_os(egui::os::OperatingSystem::Windows)
+            .with_accessibility_check(false)
+            .with_context_setup(|ctx| {
+                crate::theme::install_unicode_fonts(ctx);
+                crate::theme::apply_theme(ctx, ThemeMode::Light, AccentPreset::Emerald);
+            })
+            .build_ui(|ui| {
+                crate::views::render_root_ui(app, ui, None);
+            });
+        h.input_mut().time = Some(1.0);
+        h.run_steps(3);
+
+        let scroll_rect = Rect::from_min_size(pos2(160.0, 120.0), vec2(620.0, 520.0));
+        ensure_button_scrolled_into_view(&mut h, "Kiểm tra bản cập nhật mới", scroll_rect);
+
+        assert!(
+            h.query_by_label("Tự động cài & khởi động lại khi rảnh")
+                .is_some(),
+            "auto-apply checkbox must render"
+        );
+        let auto_dl_node = h
+            .query_by_label("Tự động tải khi có bản mới")
+            .expect("auto-download checkbox must render");
+        assert!(auto_dl_node.rect().right() <= 980.5);
+        let dl_center = auto_dl_node.rect().center();
+        h.input_mut()
+            .events
+            .push(egui::Event::PointerMoved(dl_center));
+        h.run_steps(2);
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: dl_center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(2);
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: dl_center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(2);
+        drop(h);
+
+        assert!(!app.settings.auto_download_updates);
+        let reloaded = app.db.load_settings().unwrap();
+        assert!(!reloaded.auto_download_updates);
+        assert!(reloaded.auto_apply_updates);
+    });
+}
+
+#[test]
+fn mod_sync_modal_renders_host_and_client_tabs_without_overflow_across_locales_and_widths() {
+    use crate::state::ModSyncUiTab;
+    use thk_core::models::{GameProfile, LoaderType};
+    use thk_network::{
+        encode_mod_sync_key, generate_auth_token, ModSyncClientProgress, ModSyncHostInfo,
+        ModSyncHostStatus, ModSyncKeyPayload, ModSyncTransportKind, MOD_SYNC_KEY_VERSION,
+    };
+
+    let _render_guard = VISUAL_RENDER_LOCK.lock().expect("visual renderer lock");
+    for locale in [Language::Vi, Language::En] {
+        with_isolated_app(locale, |app| {
+            app.settings.setup_completed = true;
+            let pid = "prof-sync-ui".to_string();
+            let inst_dir = app.paths.instances_dir.join("sync-ui-prof");
+            std::fs::create_dir_all(inst_dir.join("mods")).unwrap();
+            let prof = GameProfile {
+                id: pid.clone(),
+                name: "Sync Pack".into(),
+                game_version: "1.21.1".into(),
+                loader: LoaderType::Fabric,
+                loader_version: Some("0.16.5".into()),
+                instance_path: inst_dir,
+                is_custom_path: false,
+                ram_mb: 4096,
+                java_path: None,
+                jvm_args: String::new(),
+                auto_perf_mods: false,
+                icon_url: None,
+                window_width: None,
+                window_height: None,
+                fullscreen: false,
+                total_play_seconds: 0,
+                session_count: 0,
+                crash_count: 0,
+                last_played_at: None,
+                created_at: 0,
+            };
+            app.db.upsert_profile(&prof).unwrap();
+            app.home.profiles = vec![prof];
+            app.home.selected_profile_id = Some(pid.clone());
+
+            let sync_key = encode_mod_sync_key(&ModSyncKeyPayload {
+                v: MOD_SYNC_KEY_VERSION,
+                sync_id: "sync-ui-1".into(),
+                label: "Sync Pack".into(),
+                game_version: "1.21.1".into(),
+                loader: "fabric".into(),
+                loader_version: Some("0.16.5".into()),
+                p2p_addr: None,
+                lan_addrs: vec!["192.168.1.50:25999".into()],
+                username: "thk_sync".into(),
+                token: generate_auth_token(),
+            })
+            .unwrap();
+
+            let host_key = format!("profile:{pid}");
+            app.mod_sync.host_statuses.insert(
+                host_key.clone(),
+                ModSyncHostStatus::Running(Box::new(ModSyncHostInfo {
+                    sync_id: "sync-ui-1".into(),
+                    source_name: "Sync Pack".into(),
+                    game_version: "1.21.1".into(),
+                    loader: "fabric".into(),
+                    loader_version: Some("0.16.5".into()),
+                    sync_key: sync_key.clone(),
+                    ftp_port: 25999,
+                    lan_addrs: vec!["192.168.1.50:25999".into()],
+                    node_id: "node-abc".into(),
+                    relay_connected: true,
+                    mod_count: 42,
+                    total_bytes: 98_500_000,
+                    active_transfers: 2,
+                    send_bytes_per_sec: 4_200_000,
+                    total_bytes_sent: 12_000_000,
+                })),
+            );
+            app.mod_sync.client_key_inputs.insert(pid.clone(), sync_key);
+            app.mod_sync.client_syncing_profile_id = Some(pid.clone());
+            app.mod_sync.client_progress = Some(ModSyncClientProgress {
+                phase: "downloading".into(),
+                message: "Syncing sodium-0.6.5.jar".into(),
+                transport: ModSyncTransportKind::DirectLan,
+                completed_files: 12,
+                total_files: 42,
+                downloaded_bytes: 32_000_000,
+                total_bytes: 98_500_000,
+                bytes_per_sec: 8_400_000,
+                active_connections: 4,
+                target_connections: 6,
+                chunk_size_bytes: 128 * 1024,
+                rtt_ms: 4,
+                percent: 32.5,
+            });
+
+            for (w, h) in [(1080.0, 720.0), (393.0, 852.0)] {
+                app.open_mod_sync_modal_for_profile(pid.clone(), ModSyncUiTab::Host);
+                let h_host = harness(w, h, |ui| {
+                    crate::views::render_root_ui(app, ui, None);
+                });
+                let copy_lbl = if locale == Language::Vi {
+                    "Sao chép Key"
+                } else {
+                    "Copy Key"
+                };
+                let copy_rect = h_host
+                    .get_by_role_and_label(egui::Role::Button, copy_lbl)
+                    .rect();
+                assert!(
+                    copy_rect.right() <= w + 0.5 && copy_rect.left() >= 0.0,
+                    "host modal button overflows {w}x{h}: {copy_rect:?}"
+                );
+                drop(h_host);
+
+                app.mod_sync.active_tab = ModSyncUiTab::Client;
+                let h_client = harness(w, h, |ui| {
+                    crate::views::render_root_ui(app, ui, None);
+                });
+                let cancel_lbl = if locale == Language::Vi {
+                    "Hủy đồng bộ"
+                } else {
+                    "Cancel Sync"
+                };
+                let cancel_rect = h_client
+                    .get_by_role_and_label(egui::Role::Button, cancel_lbl)
+                    .rect();
+                assert!(
+                    cancel_rect.right() <= w + 0.5 && cancel_rect.left() >= 0.0,
+                    "client modal button overflows {w}x{h}: {cancel_rect:?}"
+                );
+                drop(h_client);
+            }
+        });
+    }
+}

@@ -1181,7 +1181,70 @@ fn render_tab_content(
                 app.search_inline_profile_content(kind);
             }
         }
+        if kind == ContentKind::Mod
+            && secondary_icon_button(
+                ui,
+                VectorIcon::Upload,
+                app.i18n.tr("Đồng bộ Mod FTP", "FTP Mod Sync"),
+            )
+            .clicked()
+        {
+            app.click_sfx();
+            let has_client = app
+                .mod_sync
+                .client_key_inputs
+                .get(&profile.id)
+                .is_some_and(|k| !k.trim().is_empty());
+            let tab = if has_client {
+                crate::state::ModSyncUiTab::Client
+            } else {
+                crate::state::ModSyncUiTab::Host
+            };
+            app.open_mod_sync_modal_for_profile(profile.id.clone(), tab);
+        }
     });
+
+    if kind == ContentKind::Mod {
+        let host_key = format!("profile:{}", profile.id);
+        let host_running = matches!(
+            app.mod_sync.host_statuses.get(&host_key),
+            Some(thk_network::ModSyncHostStatus::Running(_))
+        );
+        let client_linked = app
+            .mod_sync
+            .client_key_inputs
+            .get(&profile.id)
+            .is_some_and(|k| !k.trim().is_empty());
+        let is_syncing_this =
+            app.mod_sync.client_syncing_profile_id.as_deref() == Some(profile.id.as_str());
+        if host_running || client_linked || is_syncing_this {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if host_running {
+                    badge(
+                        ui,
+                        app.i18n.tr("Đang chia sẻ Mod FTP", "Sharing Mods via FTP"),
+                        ACCENT_EMERALD,
+                    );
+                }
+                if is_syncing_this {
+                    badge(
+                        ui,
+                        app.i18n
+                            .tr("Đang đồng bộ Mod FTP...", "Syncing Mods via FTP..."),
+                        ACCENT_CYAN,
+                    );
+                } else if client_linked {
+                    badge(
+                        ui,
+                        app.i18n
+                            .tr("Đã liên kết đồng bộ FTP", "FTP Mod Sync Linked"),
+                        ACCENT_BLUE,
+                    );
+                }
+            });
+        }
+    }
 
     ui.add_space(8.0);
 

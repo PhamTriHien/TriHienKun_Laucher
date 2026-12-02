@@ -157,6 +157,7 @@ pub async fn download_verified_update<F>(
     downloader: &DownloadManager,
     release: &UpdateReleaseInfo,
     updates_dir: &Path,
+    cancel: Option<tokio_util::sync::CancellationToken>,
     on_progress: F,
 ) -> ThkResult<VerifiedUpdate>
 where
@@ -191,7 +192,7 @@ where
     }
 
     downloader
-        .download_batch("app-update", vec![task], 1, None, on_progress)
+        .download_batch("app-update", vec![task], 1, cancel, on_progress)
         .await?;
     Ok(VerifiedUpdate {
         path: dest_path,

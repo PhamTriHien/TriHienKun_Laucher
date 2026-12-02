@@ -1503,6 +1503,17 @@ fn render_tab_plugins_mods(
                 {
                     app.import_jar_into_server_addons("mods");
                 }
+                if srv.engine.supports_mods()
+                    && secondary_icon_button(
+                        ui,
+                        VectorIcon::Globe,
+                        app.i18n.tr("Chia sẻ Mod FTP", "Share Mods via FTP"),
+                    )
+                    .clicked()
+                {
+                    app.click_sfx();
+                    app.open_mod_sync_modal_for_server(srv.id.clone());
+                }
             });
 
             ui.add_space(6.0);

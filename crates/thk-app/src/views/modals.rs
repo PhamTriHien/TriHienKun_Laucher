@@ -48,6 +48,9 @@ pub fn render_all_modals(app: &mut LauncherAppState, ctx: &egui::Context) {
     if app.show_lan_modal {
         render_lan_share_modal(app, ctx);
     }
+    if app.show_mod_sync_modal {
+        crate::views::mod_sync::render_mod_sync_modal(app, ctx);
+    }
     if app.show_settings_modal {
         render_settings_modal(app, ctx);
     }
@@ -1626,6 +1629,16 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                         {
                                             ask_refresh_net = true;
                                         }
+                                        if secondary_icon_button(
+                                            ui,
+                                            VectorIcon::Upload,
+                                            app.i18n.tr("Đồng bộ Mod FTP", "FTP Mod Sync"),
+                                        )
+                                        .clicked()
+                                        {
+                                            app.click_sfx();
+                                            app.show_mod_sync_modal = true;
+                                        }
                                     });
                                 });
                             });
@@ -2989,6 +3002,38 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                 .changed();
                             });
 
+                            ui.horizontal_wrapped(|ui| {
+                                let auto_dl_lbl = app
+                                    .i18n
+                                    .tr(
+                                        "Tự động tải khi có bản mới",
+                                        "Auto-download new updates",
+                                    )
+                                    .to_string();
+                                changed |= crate::views::wrapped_checkbox(
+                                    ui,
+                                    &mut app.settings.auto_download_updates,
+                                    auto_dl_lbl,
+                                )
+                                .changed();
+                                #[cfg(not(target_os = "android"))]
+                                {
+                                    let auto_apply_lbl = app
+                                        .i18n
+                                        .tr(
+                                            "Tự động cài & khởi động lại khi rảnh",
+                                            "Auto-install & restart when idle",
+                                        )
+                                        .to_string();
+                                    changed |= crate::views::wrapped_checkbox(
+                                        ui,
+                                        &mut app.settings.auto_apply_updates,
+                                        auto_apply_lbl,
+                                    )
+                                    .changed();
+                                }
+                            });
+
                             ui.horizontal(|ui| {
                                 if app.updater.checking {
                                     ui.spinner();
@@ -3023,12 +3068,23 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                         rel.asset_name,
                                         format_bytes(rel.asset_size)
                                     ));
-                                    if primary_icon_button(
+                                    if app.updater.downloading {
+                                        ui.spinner();
+                                        if danger_icon_button(
+                                            ui,
+                                            VectorIcon::Stop,
+                                            app.i18n.t("common.cancel"),
+                                        )
+                                        .clicked()
+                                        {
+                                            app.cancel_app_update_download();
+                                        }
+                                    } else if primary_icon_button(
                                         ui,
                                         VectorIcon::Download,
                                         app.i18n.tr(
-                                            "Tải & Xác thực SHA-256",
-                                            "Download & Verify SHA-256",
+                                            "Tải bản cập nhật",
+                                            "Download Update",
                                         ),
                                     )
                                     .clicked()

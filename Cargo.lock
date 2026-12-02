@@ -7256,7 +7256,7 @@ dependencies = [
 
 [[package]]
 name = "thk-android-ffi"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "jni-sys 0.4.1",
  "libc",
@@ -7267,7 +7267,7 @@ dependencies = [
 
 [[package]]
 name = "thk-app"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "chrono",
  "eframe",
@@ -7308,7 +7308,7 @@ dependencies = [
 
 [[package]]
 name = "thk-auth"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -7337,7 +7337,7 @@ dependencies = [
 
 [[package]]
 name = "thk-core"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "chrono",
  "dirs",
@@ -7364,7 +7364,7 @@ dependencies = [
 
 [[package]]
 name = "thk-java"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "reqwest",
  "serde",
@@ -7380,7 +7380,7 @@ dependencies = [
 
 [[package]]
 name = "thk-launcher"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "chrono",
  "futures-util",
@@ -7404,7 +7404,7 @@ dependencies = [
 
 [[package]]
 name = "thk-mods"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "chrono",
  "futures-util",
@@ -7428,30 +7428,37 @@ dependencies = [
 
 [[package]]
 name = "thk-network"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "base64 0.23.1",
  "bore-cli",
+ "chrono",
  "discord-rich-presence",
  "flate2",
+ "hex",
  "hickory-resolver",
  "iroh",
+ "keyring",
  "quick-xml 0.42.0",
+ "rand 0.10.3",
  "regex",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "socket2",
+ "suppaftp",
  "sysinfo",
  "thk-core",
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid 1.29.0",
 ]
 
 [[package]]
 name = "thk-renderer3d"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "bytemuck",
  "egui",
@@ -7468,7 +7475,7 @@ dependencies = [
 
 [[package]]
 name = "thk-server"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "chrono",
  "keyring",

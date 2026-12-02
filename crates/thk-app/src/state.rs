@@ -57,10 +57,14 @@ use thk_mods::{
     ServerModpackInspection,
 };
 use thk_network::{
-    derive_permanent_room_code, detect_local_network_snapshot, detect_primary_lan_ipv4,
-    generate_virtual_room_secret_key, parse_virtual_room_secret_key, ping_minecraft_server,
+    decode_mod_sync_key, delete_mod_sync_secret, derive_permanent_room_code,
+    detect_local_network_snapshot, detect_primary_lan_ipv4, generate_auth_token,
+    generate_virtual_room_secret_key, load_mod_sync_secret, parse_virtual_room_secret_key,
+    ping_minecraft_server, save_mod_sync_secret, start_mod_sync_host, sync_mods_from_key,
     ConnectedNetworkSnapshot, DiscordPresenceState, DiscordRpcService, LanShareCoordinator,
-    LanTunnelEvent, LanWorldAnnouncement, ServerStatusPing, VirtualPortClientStatus,
+    LanTunnelEvent, LanWorldAnnouncement, ModSourceMeta, ModSyncClientOptions,
+    ModSyncClientProgress, ModSyncHostConfig, ModSyncHostEvent, ModSyncHostHandle,
+    ModSyncHostStatus, ModSyncReport, ServerStatusPing, VirtualPortClientStatus,
     VirtualPortHostStatus,
 };
 use thk_renderer3d::{
@@ -392,8 +396,26 @@ pub enum AppAsyncEvent {
         packages: Vec<DistroReleasePackage>,
     },
     UpdateCheckCompleted(Result<UpdateCheckOutcome, String>),
-    UpdateDownloaded(Result<VerifiedUpdate, String>),
+    UpdateDownloaded {
+        result: Result<VerifiedUpdate, String>,
+        cancelled: bool,
+    },
     UpdateApplyCompleted(Result<bool, String>),
+    ModSyncHostEvent(ModSyncHostEvent),
+    ModSyncHostStarted {
+        source_key: String,
+        handle: ModSyncHostHandle,
+    },
+    ModSyncClientProgress {
+        profile_id: String,
+        progress: ModSyncClientProgress,
+    },
+    ModSyncClientFinished {
+        profile_id: String,
+        result: Result<ModSyncReport, String>,
+        cancelled: bool,
+        prelaunch_server: Option<Option<String>>,
+    },
     CustomBackgroundSaved(PathBuf),
     CustomMusicSaved,
     CacheSizeComputed(u64),
@@ -1156,11 +1178,106 @@ impl Default for LanModalState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModSyncUiTab {
+    #[default]
+    Host,
+    Client,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModSyncHostStoredConfig {
+    pub enabled_auto_start: bool,
+    pub sync_id: String,
+    pub preferred_port: u16,
+    pub max_upload_kbps: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModSyncClientStoredConfig {
+    pub auto_sync_before_launch: bool,
+    pub auto_sync_on_startup: bool,
+    pub auto_sync_interval_mins: u32,
+    pub mirror_delete_extra: bool,
+    pub max_download_kbps: u64,
+    pub max_connections: usize,
+    pub last_synced_revision: Option<u64>,
+    pub last_synced_at_unix: Option<i64>,
+    pub source_label: Option<String>,
+    pub game_version: Option<String>,
+    pub loader: Option<String>,
+}
+
+impl Default for ModSyncClientStoredConfig {
+    fn default() -> Self {
+        Self {
+            auto_sync_before_launch: true,
+            auto_sync_on_startup: true,
+            auto_sync_interval_mins: 0,
+            mirror_delete_extra: false,
+            max_download_kbps: 0,
+            max_connections: 0,
+            last_synced_revision: None,
+            last_synced_at_unix: None,
+            source_label: None,
+            game_version: None,
+            loader: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ModSyncHostSecret {
+    secret_key_b64: String,
+    token: String,
+}
+
+#[derive(Default)]
+pub struct ModSyncViewState {
+    pub active_tab: ModSyncUiTab,
+    pub selected_host_source_key: String,
+    pub host_configs: HashMap<String, ModSyncHostStoredConfig>,
+    pub host_handles: HashMap<String, ModSyncHostHandle>,
+    pub host_statuses: HashMap<String, ModSyncHostStatus>,
+    pub host_stopping: HashSet<String>,
+    pub client_configs: HashMap<String, ModSyncClientStoredConfig>,
+    pub client_key_inputs: HashMap<String, String>,
+    pub client_syncing_profile_id: Option<String>,
+    pub client_cancel: Option<CancellationToken>,
+    pub client_progress: Option<ModSyncClientProgress>,
+    pub client_last_report: HashMap<String, ModSyncReport>,
+    pub client_last_error: HashMap<String, String>,
+    pub client_last_check_at: HashMap<String, Instant>,
+}
+
+impl ModSyncViewState {
+    pub fn is_transferring(&self) -> bool {
+        if self.client_syncing_profile_id.is_some() {
+            return true;
+        }
+        self.host_statuses.values().any(|st| {
+            matches!(
+                st,
+                ModSyncHostStatus::Running(info) if info.active_transfers > 0
+            )
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct UpdaterViewState {
     pub checking: bool,
+    pub downloading: bool,
     pub applying: bool,
     pub last_error: bool,
+    pub auto_apply_failed: bool,
+    pub last_check_was_manual: bool,
+    pub last_check_at: Option<Instant>,
+    pub download_cancel: Option<CancellationToken>,
+    pub banner_dismissed_version: Option<String>,
+    pub auto_apply_deadline: Option<Instant>,
     pub available: Option<UpdateReleaseInfo>,
     pub downloaded_file: Option<VerifiedUpdate>,
     pub status_line: Option<String>,
@@ -1217,6 +1334,7 @@ pub struct LauncherAppState {
     pub show_new_server_modal: bool,
     pub show_java_modal: bool,
     pub show_lan_modal: bool,
+    pub show_mod_sync_modal: bool,
     pub show_settings_modal: bool,
     pub show_close_confirm_modal: bool,
     pub remember_close_choice: bool,
@@ -1245,6 +1363,7 @@ pub struct LauncherAppState {
     pub accounts: AccountsViewState,
     pub java_modal: JavaModalState,
     pub lan_modal: LanModalState,
+    pub mod_sync: ModSyncViewState,
     pub updater: UpdaterViewState,
     pub detached: DetachedWindowsState,
     pub mobile_controls: thk_core::mobile_controls::MobileControlLayout,
@@ -1411,6 +1530,7 @@ impl LauncherAppState {
             show_new_server_modal: false,
             show_java_modal: false,
             show_lan_modal: false,
+            show_mod_sync_modal: false,
             show_settings_modal: false,
             show_close_confirm_modal: false,
             remember_close_choice: false,
@@ -1458,6 +1578,7 @@ impl LauncherAppState {
                 virtual_join_code_input: last_join_room_code,
                 ..LanModalState::default()
             },
+            mod_sync: ModSyncViewState::default(),
             updater: UpdaterViewState::default(),
             detached: DetachedWindowsState::default(),
             mobile_controls,
@@ -1477,6 +1598,7 @@ impl LauncherAppState {
         app.sync_server_edit_draft();
         app.sync_selected_server_ftp_config();
         app.sync_selected_server_room_config();
+        app.load_persisted_mod_sync_configs();
         app.refresh_mojang_versions();
         app.refresh_selected_profile_tabs();
         app.refresh_selected_server_tabs();
@@ -1484,7 +1606,7 @@ impl LauncherAppState {
         app.refresh_recovery_artifacts(true);
         app.search_modpacks();
         if app.settings.auto_check_updates {
-            app.check_app_updates();
+            app.check_app_updates_internal(false);
         }
 
         Ok(app)
@@ -1706,6 +1828,14 @@ impl LauncherAppState {
         }
         if task.id.starts_with("ftp-deploy:") {
             self.cancel_selected_server_ftp_deploy();
+            return;
+        }
+        if task.id == "app-update" {
+            self.cancel_app_update_download();
+            return;
+        }
+        if task.id == "mod-sync" {
+            self.cancel_mod_sync_client();
             return;
         }
         if let Some(ref key) = task.launch_key {
@@ -2472,6 +2602,21 @@ impl LauncherAppState {
                     self.push_toast(ToastKind::Error, msg);
                     return;
                 }
+                let host_key = format!("profile:{profile_id}");
+                self.stop_mod_sync_host_for(&host_key);
+                let _ = self.db.set_kv(&format!("mod_sync_host:{host_key}"), None);
+                let _ = delete_mod_sync_secret(&format!("mod-sync-host:{host_key}"));
+                let _ = self
+                    .db
+                    .set_kv(&format!("mod_sync_client:{profile_id}"), None);
+                let _ = delete_mod_sync_secret(&format!("mod-sync-client:{profile_id}"));
+                self.mod_sync.host_configs.remove(&host_key);
+                self.mod_sync.host_statuses.remove(&host_key);
+                self.mod_sync.client_configs.remove(&profile_id);
+                self.mod_sync.client_key_inputs.remove(&profile_id);
+                self.mod_sync.client_last_report.remove(&profile_id);
+                self.mod_sync.client_last_error.remove(&profile_id);
+                self.mod_sync.client_last_check_at.remove(&profile_id);
                 self.home.profiles = self.db.list_profiles().unwrap_or_default();
                 self.home.selected_profile_id = self.home.profiles.first().map(|p| p.id.clone());
                 self.sync_profile_edit_draft();
@@ -2564,6 +2709,12 @@ impl LauncherAppState {
                 let _ = self
                     .db
                     .set_kv(&format!("server_room_cfg:{server_id}"), None);
+                let host_key = format!("server:{server_id}");
+                self.stop_mod_sync_host_for(&host_key);
+                let _ = self.db.set_kv(&format!("mod_sync_host:{host_key}"), None);
+                let _ = delete_mod_sync_secret(&format!("mod-sync-host:{host_key}"));
+                self.mod_sync.host_configs.remove(&host_key);
+                self.mod_sync.host_statuses.remove(&host_key);
                 self.servers.server_virtual_hosts.remove(&server_id);
                 self.servers.server_room_configs.remove(&server_id);
                 let _ = delete_server_ftp_password(&server_id);
@@ -3896,6 +4047,41 @@ impl LauncherAppState {
             return;
         };
 
+        let should_prelaunch_sync = self
+            .mod_sync
+            .client_configs
+            .get(&profile.id)
+            .is_some_and(|c| c.auto_sync_before_launch)
+            && self
+                .mod_sync
+                .client_key_inputs
+                .get(&profile.id)
+                .is_some_and(|k| !k.trim().is_empty());
+        if should_prelaunch_sync {
+            if self.mod_sync.client_syncing_profile_id.is_some() {
+                let msg = self
+                    .i18n
+                    .tr(
+                        "Đang đồng bộ mod, vui lòng đợi hoàn tất rồi vào game.",
+                        "Mod sync is already running, please wait before launching.",
+                    )
+                    .to_string();
+                self.push_toast(ToastKind::Info, msg);
+                return;
+            }
+            self.start_mod_sync_client_for(&profile.id.clone(), Some(quick_play_server));
+            return;
+        }
+
+        self.launch_profile_now(profile, account, quick_play_server);
+    }
+
+    pub fn launch_profile_now(
+        &mut self,
+        profile: GameProfile,
+        account: Account,
+        quick_play_server: Option<String>,
+    ) {
         let custom_cid = {
             let trimmed = self.accounts.custom_client_id.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -8575,6 +8761,10 @@ impl LauncherAppState {
     }
 
     pub fn check_app_updates(&mut self) {
+        self.check_app_updates_internal(true);
+    }
+
+    pub fn check_app_updates_internal(&mut self, manual: bool) {
         if self.updater.checking {
             return;
         }
@@ -8584,6 +8774,8 @@ impl LauncherAppState {
         let ctx = self.egui_ctx.clone();
         self.updater.checking = true;
         self.updater.last_error = false;
+        self.updater.last_check_was_manual = manual;
+        self.updater.last_check_at = Some(Instant::now());
         self.updater.status_line = Some(
             self.i18n
                 .tr(
@@ -8603,6 +8795,9 @@ impl LauncherAppState {
     }
 
     pub fn download_verified_app_update(&mut self) {
+        if self.updater.downloading {
+            return;
+        }
         let Some(rel) = self.updater.available.clone() else {
             return;
         };
@@ -8610,29 +8805,744 @@ impl LauncherAppState {
         let updates_dir = self.paths.cache_dir.join("updates");
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
+        let cancel = CancellationToken::new();
+        self.updater.downloading = true;
+        self.updater.last_error = false;
+        self.updater.auto_apply_failed = false;
+        self.updater.download_cancel = Some(cancel.clone());
 
         self.rt.spawn(async move {
             let tx_p = tx.clone();
             let ctx_p = ctx.clone();
-            let res = download_verified_update(&dl, &rel, &updates_dir, move |p| {
-                let _ = tx_p.send(AppAsyncEvent::KeyedTaskProgress {
-                    task_id: "app-update".into(),
-                    progress: Some(p),
-                    cancel: None,
-                });
-                ctx_p.request_repaint();
-            })
-            .await
-            .map_err(|e| e.to_string());
+            let cancel_p = cancel.clone();
+            let res =
+                download_verified_update(&dl, &rel, &updates_dir, Some(cancel.clone()), move |p| {
+                    let _ = tx_p.send(AppAsyncEvent::KeyedTaskProgress {
+                        task_id: "app-update".into(),
+                        progress: Some(p),
+                        cancel: Some(cancel_p.clone()),
+                    });
+                    ctx_p.request_repaint();
+                })
+                .await;
 
+            let cancelled =
+                cancel.is_cancelled() || matches!(res, Err(thk_core::ThkError::Cancelled));
             let _ = tx.send(AppAsyncEvent::KeyedTaskProgress {
                 task_id: "app-update".into(),
                 progress: None,
                 cancel: None,
             });
-            let _ = tx.send(AppAsyncEvent::UpdateDownloaded(res));
+            let _ = tx.send(AppAsyncEvent::UpdateDownloaded {
+                result: res.map_err(|e| e.to_string()),
+                cancelled,
+            });
             ctx.request_repaint();
         });
+    }
+
+    pub fn cancel_app_update_download(&mut self) {
+        if let Some(tok) = self.updater.download_cancel.take() {
+            tok.cancel();
+        }
+        self.updater.auto_apply_deadline = None;
+    }
+
+    pub fn dismiss_update_banner(&mut self) {
+        self.updater.banner_dismissed_version =
+            self.updater.available.as_ref().map(|r| r.version.clone());
+        self.updater.auto_apply_deadline = None;
+    }
+
+    pub fn is_idle_for_auto_update(&self) -> bool {
+        let any_server_running = self.servers.server_states.values().any(|s| {
+            matches!(
+                s,
+                ServerRuntimeState::Starting
+                    | ServerRuntimeState::Online
+                    | ServerRuntimeState::Stopping
+            )
+        });
+        self.instance_supervisor.running_keys().is_empty()
+            && !any_server_running
+            && self.active_tasks.is_empty()
+            && !self.mod_sync.is_transferring()
+            && !self.updater.applying
+    }
+
+    pub fn open_mod_sync_modal_for_profile(&mut self, profile_id: String, tab: ModSyncUiTab) {
+        self.mod_sync.active_tab = tab;
+        if tab == ModSyncUiTab::Host || self.mod_sync.selected_host_source_key.is_empty() {
+            self.mod_sync.selected_host_source_key = format!("profile:{profile_id}");
+        }
+        self.show_mod_sync_modal = true;
+    }
+
+    pub fn open_mod_sync_modal_for_server(&mut self, server_id: String) {
+        self.mod_sync.active_tab = ModSyncUiTab::Host;
+        self.mod_sync.selected_host_source_key = format!("server:{server_id}");
+        self.show_mod_sync_modal = true;
+    }
+
+    pub fn mod_sync_host_sources(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for p in &self.home.profiles {
+            out.push((
+                format!("profile:{}", p.id),
+                format!(
+                    "{} ({} {})",
+                    p.name,
+                    p.loader.display_name(),
+                    p.game_version
+                ),
+            ));
+        }
+        for s in &self.servers.servers {
+            if s.engine.supports_mods() {
+                out.push((
+                    format!("server:{}", s.id),
+                    format!(
+                        "[Server] {} ({} {})",
+                        s.name,
+                        s.engine.display_name(),
+                        s.game_version
+                    ),
+                ));
+            }
+        }
+        out
+    }
+
+    fn resolve_mod_sync_host_source(
+        &self,
+        source_key: &str,
+    ) -> Option<(PathBuf, String, String, String, Option<String>)> {
+        if let Some(pid) = source_key.strip_prefix("profile:") {
+            let p = self.home.profiles.iter().find(|p| p.id == pid)?;
+            return Some((
+                p.instance_path.join("mods"),
+                p.name.clone(),
+                p.game_version.clone(),
+                p.loader.as_str().to_string(),
+                p.loader_version.clone(),
+            ));
+        }
+        if let Some(sid) = source_key.strip_prefix("server:") {
+            let s = self.servers.servers.iter().find(|s| s.id == sid)?;
+            if !s.engine.supports_mods() {
+                return None;
+            }
+            return Some((
+                s.server_dir.join("mods"),
+                s.name.clone(),
+                s.game_version.clone(),
+                s.engine.as_str().to_string(),
+                None,
+            ));
+        }
+        None
+    }
+
+    pub fn load_persisted_mod_sync_configs(&mut self) {
+        let mut host_keys = Vec::new();
+        for p in &self.home.profiles {
+            host_keys.push(format!("profile:{}", p.id));
+        }
+        for s in &self.servers.servers {
+            if s.engine.supports_mods() {
+                host_keys.push(format!("server:{}", s.id));
+            }
+        }
+        if self.mod_sync.selected_host_source_key.is_empty() {
+            if let Some(first) = host_keys.first() {
+                self.mod_sync.selected_host_source_key = first.clone();
+            }
+        }
+
+        let mut auto_start_hosts = Vec::new();
+        for key in host_keys {
+            if let Ok(Some(raw)) = self.db.get_kv(&format!("mod_sync_host:{key}")) {
+                if let Ok(cfg) = serde_json::from_str::<ModSyncHostStoredConfig>(&raw) {
+                    let should_start = cfg.enabled_auto_start;
+                    self.mod_sync.host_configs.insert(key.clone(), cfg);
+                    if should_start {
+                        auto_start_hosts.push(key);
+                    }
+                }
+            }
+        }
+
+        let profile_ids: Vec<String> = self.home.profiles.iter().map(|p| p.id.clone()).collect();
+        let mut startup_sync_profile: Option<String> = None;
+        for pid in profile_ids {
+            if let Ok(Some(raw)) = self.db.get_kv(&format!("mod_sync_client:{pid}")) {
+                if let Ok(cfg) = serde_json::from_str::<ModSyncClientStoredConfig>(&raw) {
+                    let key_str = load_mod_sync_secret(&format!("mod-sync-client:{pid}"))
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let has_key = !key_str.trim().is_empty();
+                    let want_startup = cfg.auto_sync_on_startup && has_key;
+                    self.mod_sync.client_configs.insert(pid.clone(), cfg);
+                    if has_key {
+                        self.mod_sync.client_key_inputs.insert(pid.clone(), key_str);
+                    }
+                    if want_startup && startup_sync_profile.is_none() {
+                        startup_sync_profile = Some(pid);
+                    }
+                }
+            }
+        }
+
+        for host_key in auto_start_hosts {
+            self.start_mod_sync_host_for(&host_key);
+        }
+        if let Some(pid) = startup_sync_profile {
+            self.start_mod_sync_client_for(&pid, None);
+        }
+    }
+
+    pub fn save_mod_sync_host_config(&mut self, source_key: &str) {
+        let cfg = self
+            .mod_sync
+            .host_configs
+            .entry(source_key.to_string())
+            .or_default()
+            .clone();
+        if let Ok(json) = serde_json::to_string(&cfg) {
+            if let Err(e) = self
+                .db
+                .set_kv(&format!("mod_sync_host:{source_key}"), Some(&json))
+            {
+                self.push_toast(ToastKind::Error, e.to_string());
+            }
+        }
+        if let Some(handle) = self.mod_sync.host_handles.get(source_key) {
+            handle.set_upload_limit_kbps(cfg.max_upload_kbps);
+        }
+    }
+
+    fn load_or_create_mod_sync_host_secret(
+        &self,
+        source_key: &str,
+        force_rotate: bool,
+    ) -> thk_core::ThkResult<ModSyncHostSecret> {
+        let secret_id = format!("mod-sync-host:{source_key}");
+        if !force_rotate {
+            if let Some(raw) = load_mod_sync_secret(&secret_id)? {
+                if let Ok(parsed) = serde_json::from_str::<ModSyncHostSecret>(&raw) {
+                    if parse_virtual_room_secret_key(&parsed.secret_key_b64).is_ok()
+                        && !parsed.token.trim().is_empty()
+                    {
+                        return Ok(parsed);
+                    }
+                }
+            }
+        }
+        let next = ModSyncHostSecret {
+            secret_key_b64: generate_virtual_room_secret_key(),
+            token: generate_auth_token(),
+        };
+        let raw = serde_json::to_string(&next)?;
+        save_mod_sync_secret(&secret_id, &raw)?;
+        Ok(next)
+    }
+
+    pub fn start_mod_sync_host_for(&mut self, source_key: &str) {
+        let Some((mods_dir, source_name, game_version, loader, loader_version)) =
+            self.resolve_mod_sync_host_source(source_key)
+        else {
+            self.push_toast(
+                ToastKind::Error,
+                self.i18n.tr(
+                    "Không tìm thấy Profile hoặc Máy chủ để chia sẻ mod.",
+                    "Could not find profile or server to share mods.",
+                ),
+            );
+            return;
+        };
+
+        if let Some(old_handle) = self.mod_sync.host_handles.remove(source_key) {
+            old_handle.stop();
+        }
+        self.mod_sync.host_stopping.remove(source_key);
+
+        let cfg = {
+            let entry = self
+                .mod_sync
+                .host_configs
+                .entry(source_key.to_string())
+                .or_default();
+            if entry.sync_id.trim().is_empty() {
+                entry.sync_id = Uuid::new_v4().simple().to_string();
+            }
+            entry.clone()
+        };
+        self.save_mod_sync_host_config(source_key);
+
+        let secret = match self.load_or_create_mod_sync_host_secret(source_key, false) {
+            Ok(s) => s,
+            Err(e) => {
+                self.mod_sync.host_statuses.insert(
+                    source_key.to_string(),
+                    ModSyncHostStatus::Error(e.to_string()),
+                );
+                self.push_toast(ToastKind::Error, e.to_string());
+                return;
+            }
+        };
+
+        self.mod_sync
+            .host_statuses
+            .insert(source_key.to_string(), ModSyncHostStatus::Starting);
+
+        let source_key_owned = source_key.to_string();
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let host_cfg = ModSyncHostConfig {
+            source_key: source_key_owned.clone(),
+            mods_dir,
+            meta: ModSourceMeta {
+                sync_id: cfg.sync_id,
+                source_name,
+                game_version,
+                loader,
+                loader_version,
+            },
+            secret_key_b64: Some(secret.secret_key_b64),
+            username: "thk_sync".to_string(),
+            token: secret.token,
+            preferred_port: cfg.preferred_port,
+            upload_limit_kbps: cfg.max_upload_kbps,
+            offline_local_only: false,
+        };
+
+        self.rt.spawn(async move {
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+            let tx_fwd = tx.clone();
+            let ctx_fwd = ctx.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = ev_rx.recv().await {
+                    let _ = tx_fwd.send(AppAsyncEvent::ModSyncHostEvent(ev));
+                    ctx_fwd.request_repaint();
+                }
+            });
+
+            match start_mod_sync_host(host_cfg, Some(ev_tx)).await {
+                Ok(handle) => {
+                    let _ = tx.send(AppAsyncEvent::ModSyncHostStarted {
+                        source_key: source_key_owned,
+                        handle,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppAsyncEvent::ModSyncHostEvent(
+                        ModSyncHostEvent::StatusChanged {
+                            source_key: source_key_owned,
+                            status: ModSyncHostStatus::Error(e.to_string()),
+                        },
+                    ));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn stop_mod_sync_host_for(&mut self, source_key: &str) {
+        self.mod_sync.host_stopping.insert(source_key.to_string());
+        if let Some(handle) = self.mod_sync.host_handles.remove(source_key) {
+            handle.stop();
+        }
+        self.mod_sync
+            .host_statuses
+            .insert(source_key.to_string(), ModSyncHostStatus::Stopped);
+    }
+
+    pub fn rotate_mod_sync_host_key(&mut self, source_key: &str) {
+        let was_active = self.mod_sync.host_handles.contains_key(source_key)
+            || matches!(
+                self.mod_sync.host_statuses.get(source_key),
+                Some(ModSyncHostStatus::Starting | ModSyncHostStatus::Running(_))
+            );
+        if let Some(old_handle) = self.mod_sync.host_handles.remove(source_key) {
+            old_handle.stop();
+        }
+        if let Err(e) = self.load_or_create_mod_sync_host_secret(source_key, true) {
+            self.push_toast(ToastKind::Error, e.to_string());
+            return;
+        }
+        if was_active {
+            self.start_mod_sync_host_for(source_key);
+        } else {
+            self.push_toast(
+                ToastKind::Success,
+                self.i18n.tr(
+                    "Đã tạo khóa bí mật đồng bộ mới.",
+                    "Generated a new sync secret key.",
+                ),
+            );
+        }
+    }
+
+    pub fn save_mod_sync_client_config(&mut self, profile_id: &str) {
+        let cfg = self
+            .mod_sync
+            .client_configs
+            .entry(profile_id.to_string())
+            .or_default()
+            .clone();
+        if let Ok(json) = serde_json::to_string(&cfg) {
+            if let Err(e) = self
+                .db
+                .set_kv(&format!("mod_sync_client:{profile_id}"), Some(&json))
+            {
+                self.push_toast(ToastKind::Error, e.to_string());
+            }
+        }
+    }
+
+    pub fn save_mod_sync_client_binding(
+        &mut self,
+        profile_id: &str,
+        key_str: &str,
+        show_toast: bool,
+    ) -> bool {
+        let decoded = match decode_mod_sync_key(key_str) {
+            Ok(p) => p,
+            Err(e) => {
+                self.push_toast(ToastKind::Error, e.to_string());
+                return false;
+            }
+        };
+        let clean_key = key_str.trim().to_string();
+        if let Err(e) = save_mod_sync_secret(&format!("mod-sync-client:{profile_id}"), &clean_key) {
+            self.push_toast(ToastKind::Error, e.to_string());
+            return false;
+        }
+        self.mod_sync
+            .client_key_inputs
+            .insert(profile_id.to_string(), clean_key);
+        {
+            let cfg = self
+                .mod_sync
+                .client_configs
+                .entry(profile_id.to_string())
+                .or_default();
+            cfg.source_label = Some(decoded.label);
+            cfg.game_version = Some(decoded.game_version);
+            cfg.loader = Some(decoded.loader);
+        }
+        self.save_mod_sync_client_config(profile_id);
+        if show_toast {
+            self.push_toast(
+                ToastKind::Success,
+                self.i18n.tr(
+                    "Đã lưu Key đồng bộ mod cho Profile!",
+                    "Saved mod sync key for this profile!",
+                ),
+            );
+        }
+        true
+    }
+
+    pub fn unlink_mod_sync_client(&mut self, profile_id: &str) {
+        if self.mod_sync.client_syncing_profile_id.as_deref() == Some(profile_id) {
+            self.cancel_mod_sync_client();
+        }
+        let _ = self
+            .db
+            .set_kv(&format!("mod_sync_client:{profile_id}"), None);
+        let _ = delete_mod_sync_secret(&format!("mod-sync-client:{profile_id}"));
+        self.mod_sync.client_configs.remove(profile_id);
+        self.mod_sync.client_key_inputs.remove(profile_id);
+        self.mod_sync.client_last_report.remove(profile_id);
+        self.mod_sync.client_last_error.remove(profile_id);
+        self.mod_sync.client_last_check_at.remove(profile_id);
+        self.push_toast(
+            ToastKind::Info,
+            self.i18n
+                .tr("Đã gỡ Key đồng bộ mod.", "Unlinked mod sync key."),
+        );
+    }
+
+    pub fn start_mod_sync_client_for(
+        &mut self,
+        profile_id: &str,
+        prelaunch_server: Option<Option<String>>,
+    ) {
+        if self.mod_sync.client_syncing_profile_id.is_some() {
+            self.push_toast(
+                ToastKind::Info,
+                self.i18n.tr(
+                    "Đang có một tiến trình đồng bộ mod đang chạy.",
+                    "A mod sync transfer is already in progress.",
+                ),
+            );
+            return;
+        }
+        let Some(profile) = self
+            .home
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+        else {
+            self.push_toast(
+                ToastKind::Error,
+                self.i18n
+                    .tr("Không tìm thấy Profile đích.", "Target profile not found."),
+            );
+            return;
+        };
+
+        let key_str = self
+            .mod_sync
+            .client_key_inputs
+            .get(profile_id)
+            .cloned()
+            .or_else(|| {
+                load_mod_sync_secret(&format!("mod-sync-client:{profile_id}"))
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or_default();
+
+        if !self.save_mod_sync_client_binding(profile_id, &key_str, false) {
+            return;
+        }
+
+        let cfg = self
+            .mod_sync
+            .client_configs
+            .get(profile_id)
+            .cloned()
+            .unwrap_or_default();
+        let mods_dir = profile.instance_path.join("mods");
+        let opts = ModSyncClientOptions {
+            mirror_delete_extra: cfg.mirror_delete_extra,
+            download_limit_kbps: cfg.max_download_kbps,
+            max_connections: cfg.max_connections,
+            low_ram_mode: self.settings.low_ram_mode,
+            offline_local_only: false,
+        };
+
+        let cancel = CancellationToken::new();
+        self.mod_sync.client_syncing_profile_id = Some(profile_id.to_string());
+        self.mod_sync.client_cancel = Some(cancel.clone());
+        self.mod_sync.client_progress = None;
+        self.mod_sync.client_last_error.remove(profile_id);
+        self.mod_sync
+            .client_last_check_at
+            .insert(profile_id.to_string(), Instant::now());
+
+        let pid_owned = profile_id.to_string();
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+
+        self.rt.spawn(async move {
+            let tx_p = tx.clone();
+            let ctx_p = ctx.clone();
+            let pid_p = pid_owned.clone();
+            let cancel_p = cancel.clone();
+            let res =
+                sync_mods_from_key(&mods_dir, &key_str, opts, Some(cancel.clone()), move |p| {
+                    let dl_prog = DownloadProgress {
+                        phase: p.phase.clone(),
+                        message: p.message.clone(),
+                        completed_files: p.completed_files,
+                        total_files: p.total_files,
+                        downloaded_bytes: p.downloaded_bytes,
+                        total_bytes: p.total_bytes,
+                        bytes_per_sec: p.bytes_per_sec,
+                        percent: p.percent,
+                    };
+                    let _ = tx_p.send(AppAsyncEvent::KeyedTaskProgress {
+                        task_id: "mod-sync".into(),
+                        progress: Some(dl_prog),
+                        cancel: Some(cancel_p.clone()),
+                    });
+                    let _ = tx_p.send(AppAsyncEvent::ModSyncClientProgress {
+                        profile_id: pid_p.clone(),
+                        progress: p,
+                    });
+                    ctx_p.request_repaint();
+                })
+                .await;
+
+            let cancelled =
+                cancel.is_cancelled() || matches!(res, Err(thk_core::ThkError::Cancelled));
+            let _ = tx.send(AppAsyncEvent::KeyedTaskProgress {
+                task_id: "mod-sync".into(),
+                progress: None,
+                cancel: None,
+            });
+            let _ = tx.send(AppAsyncEvent::ModSyncClientFinished {
+                profile_id: pid_owned,
+                result: res.map_err(|e| e.to_string()),
+                cancelled,
+                prelaunch_server,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn cancel_mod_sync_client(&mut self) {
+        if let Some(ref tok) = self.mod_sync.client_cancel {
+            tok.cancel();
+        }
+    }
+
+    pub fn create_profile_from_sync_key(&mut self, raw_key: &str) {
+        let payload = match decode_mod_sync_key(raw_key) {
+            Ok(p) => p,
+            Err(e) => {
+                self.push_toast(ToastKind::Error, e.to_string());
+                return;
+            }
+        };
+        let id = Uuid::new_v4().to_string();
+        let name = if payload.label.trim().is_empty() {
+            "Mod Sync Profile".to_string()
+        } else {
+            payload.label.trim().to_string()
+        };
+        let slug = format!("{}-{}", SafePath::slugify_dir_name(&name), &id[..8]);
+        let Ok(instance_path) = SafePath::resolve_child(&self.paths.instances_dir, &slug) else {
+            return;
+        };
+        if let Err(e) = std::fs::create_dir_all(instance_path.join("mods")) {
+            self.push_toast(ToastKind::Error, e.to_string());
+            return;
+        }
+        let loader = LoaderType::from_str_lossy(&payload.loader);
+        let prof = GameProfile {
+            id: id.clone(),
+            name: name.clone(),
+            game_version: payload.game_version,
+            loader,
+            loader_version: payload.loader_version,
+            instance_path,
+            is_custom_path: false,
+            ram_mb: self.settings.default_ram_mb.max(2048),
+            java_path: None,
+            jvm_args: String::new(),
+            auto_perf_mods: false,
+            icon_url: None,
+            window_width: None,
+            window_height: None,
+            fullscreen: false,
+            total_play_seconds: 0,
+            session_count: 0,
+            crash_count: 0,
+            last_played_at: None,
+            created_at: Utc::now().timestamp(),
+        };
+        if let Err(e) = self.db.upsert_profile(&prof) {
+            self.push_toast(ToastKind::Error, e.to_string());
+            return;
+        }
+        self.home.profiles = self.db.list_profiles().unwrap_or_default();
+        self.home.selected_profile_id = Some(id.clone());
+        let _ = self.db.set_kv("selected_profile_id", Some(&id));
+        self.sync_profile_edit_draft();
+        self.refresh_selected_profile_tabs();
+
+        if self.save_mod_sync_client_binding(&id, raw_key, false) {
+            self.start_mod_sync_client_for(&id, None);
+        }
+    }
+
+    pub fn tick_mod_sync(&mut self) {
+        if self.mod_sync.client_syncing_profile_id.is_some() {
+            return;
+        }
+        let mut next_profile: Option<String> = None;
+        for prof in &self.home.profiles {
+            let Some(cfg) = self.mod_sync.client_configs.get(&prof.id) else {
+                continue;
+            };
+            if cfg.auto_sync_interval_mins == 0 {
+                continue;
+            }
+            let has_key = self
+                .mod_sync
+                .client_key_inputs
+                .get(&prof.id)
+                .is_some_and(|k| !k.trim().is_empty());
+            if !has_key {
+                continue;
+            }
+            let is_running = self
+                .instance_supervisor
+                .running_snapshots()
+                .iter()
+                .any(|s| s.key.profile_id == prof.id);
+            if is_running {
+                continue;
+            }
+            let interval = Duration::from_secs(u64::from(cfg.auto_sync_interval_mins) * 60);
+            let due = self
+                .mod_sync
+                .client_last_check_at
+                .get(&prof.id)
+                .is_none_or(|t| t.elapsed() >= interval);
+            if due {
+                next_profile = Some(prof.id.clone());
+                break;
+            }
+        }
+        if let Some(pid) = next_profile {
+            self.start_mod_sync_client_for(&pid, None);
+        }
+    }
+
+    pub fn tick_auto_updater(&mut self) {
+        if self.settings.auto_check_updates
+            && !self.updater.checking
+            && !self.updater.downloading
+            && self.updater.downloaded_file.is_none()
+            && self
+                .updater
+                .last_check_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(3600))
+        {
+            self.check_app_updates_internal(false);
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+            let dismissed = self
+                .updater
+                .available
+                .as_ref()
+                .zip(self.updater.banner_dismissed_version.as_ref())
+                .is_some_and(|(rel, dis)| rel.version == *dis);
+            if self.updater.downloaded_file.is_some()
+                && self.settings.auto_apply_updates
+                && !self.updater.applying
+                && !self.updater.auto_apply_failed
+                && !dismissed
+            {
+                if self.is_idle_for_auto_update() {
+                    let now = Instant::now();
+                    let deadline = *self
+                        .updater
+                        .auto_apply_deadline
+                        .get_or_insert_with(|| now + Duration::from_secs(10));
+                    if now >= deadline {
+                        self.updater.auto_apply_deadline = None;
+                        self.apply_verified_app_update();
+                    } else {
+                        self.egui_ctx
+                            .request_repaint_after(Duration::from_millis(250));
+                    }
+                } else {
+                    self.updater.auto_apply_deadline = None;
+                }
+            } else {
+                self.updater.auto_apply_deadline = None;
+            }
+        }
     }
 
     pub fn apply_verified_app_update(&mut self) {
@@ -8643,6 +9553,8 @@ impl LauncherAppState {
             return;
         };
         self.updater.applying = true;
+        self.updater.auto_apply_failed = false;
+        self.updater.auto_apply_deadline = None;
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
@@ -8673,7 +9585,10 @@ impl LauncherAppState {
                     .to_string();
                 self.push_toast(ToastKind::Info, msg);
             }
-            Err(e) => self.push_toast(ToastKind::Error, e),
+            Err(e) => {
+                self.updater.auto_apply_failed = true;
+                self.push_toast(ToastKind::Error, e);
+            }
         }
     }
 
@@ -9621,6 +10536,14 @@ impl LauncherAppState {
                     self.updater.checking = false;
                     match res {
                         Ok(UpdateCheckOutcome::Available(info)) => {
+                            let version_changed =
+                                self.updater.available.as_ref().map(|a| a.version.as_str())
+                                    != Some(info.version.as_str());
+                            if version_changed {
+                                self.updater.downloaded_file = None;
+                                self.updater.auto_apply_deadline = None;
+                                self.updater.auto_apply_failed = false;
+                            }
                             self.updater.last_error = false;
                             self.updater.status_line =
                                 Some(if self.settings.language == Language::Vi {
@@ -9635,22 +10558,30 @@ impl LauncherAppState {
                                     )
                                 });
                             self.updater.available = Some(info.clone());
-                            let msg = if self.settings.language == Language::Vi {
-                                format!(
-                                    "Phát hiện bản cập nhật mới TriHienKun Laucher v{}!",
-                                    info.version
-                                )
+                            if self.settings.auto_download_updates
+                                && !self.updater.downloading
+                                && self.updater.downloaded_file.is_none()
+                            {
+                                self.download_verified_app_update();
                             } else {
-                                format!(
-                                    "New TriHienKun Laucher update v{} available!",
-                                    info.version
-                                )
-                            };
-                            self.push_toast(ToastKind::Info, msg);
+                                let msg = if self.settings.language == Language::Vi {
+                                    format!(
+                                        "Phát hiện bản cập nhật mới TriHienKun Laucher v{}!",
+                                        info.version
+                                    )
+                                } else {
+                                    format!(
+                                        "New TriHienKun Laucher update v{} available!",
+                                        info.version
+                                    )
+                                };
+                                self.push_toast(ToastKind::Info, msg);
+                            }
                         }
                         Ok(UpdateCheckOutcome::UpToDate) => {
                             self.updater.last_error = false;
                             self.updater.available = None;
+                            self.updater.auto_apply_deadline = None;
                             self.updater.status_line = Some(
                                 self.i18n
                                     .tr(
@@ -9663,6 +10594,7 @@ impl LauncherAppState {
                         Ok(UpdateCheckOutcome::NoPublishedReleases) => {
                             self.updater.last_error = false;
                             self.updater.available = None;
+                            self.updater.auto_apply_deadline = None;
                             self.updater.status_line = Some(
                                 self.i18n
                                     .tr(
@@ -9675,6 +10607,7 @@ impl LauncherAppState {
                         Err(e) => {
                             self.updater.last_error = true;
                             self.updater.available = None;
+                            self.updater.auto_apply_deadline = None;
                             self.updater.status_line = Some(format!(
                                 "{}: {e}",
                                 self.i18n.tr("Lỗi kiểm tra cập nhật", "Update check failed")
@@ -9682,32 +10615,219 @@ impl LauncherAppState {
                         }
                     }
                 }
-                AppAsyncEvent::UpdateDownloaded(res) => match res {
-                    Ok(update) => {
+                AppAsyncEvent::UpdateDownloaded { result, cancelled } => {
+                    self.updater.downloading = false;
+                    self.updater.download_cancel = None;
+                    if cancelled {
                         self.updater.last_error = false;
-                        let path = update.path.clone();
-                        self.updater.downloaded_file = Some(update);
-                        self.updater.status_line =
-                            Some(if self.settings.language == Language::Vi {
-                                format!("Đã xác thực SHA-256 sẵn sàng cài đặt: {}", path.display())
-                            } else {
-                                format!("SHA-256 verified & ready to apply: {}", path.display())
-                            });
-                        let msg = if self.settings.language == Language::Vi {
-                            format!(
-                                "Đã tải & xác thực SHA-256 gói cập nhật: {}",
-                                path.file_name().unwrap_or_default().to_string_lossy()
-                            )
-                        } else {
-                            format!(
-                                "Downloaded & SHA-256 verified update: {}",
-                                path.file_name().unwrap_or_default().to_string_lossy()
-                            )
-                        };
-                        self.push_toast(ToastKind::Success, msg);
+                        self.updater.auto_apply_deadline = None;
+                        self.updater.status_line = Some(
+                            self.i18n
+                                .tr("Đã hủy tải bản cập nhật.", "Cancelled update download.")
+                                .to_string(),
+                        );
+                        let msg = self
+                            .i18n
+                            .tr("Đã hủy tải bản cập nhật.", "Cancelled update download.")
+                            .to_string();
+                        self.push_toast(ToastKind::Info, msg);
+                    } else {
+                        match result {
+                            Ok(update) => {
+                                self.updater.last_error = false;
+                                self.updater.auto_apply_failed = false;
+                                let path = update.path.clone();
+                                self.updater.downloaded_file = Some(update);
+                                self.updater.status_line =
+                                    Some(if self.settings.language == Language::Vi {
+                                        format!("Đã sẵn sàng cài đặt: {}", path.display())
+                                    } else {
+                                        format!("Verified & ready to install: {}", path.display())
+                                    });
+                                let dismissed = self
+                                    .updater
+                                    .available
+                                    .as_ref()
+                                    .zip(self.updater.banner_dismissed_version.as_ref())
+                                    .is_some_and(|(rel, dis)| rel.version == *dis);
+                                if cfg!(not(target_os = "android"))
+                                    && self.settings.auto_apply_updates
+                                    && !dismissed
+                                    && self.is_idle_for_auto_update()
+                                {
+                                    self.updater.auto_apply_deadline =
+                                        Some(Instant::now() + Duration::from_secs(10));
+                                } else {
+                                    let msg = if self.settings.language == Language::Vi {
+                                        format!(
+                                            "Đã tải bản cập nhật sẵn sàng cài: {}",
+                                            path.file_name().unwrap_or_default().to_string_lossy()
+                                        )
+                                    } else {
+                                        format!(
+                                            "Update downloaded and ready: {}",
+                                            path.file_name().unwrap_or_default().to_string_lossy()
+                                        )
+                                    };
+                                    self.push_toast(ToastKind::Success, msg);
+                                }
+                            }
+                            Err(e) => {
+                                self.updater.last_error = true;
+                                self.updater.status_line = Some(e.clone());
+                                self.push_toast(ToastKind::Error, e);
+                            }
+                        }
                     }
-                    Err(e) => self.push_toast(ToastKind::Error, e),
+                }
+                AppAsyncEvent::ModSyncHostStarted { source_key, handle } => {
+                    if self.mod_sync.host_stopping.remove(&source_key) {
+                        handle.stop();
+                        self.mod_sync
+                            .host_statuses
+                            .insert(source_key, ModSyncHostStatus::Stopped);
+                    } else {
+                        let st = handle.current_status();
+                        self.mod_sync.host_statuses.insert(source_key.clone(), st);
+                        self.mod_sync.host_handles.insert(source_key, handle);
+                    }
+                }
+                AppAsyncEvent::ModSyncHostEvent(ev) => match ev {
+                    ModSyncHostEvent::StatusChanged { source_key, status } => {
+                        if let ModSyncHostStatus::Error(ref err) = status {
+                            self.push_toast(ToastKind::Error, err.clone());
+                        }
+                        if matches!(
+                            status,
+                            ModSyncHostStatus::Stopped | ModSyncHostStatus::Error(_)
+                        ) {
+                            self.mod_sync.host_handles.remove(&source_key);
+                        }
+                        self.mod_sync.host_statuses.insert(source_key, status);
+                    }
                 },
+                AppAsyncEvent::ModSyncClientProgress {
+                    profile_id,
+                    progress,
+                } => {
+                    if self.mod_sync.client_syncing_profile_id.as_deref()
+                        == Some(profile_id.as_str())
+                    {
+                        self.mod_sync.client_progress = Some(progress);
+                    }
+                }
+                AppAsyncEvent::ModSyncClientFinished {
+                    profile_id,
+                    result,
+                    cancelled,
+                    prelaunch_server,
+                } => {
+                    self.mod_sync.client_syncing_profile_id = None;
+                    self.mod_sync.client_cancel = None;
+                    self.mod_sync.client_progress = None;
+                    self.mod_sync
+                        .client_last_check_at
+                        .insert(profile_id.clone(), Instant::now());
+
+                    if cancelled {
+                        let msg = self
+                            .i18n
+                            .tr("Đã hủy đồng bộ mod.", "Cancelled mod sync.")
+                            .to_string();
+                        self.push_toast(ToastKind::Info, msg);
+                    } else {
+                        match result {
+                            Ok(report) => {
+                                self.mod_sync.client_last_error.remove(&profile_id);
+                                if let Some(cfg) = self.mod_sync.client_configs.get_mut(&profile_id)
+                                {
+                                    cfg.last_synced_revision = Some(report.revision);
+                                    cfg.last_synced_at_unix = Some(Utc::now().timestamp());
+                                    cfg.source_label = Some(report.source_name.clone());
+                                    cfg.game_version = Some(report.game_version.clone());
+                                    cfg.loader = Some(report.loader.clone());
+                                }
+                                self.save_mod_sync_client_config(&profile_id);
+                                self.mod_sync
+                                    .client_last_report
+                                    .insert(profile_id.clone(), report.clone());
+                                if self.home.selected_profile_id.as_deref()
+                                    == Some(profile_id.as_str())
+                                {
+                                    self.refresh_selected_profile_tabs();
+                                }
+
+                                if let Some(qp) = prelaunch_server {
+                                    if let (Some(prof), Some(acct)) = (
+                                        self.home
+                                            .profiles
+                                            .iter()
+                                            .find(|p| p.id == profile_id)
+                                            .cloned(),
+                                        self.selected_account().cloned(),
+                                    ) {
+                                        self.launch_profile_now(prof, acct, qp);
+                                    }
+                                } else {
+                                    let msg = if self.settings.language == Language::Vi {
+                                        if report.downloaded_files == 0
+                                            && report.renamed_files == 0
+                                            && report.deleted_files == 0
+                                        {
+                                            format!(
+                                                "Bộ mod đã mới nhất ({} mod khớp).",
+                                                report.skipped_files
+                                            )
+                                        } else {
+                                            format!(
+                                                "Đồng bộ xong: tải {}, đổi trạng thái {}, xóa {}, bỏ qua {}.",
+                                                report.downloaded_files,
+                                                report.renamed_files,
+                                                report.deleted_files,
+                                                report.skipped_files
+                                            )
+                                        }
+                                    } else if report.downloaded_files == 0
+                                        && report.renamed_files == 0
+                                        && report.deleted_files == 0
+                                    {
+                                        format!(
+                                            "Mods are up to date ({} matched).",
+                                            report.skipped_files
+                                        )
+                                    } else {
+                                        format!(
+                                            "Mod sync done: {} downloaded, {} toggled, {} removed, {} skipped.",
+                                            report.downloaded_files,
+                                            report.renamed_files,
+                                            report.deleted_files,
+                                            report.skipped_files
+                                        )
+                                    };
+                                    self.push_toast(ToastKind::Success, msg);
+                                }
+                            }
+                            Err(e) => {
+                                self.mod_sync
+                                    .client_last_error
+                                    .insert(profile_id, e.clone());
+                                let msg = if prelaunch_server.is_some() {
+                                    if self.settings.language == Language::Vi {
+                                        format!("Không thể đồng bộ mod trước khi vào game: {e}")
+                                    } else {
+                                        format!("Pre-launch mod sync failed: {e}")
+                                    }
+                                } else {
+                                    format!(
+                                        "{}: {e}",
+                                        self.i18n.tr("Lỗi đồng bộ mod", "Mod sync failed")
+                                    )
+                                };
+                                self.push_toast(ToastKind::Error, msg);
+                            }
+                        }
+                    }
+                }
                 AppAsyncEvent::CustomBackgroundSaved(dest) => {
                     self.custom_bg_tex = None;
                     self.settings.custom_background_path = Some(dest);
@@ -10059,6 +11179,15 @@ impl LauncherAppState {
     }
 
     pub fn shutdown_all_background_services(&self) {
+        if let Some(ref tok) = self.updater.download_cancel {
+            tok.cancel();
+        }
+        if let Some(ref tok) = self.mod_sync.client_cancel {
+            tok.cancel();
+        }
+        for handle in self.mod_sync.host_handles.values() {
+            handle.stop();
+        }
         self.lan_coordinator.shutdown_all();
         self.discord_rpc.shutdown();
         self.audio.shutdown();

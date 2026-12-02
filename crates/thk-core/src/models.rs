@@ -512,6 +512,10 @@ pub fn sanitize_font_scale(scale: f32) -> f32 {
     ((scale * 1000.0).round() / 1000.0).clamp(MIN_FONT_SCALE, MAX_FONT_SCALE)
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_font_scale() -> f32 {
     DEFAULT_FONT_SCALE
 }
@@ -531,6 +535,10 @@ pub struct AppSettings {
     pub custom_background_path: Option<PathBuf>,
     pub curseforge_api_key: Option<String>,
     pub auto_check_updates: bool,
+    #[serde(default = "default_true")]
+    pub auto_download_updates: bool,
+    #[serde(default = "default_true")]
+    pub auto_apply_updates: bool,
     pub github_repo: String,
     pub discord_client_id: Option<String>,
     pub setup_completed: bool,
@@ -575,6 +583,8 @@ impl Default for AppSettings {
             custom_background_path: None,
             curseforge_api_key: None,
             auto_check_updates: true,
+            auto_download_updates: true,
+            auto_apply_updates: true,
             github_repo: "PhamTriHien/TriHienKun_Laucher".to_string(),
             discord_client_id: None,
             setup_completed: false,
@@ -610,4 +620,19 @@ pub struct DownloadProgress {
     pub total_bytes: u64,
     pub bytes_per_sec: u64,
     pub percent: f32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_json_defaults_auto_update_flags_true() {
+        let legacy_json =
+            r#"{"auto_check_updates":true,"github_repo":"PhamTriHien/TriHienKun_Laucher"}"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.auto_check_updates);
+        assert!(parsed.auto_download_updates);
+        assert!(parsed.auto_apply_updates);
+    }
 }

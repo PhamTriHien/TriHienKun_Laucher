@@ -2,6 +2,7 @@
 
 pub mod direct_host;
 pub mod discord_rpc;
+pub mod ftp_mod_sync;
 pub mod lan_tunnel;
 pub mod ping;
 pub mod virtual_port;
@@ -15,6 +16,14 @@ pub use direct_host::{
     DirectPortHostHandle, NetworkInterfaceEntry, UpnpPortStatus,
 };
 pub use discord_rpc::{DiscordPresenceState, DiscordRpcService, DEFAULT_DISCORD_APP_ID};
+pub use ftp_mod_sync::{
+    decode_mod_sync_key, delete_mod_sync_secret, encode_mod_sync_key, generate_auth_token,
+    load_mod_sync_secret, save_mod_sync_secret, start_mod_sync_host, sync_mods_from_key,
+    ModDirectoryIndex, ModSourceMeta, ModSyncClientOptions, ModSyncClientProgress,
+    ModSyncFileEntry, ModSyncHostConfig, ModSyncHostEvent, ModSyncHostHandle, ModSyncHostInfo,
+    ModSyncHostStatus, ModSyncKeyPayload, ModSyncManifest, ModSyncReport, ModSyncTransportKind,
+    SyncPlan, MOD_SYNC_KEY_VERSION,
+};
 pub use lan_tunnel::{
     is_local_interface_ipv4, normalize_bore_server_input, parse_lan_announcement,
     start_bore_tunnel, BoreTunnelHandle, LanShareCoordinator, LanTunnelEvent, LanWorldAnnouncement,
