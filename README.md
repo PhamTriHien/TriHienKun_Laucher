@@ -190,7 +190,7 @@ Các gói phát hành mới nhất tại [GitHub Releases](https://github.com/Ph
 ## Tính năng
 
 - **Profile & Mod Loader**: Cài đặt và chạy song song Vanilla, Fabric, Quilt, Forge (`1.7.10` trở lên) và NeoForge; nhân bản Profile, đặt độ phân giải riêng, sửa tệp cấu hình, thống kê giờ chơi và gợi ý sửa lỗi khi game crash.
-- **Kho nội dung 5 nguồn & Clone Git Modpack**: Tìm kiếm, tải về và cập nhật hàng loạt Modpack, Mod, Shader, Resource Pack và Plugin từ Modrinth, CurseForge, FTB Modpacks, Technic và Spiget, nhập gói `.mrpack` / `.zip` từ máy, hoặc clone và đồng bộ Modpack Client/Server trực tiếp từ nhánh Git qua tệp manifest kiểm tra `SHA-256`.
+- **Kho nội dung 5 nguồn & Clone Git Modpack**: Tìm kiếm, tải về và cập nhật hàng loạt Modpack, Mod, Shader, Resource Pack và Plugin từ Modrinth, CurseForge, FTB Modpacks, Technic và Spiget, nhập gói `.mrpack` / `.zip` từ máy, hoặc clone và đồng bộ Modpack Client/Server trực tiếp từ nhánh Git qua tệp manifest kiểm tra `SHA-256` kèm tự động phát hiện bản cập nhật và đồng bộ trước khi vào game.
 - **Tài khoản & nhân vật 3D**: Đăng nhập Microsoft OAuth2 (đồng bộ và đổi Skin/Cape trực tiếp với Mojang) hoặc dùng tài khoản Offline kèm máy chủ Yggdrasil cục bộ để hiển thị Skin, Cape và Elytra trong game.
 - **Quản lý Java tự động**: Tự tải bản GraalVM hoặc Mojang JRE phù hợp với từng phiên bản Minecraft trên máy tính (hỗ trợ cài thêm Adoptium Temurin, Azul Zulu) và tự cài OpenJDK ARM64 trên Android.
 - **Máy chủ cục bộ**: Khởi tạo 10 lõi máy chủ (Paper, Purpur, Folia, Vanilla, Fabric, Forge, NeoForge, Arclight, Mohist, SpongeVanilla) hoặc tạo máy chủ từ gói Modpack; theo dõi CPU, RAM, TPS/MSPT, Ping, chỉnh `server.properties`, phân quyền người chơi và đẩy dữ liệu qua FTP/FTPS.

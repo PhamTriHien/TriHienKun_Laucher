@@ -97,6 +97,10 @@ pub struct ResolvedGitModpackSource {
     pub manifest_url: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitModpackBinding {
     pub repo: String,
@@ -113,6 +117,22 @@ pub struct GitModpackBinding {
     pub managed_files: BTreeMap<String, String>,
     #[serde(default)]
     pub last_synced_at: i64,
+    #[serde(default = "default_true")]
+    pub auto_sync_before_launch: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitModpackUpdateCheck {
+    pub current_wave: String,
+    pub remote_wave: String,
+    pub current_version: String,
+    pub remote_version: String,
+    pub added_files: usize,
+    pub updated_files: usize,
+    pub removed_files: usize,
+    pub updated_archives: usize,
+    pub has_updates: bool,
+    pub checked_at: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -488,6 +508,79 @@ pub async fn fetch_git_modpack_manifest(
     Ok((source, manifest))
 }
 
+pub fn compare_manifest_against_binding(
+    binding: &GitModpackBinding,
+    manifest: &GitModpackManifest,
+) -> ThkResult<GitModpackUpdateCheck> {
+    let mut remote_managed_files = BTreeMap::new();
+    for entry in &manifest.files {
+        if !entry.side.matches_target(binding.side) || entry.preserve_if_exists {
+            continue;
+        }
+        let rel = normalize_manifest_rel_path(&entry.path, false)?;
+        remote_managed_files.insert(rel, entry.sha256.trim().to_ascii_lowercase());
+    }
+
+    let mut added_files = 0usize;
+    let mut updated_files = 0usize;
+    for (rel, sha) in &remote_managed_files {
+        match binding.managed_files.get(rel) {
+            None => added_files += 1,
+            Some(prev_sha) if !prev_sha.eq_ignore_ascii_case(sha) => updated_files += 1,
+            Some(_) => {}
+        }
+    }
+
+    let removed_files = binding
+        .managed_files
+        .keys()
+        .filter(|rel| !remote_managed_files.contains_key(*rel))
+        .count();
+
+    let mut updated_archives = 0usize;
+    for arch in &manifest.archives {
+        if !arch.side.matches_target(binding.side) {
+            continue;
+        }
+        let expected_sha = arch.sha256.trim().to_ascii_lowercase();
+        match binding.installed_archives.get(&arch.id) {
+            Some(prev) if prev.eq_ignore_ascii_case(&expected_sha) => {}
+            _ => updated_archives += 1,
+        }
+    }
+
+    let has_updates = binding.installed_wave != manifest.wave
+        || binding.installed_version != manifest.version
+        || added_files > 0
+        || updated_files > 0
+        || removed_files > 0
+        || updated_archives > 0;
+
+    Ok(GitModpackUpdateCheck {
+        current_wave: binding.installed_wave.clone(),
+        remote_wave: manifest.wave.clone(),
+        current_version: binding.installed_version.clone(),
+        remote_version: manifest.version.clone(),
+        added_files,
+        updated_files,
+        removed_files,
+        updated_archives,
+        has_updates,
+        checked_at: Utc::now().timestamp(),
+    })
+}
+
+pub async fn check_git_modpack_update(
+    downloader: &DownloadManager,
+    binding: &GitModpackBinding,
+) -> ThkResult<GitModpackUpdateCheck> {
+    let manifest: GitModpackManifest = downloader
+        .get_json_with_headers(&binding.manifest_url, &[("Cache-Control", "no-cache")])
+        .await?;
+    validate_git_modpack_manifest(&manifest)?;
+    compare_manifest_against_binding(binding, &manifest)
+}
+
 pub fn manifest_side_counts(
     manifest: &GitModpackManifest,
     target: GitModpackTargetSide,
@@ -742,6 +835,7 @@ where
         installed_archives,
         managed_files,
         last_synced_at: now,
+        auto_sync_before_launch: target == GitModpackTargetSide::Client,
     };
 
     Ok(GitModpackInstallOutcome {
@@ -1450,6 +1544,184 @@ mod tests {
         assert!(!bad_dir.join("mods/bad.jar").exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn check_git_modpack_update_detects_same_wave_sha_changes_additions_removals_and_archives(
+    ) {
+        let legacy_json = r#"{
+            "repo": "PhamTriHien/TriHienKun_Modpack",
+            "branch": "trihienkun-modpack",
+            "manifest_url": "http://127.0.0.1/modpack-manifest.json",
+            "side": "client",
+            "pack_id": "test-pack",
+            "pack_name": "Test Pack",
+            "installed_wave": "V1",
+            "installed_version": "26.3-v1",
+            "installed_archives": {},
+            "managed_files": {},
+            "last_synced_at": 100
+        }"#;
+        let legacy_binding: GitModpackBinding =
+            serde_json::from_str(legacy_json).expect("legacy binding");
+        assert!(legacy_binding.auto_sync_before_launch);
+
+        let sha_mod_a = "1".repeat(64);
+        let sha_mod_a_new = "2".repeat(64);
+        let sha_mod_b = "3".repeat(64);
+        let sha_mod_c = "4".repeat(64);
+        let sha_srv = "5".repeat(64);
+        let sha_opts_v1 = "6".repeat(64);
+        let sha_opts_v2 = "7".repeat(64);
+        let sha_arch_v1 = "8".repeat(64);
+        let sha_arch_v2 = "9".repeat(64);
+
+        let base_manifest = GitModpackManifest {
+            schema_version: 1,
+            id: "test-pack".into(),
+            name: "Test Pack".into(),
+            wave: "V1".into(),
+            version: "26.3-v1".into(),
+            description: String::new(),
+            minecraft_version: "26.3".into(),
+            loader: "fabric".into(),
+            loader_version: Some("0.20.1".into()),
+            java_version: Some(25),
+            recommended_client_ram_mb: Some(8192),
+            recommended_server_ram_mb: Some(6144),
+            files: vec![
+                GitModpackFileEntry {
+                    path: "mods/a.jar".into(),
+                    side: GitModpackSide::Both,
+                    size: 100,
+                    sha256: sha_mod_a.clone(),
+                    sha1: None,
+                    sha512: None,
+                    urls: vec!["https://example.invalid/a.jar".into()],
+                    preserve_if_exists: false,
+                },
+                GitModpackFileEntry {
+                    path: "mods/b.jar".into(),
+                    side: GitModpackSide::Client,
+                    size: 100,
+                    sha256: sha_mod_b.clone(),
+                    sha1: None,
+                    sha512: None,
+                    urls: vec!["https://example.invalid/b.jar".into()],
+                    preserve_if_exists: false,
+                },
+                GitModpackFileEntry {
+                    path: "mods/srv.jar".into(),
+                    side: GitModpackSide::Server,
+                    size: 100,
+                    sha256: sha_srv.clone(),
+                    sha1: None,
+                    sha512: None,
+                    urls: vec!["https://example.invalid/srv.jar".into()],
+                    preserve_if_exists: false,
+                },
+                GitModpackFileEntry {
+                    path: "options.txt".into(),
+                    side: GitModpackSide::Client,
+                    size: 50,
+                    sha256: sha_opts_v1,
+                    sha1: None,
+                    sha512: None,
+                    urls: vec!["https://example.invalid/options.txt".into()],
+                    preserve_if_exists: true,
+                },
+            ],
+            archives: vec![GitModpackArchiveEntry {
+                id: "cfg-bundle".into(),
+                side: GitModpackSide::Both,
+                extract_to: "config".into(),
+                size: 200,
+                sha256: sha_arch_v1.clone(),
+                urls: vec!["https://example.invalid/cfg.zip".into()],
+            }],
+        };
+
+        let mut managed_files = BTreeMap::new();
+        managed_files.insert("mods/a.jar".into(), sha_mod_a);
+        managed_files.insert("mods/b.jar".into(), sha_mod_b);
+        let mut installed_archives = BTreeMap::new();
+        installed_archives.insert("cfg-bundle".into(), sha_arch_v1);
+
+        let mut binding = GitModpackBinding {
+            repo: "PhamTriHien/TriHienKun_Modpack".into(),
+            branch: "trihienkun-modpack".into(),
+            manifest_url: String::new(),
+            side: GitModpackTargetSide::Client,
+            pack_id: "test-pack".into(),
+            pack_name: "Test Pack".into(),
+            installed_wave: "V1".into(),
+            installed_version: "26.3-v1".into(),
+            installed_archives,
+            managed_files,
+            last_synced_at: 100,
+            auto_sync_before_launch: true,
+        };
+
+        let same_check =
+            compare_manifest_against_binding(&binding, &base_manifest).expect("same check");
+        assert!(!same_check.has_updates);
+        assert_eq!(same_check.added_files, 0);
+        assert_eq!(same_check.updated_files, 0);
+        assert_eq!(same_check.removed_files, 0);
+        assert_eq!(same_check.updated_archives, 0);
+
+        // User-editable preserve_if_exists and server-only changes must not trigger Client updates.
+        let mut ignored_manifest = base_manifest.clone();
+        ignored_manifest.files[2].sha256 = "f".repeat(64);
+        ignored_manifest.files[3].sha256 = sha_opts_v2;
+        let ignored_check =
+            compare_manifest_against_binding(&binding, &ignored_manifest).expect("ignored check");
+        assert!(!ignored_check.has_updates);
+
+        // Same-wave deltas: mods/a updated, mods/b removed, mods/c added, cfg-bundle updated.
+        let mut same_wave_delta = base_manifest.clone();
+        same_wave_delta.files[0].sha256 = sha_mod_a_new;
+        same_wave_delta.files.remove(1);
+        same_wave_delta.files.push(GitModpackFileEntry {
+            path: "mods/c.jar".into(),
+            side: GitModpackSide::Client,
+            size: 120,
+            sha256: sha_mod_c,
+            sha1: None,
+            sha512: None,
+            urls: vec!["https://example.invalid/c.jar".into()],
+            preserve_if_exists: false,
+        });
+        same_wave_delta.archives[0].sha256 = sha_arch_v2;
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/modpack-manifest.json".into(),
+            serde_json::to_vec(&same_wave_delta).expect("serialize delta manifest"),
+        );
+        let (base_url, _state) = spawn_mock_http(routes).await;
+        binding.manifest_url = format!("{base_url}/modpack-manifest.json");
+        let dl = DownloadManager::new().expect("dl");
+
+        let remote_check = check_git_modpack_update(&dl, &binding)
+            .await
+            .expect("remote update check");
+        assert!(remote_check.has_updates);
+        assert_eq!(remote_check.current_wave, "V1");
+        assert_eq!(remote_check.remote_wave, "V1");
+        assert_eq!(remote_check.updated_files, 1);
+        assert_eq!(remote_check.added_files, 1);
+        assert_eq!(remote_check.removed_files, 1);
+        assert_eq!(remote_check.updated_archives, 1);
+
+        // Wave-only bump even without file deltas should still report has_updates.
+        let mut wave_bump = base_manifest;
+        wave_bump.wave = "V2".into();
+        wave_bump.version = "26.3-v2".into();
+        let wave_check =
+            compare_manifest_against_binding(&binding, &wave_bump).expect("wave check");
+        assert!(wave_check.has_updates);
+        assert_eq!(wave_check.remote_wave, "V2");
     }
 
     #[tokio::test]

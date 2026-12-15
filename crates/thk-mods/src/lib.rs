@@ -18,10 +18,11 @@ pub use curseforge::{
 };
 pub use ftb::{install_ftb_modpack_version, populate_server_from_ftb_version};
 pub use git_pack::{
-    fetch_git_modpack_manifest, install_git_modpack, manifest_side_counts, parse_git_modpack_input,
-    sync_git_modpack, validate_git_modpack_manifest, GitModpackArchiveEntry, GitModpackBinding,
-    GitModpackFileEntry, GitModpackInstallOutcome, GitModpackManifest, GitModpackSide,
-    GitModpackSyncSummary, GitModpackTargetSide, ResolvedGitModpackSource,
+    check_git_modpack_update, compare_manifest_against_binding, fetch_git_modpack_manifest,
+    install_git_modpack, manifest_side_counts, parse_git_modpack_input, sync_git_modpack,
+    validate_git_modpack_manifest, GitModpackArchiveEntry, GitModpackBinding, GitModpackFileEntry,
+    GitModpackInstallOutcome, GitModpackManifest, GitModpackSide, GitModpackSyncSummary,
+    GitModpackTargetSide, GitModpackUpdateCheck, ResolvedGitModpackSource,
     DEFAULT_GIT_MODPACK_BRANCH, DEFAULT_GIT_MODPACK_REPO,
 };
 pub use matcher::{

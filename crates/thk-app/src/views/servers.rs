@@ -302,6 +302,17 @@ pub fn render_servers_view(app: &mut LauncherAppState, ui: &mut egui::Ui) {
 
             render_server_header(app, ui, &srv);
             ui.add_space(8.0);
+            if let Some(binding) = app.servers.selected_server_git_binding.clone() {
+                crate::views::git_pack::render_git_pack_update_banner(
+                    app,
+                    ui,
+                    true,
+                    &srv.id,
+                    &binding,
+                    "srv_git_pack_update_banner",
+                    8.0,
+                );
+            }
             render_server_tabs_bar(app, ui);
             ui.add_space(8.0);
             render_active_server_tab(app, ui, &srv, true, viewport_h);
@@ -1540,21 +1551,10 @@ fn render_tab_plugins_mods(
                     app.open_mod_sync_modal_for_server(srv.id.clone());
                 }
 
-                if let Some(ref binding) = app.servers.selected_server_git_binding.clone() {
-                    let syncing_this = app.git_pack_syncing_id.as_deref()
-                        == Some(format!("server:{}", srv.id).as_str());
-                    ui.add_enabled_ui(!syncing_this && app.git_pack_syncing_id.is_none(), |ui| {
-                        let sync_lbl = if syncing_this {
-                            app.i18n.tr("Đang đồng bộ Git...", "Syncing Git...")
-                        } else {
-                            app.i18n.tr("Đồng bộ Git", "Sync Git")
-                        };
-                        if primary_icon_button(ui, VectorIcon::Refresh, sync_lbl).clicked() {
-                            app.click_sfx();
-                            app.start_git_pack_sync_for_server(srv.id.clone());
-                        }
-                    });
-                    badge(ui, &format!("Git: {}", binding.installed_wave), ACCENT_CYAN);
+                if let Some(binding) = app.servers.selected_server_git_binding.clone() {
+                    crate::views::git_pack::render_git_pack_sync_toolbar(
+                        app, ui, true, &srv.id, &binding,
+                    );
                 }
             });
 

@@ -40,8 +40,8 @@ use thk_launcher::{
     VersionSummary,
 };
 use thk_mods::{
-    check_local_content_updates, delete_local_content, delete_local_world,
-    delete_server_addon_file, enrich_unmatched_via_curseforge_fingerprint,
+    check_git_modpack_update, check_local_content_updates, delete_local_content,
+    delete_local_world, delete_server_addon_file, enrich_unmatched_via_curseforge_fingerprint,
     enrich_unmatched_via_modrinth_sha1, fetch_git_modpack_manifest, fetch_provider_project,
     fetch_provider_versions, import_curseforge_zip, import_mrpack_archive, import_server_addon_jar,
     inspect_modpack_for_server, install_curseforge_content, install_curseforge_modpack_version,
@@ -53,10 +53,11 @@ use thk_mods::{
     populate_server_from_profile, resolve_optimization_suggestions, search_provider,
     sync_git_modpack, target_supports_optimizations, toggle_local_content,
     toggle_server_addon_file, ContentUpdateCandidate, GitModpackBinding, GitModpackManifest,
-    GitModpackSyncSummary, GitModpackTargetSide, ImportedPackMetadata, LocalContentItem,
-    LocalWorldInfo, OptimizationTarget, ProjectDetail, ProjectSummary, ProjectVersion,
-    ResolvedGitModpackSource, ResolvedOptimizationSuggestion, SearchQuery, SearchSort,
-    ServerAddonFile, ServerModpackInspection, DEFAULT_GIT_MODPACK_BRANCH, DEFAULT_GIT_MODPACK_REPO,
+    GitModpackSyncSummary, GitModpackTargetSide, GitModpackUpdateCheck, ImportedPackMetadata,
+    LocalContentItem, LocalWorldInfo, OptimizationTarget, ProjectDetail, ProjectSummary,
+    ProjectVersion, ResolvedGitModpackSource, ResolvedOptimizationSuggestion, SearchQuery,
+    SearchSort, ServerAddonFile, ServerModpackInspection, DEFAULT_GIT_MODPACK_BRANCH,
+    DEFAULT_GIT_MODPACK_REPO,
 };
 use thk_network::{
     decode_mod_sync_key, delete_mod_sync_secret, derive_permanent_room_code,
@@ -328,12 +329,19 @@ pub enum AppAsyncEvent {
         result: Result<ModpackInstallOutcome, String>,
         cancelled: bool,
     },
+    GitPackUpdateChecked {
+        target_key: String,
+        notify_if_latest: bool,
+        result: Result<GitModpackUpdateCheck, String>,
+    },
     GitPackSyncFinished {
         target_key: String,
         is_server: bool,
         target_id: String,
         result: Result<GitModpackSyncSummary, String>,
         cancelled: bool,
+        prelaunch_server: Option<Option<String>>,
+        prelaunch_warning: Option<String>,
     },
     ModpackSearchCompleted {
         seq: u64,
@@ -1392,6 +1400,9 @@ pub struct LauncherAppState {
     pub git_pack_cancel: Option<CancellationToken>,
     pub git_pack_syncing_id: Option<String>,
     pub git_pack_sync_cancel: Option<CancellationToken>,
+    pub git_pack_updates: BTreeMap<String, GitModpackUpdateCheck>,
+    pub git_pack_checking_keys: HashSet<String>,
+    pub git_pack_last_checked_at: HashMap<String, Instant>,
     pub recovery_artifacts: Vec<RecoveryArtifact>,
     pub confirm_clear_recovery: bool,
     pub confirm_clear_cache: bool,
@@ -1592,6 +1603,9 @@ impl LauncherAppState {
             git_pack_cancel: None,
             git_pack_syncing_id: None,
             git_pack_sync_cancel: None,
+            git_pack_updates: BTreeMap::new(),
+            git_pack_checking_keys: HashSet::new(),
+            git_pack_last_checked_at: HashMap::new(),
             recovery_artifacts: Vec::new(),
             confirm_clear_recovery: false,
             confirm_clear_cache: false,
@@ -1652,6 +1666,7 @@ impl LauncherAppState {
         app.sync_selected_server_room_config();
         app.sync_selected_profile_git_binding();
         app.sync_selected_server_git_binding();
+        app.tick_git_pack_updates();
         app.load_persisted_mod_sync_configs();
         app.refresh_mojang_versions();
         app.refresh_selected_profile_tabs();
@@ -2390,7 +2405,7 @@ impl LauncherAppState {
 
     pub fn select_profile(&mut self, profile_id: String) {
         let _ = self.db.set_kv("selected_profile_id", Some(&profile_id));
-        self.home.selected_profile_id = Some(profile_id);
+        self.home.selected_profile_id = Some(profile_id.clone());
         self.home.current_rel_dir.clear();
         self.home.editing_file_rel = None;
         self.home.selected_entries.clear();
@@ -2398,6 +2413,9 @@ impl LauncherAppState {
         self.sync_profile_edit_draft();
         self.sync_selected_profile_git_binding();
         self.refresh_selected_profile_tabs();
+        if self.home.selected_profile_git_binding.is_some() {
+            self.maybe_check_git_pack_update(false, &profile_id);
+        }
     }
 
     pub fn select_account(&mut self, account_id: String) {
@@ -2406,7 +2424,7 @@ impl LauncherAppState {
     }
 
     pub fn select_server(&mut self, server_id: String) {
-        self.servers.selected_server_id = Some(server_id);
+        self.servers.selected_server_id = Some(server_id.clone());
         self.servers.current_rel_dir.clear();
         self.servers.editing_file_rel = None;
         self.servers.selected_entries.clear();
@@ -2416,6 +2434,9 @@ impl LauncherAppState {
         self.sync_selected_server_room_config();
         self.sync_selected_server_git_binding();
         self.refresh_selected_server_tabs();
+        if self.servers.selected_server_git_binding.is_some() {
+            self.maybe_check_git_pack_update(true, &server_id);
+        }
     }
 
     pub fn sync_server_edit_draft(&mut self) {
@@ -2678,6 +2699,10 @@ impl LauncherAppState {
                 let _ = self
                     .db
                     .set_kv(&format!("git_pack_profile:{profile_id}"), None);
+                let git_key = format!("profile:{profile_id}");
+                self.git_pack_updates.remove(&git_key);
+                self.git_pack_checking_keys.remove(&git_key);
+                self.git_pack_last_checked_at.remove(&git_key);
                 let _ = delete_mod_sync_secret(&format!("mod-sync-client:{profile_id}"));
                 self.mod_sync.host_configs.remove(&host_key);
                 self.mod_sync.host_statuses.remove(&host_key);
@@ -2782,6 +2807,10 @@ impl LauncherAppState {
                 let _ = self
                     .db
                     .set_kv(&format!("git_pack_server:{server_id}"), None);
+                let git_key = format!("server:{server_id}");
+                self.git_pack_updates.remove(&git_key);
+                self.git_pack_checking_keys.remove(&git_key);
+                self.git_pack_last_checked_at.remove(&git_key);
                 let host_key = format!("server:{server_id}");
                 self.stop_mod_sync_host_for(&host_key);
                 let _ = self.db.set_kv(&format!("mod_sync_host:{host_key}"), None);
@@ -4096,18 +4125,28 @@ impl LauncherAppState {
         });
     }
 
+    fn load_profile_git_binding(&self, profile_id: &str) -> Option<GitModpackBinding> {
+        self.db
+            .get_kv(&format!("git_pack_profile:{profile_id}"))
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<GitModpackBinding>(&raw).ok())
+    }
+
+    fn load_server_git_binding(&self, server_id: &str) -> Option<GitModpackBinding> {
+        self.db
+            .get_kv(&format!("git_pack_server:{server_id}"))
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<GitModpackBinding>(&raw).ok())
+    }
+
     pub fn sync_selected_profile_git_binding(&mut self) {
         self.home.selected_profile_git_binding = self
             .home
             .selected_profile_id
             .as_deref()
-            .and_then(|pid| {
-                self.db
-                    .get_kv(&format!("git_pack_profile:{pid}"))
-                    .ok()
-                    .flatten()
-            })
-            .and_then(|raw| serde_json::from_str::<GitModpackBinding>(&raw).ok());
+            .and_then(|pid| self.load_profile_git_binding(pid));
     }
 
     pub fn sync_selected_server_git_binding(&mut self) {
@@ -4115,13 +4154,80 @@ impl LauncherAppState {
             .servers
             .selected_server_id
             .as_deref()
-            .and_then(|sid| {
-                self.db
-                    .get_kv(&format!("git_pack_server:{sid}"))
-                    .ok()
-                    .flatten()
-            })
-            .and_then(|raw| serde_json::from_str::<GitModpackBinding>(&raw).ok());
+            .and_then(|sid| self.load_server_git_binding(sid));
+    }
+
+    pub fn set_git_pack_auto_sync(&mut self, profile_id: &str, enabled: bool) {
+        let Some(mut binding) = self.load_profile_git_binding(profile_id) else {
+            return;
+        };
+        binding.auto_sync_before_launch = enabled;
+        if let Ok(json) = serde_json::to_string(&binding) {
+            let _ = self
+                .db
+                .set_kv(&format!("git_pack_profile:{profile_id}"), Some(&json));
+            if self.home.selected_profile_id.as_deref() == Some(profile_id) {
+                self.home.selected_profile_git_binding = Some(binding);
+            }
+        }
+    }
+
+    fn maybe_check_git_pack_update(&mut self, is_server: bool, target_id: &str) {
+        const GIT_PACK_CHECK_INTERVAL_SECS: u64 = 600;
+        let target_key = if is_server {
+            format!("server:{target_id}")
+        } else {
+            format!("profile:{target_id}")
+        };
+        let due = self
+            .git_pack_last_checked_at
+            .get(&target_key)
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(GIT_PACK_CHECK_INTERVAL_SECS));
+        if due {
+            self.check_git_pack_update_for(is_server, target_id.to_string(), false);
+        }
+    }
+
+    pub fn check_git_pack_update_for(
+        &mut self,
+        is_server: bool,
+        target_id: String,
+        notify_if_latest: bool,
+    ) {
+        let target_key = if is_server {
+            format!("server:{target_id}")
+        } else {
+            format!("profile:{target_id}")
+        };
+        if self.git_pack_checking_keys.contains(&target_key)
+            || self.git_pack_syncing_id.as_deref() == Some(target_key.as_str())
+        {
+            return;
+        }
+        let binding = if is_server {
+            self.load_server_git_binding(&target_id)
+        } else {
+            self.load_profile_git_binding(&target_id)
+        };
+        let Some(binding) = binding else {
+            return;
+        };
+
+        self.git_pack_checking_keys.insert(target_key.clone());
+        let dl = self.downloader.clone();
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            let res = check_git_modpack_update(&dl, &binding)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppAsyncEvent::GitPackUpdateChecked {
+                target_key,
+                notify_if_latest,
+                result: res,
+            });
+            ctx.request_repaint();
+        });
     }
 
     pub fn open_git_pack_modal(&mut self, default_target: ModpackInstallTarget) {
@@ -4439,6 +4545,14 @@ impl LauncherAppState {
     }
 
     pub fn start_git_pack_sync_for_profile(&mut self, profile_id: String) {
+        self.start_git_pack_sync_for_profile_inner(profile_id, None);
+    }
+
+    fn start_git_pack_sync_for_profile_inner(
+        &mut self,
+        profile_id: String,
+        prelaunch_server: Option<Option<String>>,
+    ) {
         if self.git_pack_syncing_id.is_some() {
             let msg = self
                 .i18n
@@ -4476,10 +4590,7 @@ impl LauncherAppState {
             return;
         };
         let kv_key = format!("git_pack_profile:{profile_id}");
-        let Ok(Some(binding_raw)) = self.db.get_kv(&kv_key) else {
-            return;
-        };
-        let Ok(binding) = serde_json::from_str::<GitModpackBinding>(&binding_raw) else {
+        let Some(binding) = self.load_profile_git_binding(&profile_id) else {
             return;
         };
 
@@ -4507,7 +4618,69 @@ impl LauncherAppState {
                 ctx_p.request_repaint();
             };
 
+            let mut prelaunch_warning: Option<String> = None;
             let res: thk_core::ThkResult<GitModpackSyncSummary> = async {
+                if prelaunch_server.is_some() {
+                    on_prog(DownloadProgress {
+                        phase: "Checking Git Updates".into(),
+                        message: format!("Checking manifest ({})...", binding.branch),
+                        completed_files: 0,
+                        total_files: 1,
+                        downloaded_bytes: 0,
+                        total_bytes: 0,
+                        bytes_per_sec: 0,
+                        percent: 5.0,
+                    });
+                    let check_res = tokio::select! {
+                        res = check_git_modpack_update(&dl, &binding) => res,
+                        _ = cancel.cancelled() => return Err(thk_core::ThkError::Cancelled),
+                    };
+                    match check_res {
+                        Ok(check) => {
+                            let _ = tx.send(AppAsyncEvent::GitPackUpdateChecked {
+                                target_key: target_key.clone(),
+                                notify_if_latest: false,
+                                result: Ok(check.clone()),
+                            });
+                            if !check.has_updates {
+                                return Ok(GitModpackSyncSummary {
+                                    previous_wave: binding.installed_wave.clone(),
+                                    new_wave: binding.installed_wave.clone(),
+                                    game_version: prof.game_version.clone(),
+                                    loader: prof.loader,
+                                    loader_version: prof.loader_version.clone(),
+                                    downloaded_files: 0,
+                                    removed_files: 0,
+                                    updated_archives: 0,
+                                    skipped_files: 0,
+                                    skipped_archives: 0,
+                                    binding: binding.clone(),
+                                    installed_content: Vec::new(),
+                                    removed_content: Vec::new(),
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            prelaunch_warning = Some(err.to_string());
+                            return Ok(GitModpackSyncSummary {
+                                previous_wave: binding.installed_wave.clone(),
+                                new_wave: binding.installed_wave.clone(),
+                                game_version: prof.game_version.clone(),
+                                loader: prof.loader,
+                                loader_version: prof.loader_version.clone(),
+                                downloaded_files: 0,
+                                removed_files: 0,
+                                updated_archives: 0,
+                                skipped_files: 0,
+                                skipped_archives: 0,
+                                binding: binding.clone(),
+                                installed_content: Vec::new(),
+                                removed_content: Vec::new(),
+                            });
+                        }
+                    }
+                }
+
                 let summary = sync_git_modpack(
                     &dl,
                     &binding,
@@ -4572,6 +4745,8 @@ impl LauncherAppState {
                 target_id: profile_id,
                 result: res.map_err(|e| e.to_string()),
                 cancelled,
+                prelaunch_server,
+                prelaunch_warning,
             });
             ctx.request_repaint();
         });
@@ -4709,6 +4884,8 @@ impl LauncherAppState {
                 target_id: server_id,
                 result: res.map_err(|e| e.to_string()),
                 cancelled,
+                prelaunch_server: None,
+                prelaunch_warning: None,
             });
             ctx.request_repaint();
         });
@@ -4762,6 +4939,25 @@ impl LauncherAppState {
                 return;
             }
             self.start_mod_sync_client_for(&profile.id.clone(), Some(quick_play_server));
+            return;
+        }
+
+        if self
+            .load_profile_git_binding(&profile.id)
+            .is_some_and(|b| b.auto_sync_before_launch)
+        {
+            if self.git_pack_syncing_id.is_some() {
+                let msg = self
+                    .i18n
+                    .tr(
+                        "Đang đồng bộ Git Modpack, vui lòng đợi hoàn tất rồi vào game.",
+                        "Git Modpack sync is in progress, please wait before launching.",
+                    )
+                    .to_string();
+                self.push_toast(ToastKind::Info, msg);
+                return;
+            }
+            self.start_git_pack_sync_for_profile_inner(profile.id.clone(), Some(quick_play_server));
             return;
         }
 
@@ -10146,6 +10342,21 @@ impl LauncherAppState {
         }
     }
 
+    pub fn tick_git_pack_updates(&mut self) {
+        if let (Some(pid), Some(_)) = (
+            self.home.selected_profile_id.clone(),
+            self.home.selected_profile_git_binding.as_ref(),
+        ) {
+            self.maybe_check_git_pack_update(false, &pid);
+        }
+        if let (Some(sid), Some(_)) = (
+            self.servers.selected_server_id.clone(),
+            self.servers.selected_server_git_binding.as_ref(),
+        ) {
+            self.maybe_check_git_pack_update(true, &sid);
+        }
+    }
+
     pub fn tick_mod_sync(&mut self) {
         if self.mod_sync.client_syncing_profile_id.is_some() {
             return;
@@ -10697,6 +10908,10 @@ impl LauncherAppState {
                                 self.git_pack_modal = None;
                                 self.home.profiles = self.db.list_profiles().unwrap_or_default();
                                 self.section = ActiveSection::Home;
+                                let git_key = format!("profile:{pid}");
+                                self.git_pack_last_checked_at
+                                    .insert(git_key.clone(), Instant::now());
+                                self.git_pack_updates.remove(&git_key);
                                 self.select_profile(pid);
                                 let msg = if self.settings.language == Language::Vi {
                                     format!("Đã clone Profile Modpack '{pname}' sẵn sàng chơi!")
@@ -10711,6 +10926,10 @@ impl LauncherAppState {
                                 self.git_pack_modal = None;
                                 self.servers.servers = self.db.list_servers().unwrap_or_default();
                                 self.section = ActiveSection::Servers;
+                                let git_key = format!("server:{sid}");
+                                self.git_pack_last_checked_at
+                                    .insert(git_key.clone(), Instant::now());
+                                self.git_pack_updates.remove(&git_key);
                                 self.select_server(sid);
                                 let msg = if self.settings.language == Language::Vi {
                                     format!("Đã clone máy chủ Modpack '{sname}' sẵn sàng chạy!")
@@ -10740,12 +10959,99 @@ impl LauncherAppState {
                         }
                     }
                 }
+                AppAsyncEvent::GitPackUpdateChecked {
+                    target_key,
+                    notify_if_latest,
+                    result,
+                } => {
+                    self.git_pack_checking_keys.remove(&target_key);
+                    self.git_pack_last_checked_at
+                        .insert(target_key.clone(), Instant::now());
+                    match result {
+                        Ok(check) => {
+                            let newly_flagged = check.has_updates
+                                && !self.git_pack_updates.get(&target_key).is_some_and(|prev| {
+                                    prev.has_updates
+                                        && prev.remote_wave == check.remote_wave
+                                        && prev.added_files == check.added_files
+                                        && prev.updated_files == check.updated_files
+                                        && prev.removed_files == check.removed_files
+                                        && prev.updated_archives == check.updated_archives
+                                });
+                            let delta_total = check.added_files
+                                + check.updated_files
+                                + check.removed_files
+                                + check.updated_archives;
+                            self.git_pack_updates.insert(target_key, check.clone());
+                            if check.has_updates && (notify_if_latest || newly_flagged) {
+                                let msg = if self.settings.language == Language::Vi {
+                                    if delta_total > 0 {
+                                        format!(
+                                            "Git Modpack có bản cập nhật ({} -> {}): +{} thêm, {} sửa, -{} xóa, {} gói cấu hình.",
+                                            check.current_wave,
+                                            check.remote_wave,
+                                            check.added_files,
+                                            check.updated_files,
+                                            check.removed_files,
+                                            check.updated_archives
+                                        )
+                                    } else {
+                                        format!(
+                                            "Git Modpack có bản cập nhật mới: {} -> {}.",
+                                            check.current_wave, check.remote_wave
+                                        )
+                                    }
+                                } else if delta_total > 0 {
+                                    format!(
+                                        "Git Modpack update available ({} -> {}): +{} added, {} updated, -{} removed, {} bundle(s).",
+                                        check.current_wave,
+                                        check.remote_wave,
+                                        check.added_files,
+                                        check.updated_files,
+                                        check.removed_files,
+                                        check.updated_archives
+                                    )
+                                } else {
+                                    format!(
+                                        "Git Modpack update available: {} -> {}.",
+                                        check.current_wave, check.remote_wave
+                                    )
+                                };
+                                self.push_toast(ToastKind::Info, msg);
+                            } else if !check.has_updates && notify_if_latest {
+                                let msg = if self.settings.language == Language::Vi {
+                                    format!(
+                                        "Git Modpack ({}) đang ở bản mới nhất.",
+                                        check.current_wave
+                                    )
+                                } else {
+                                    format!("Git Modpack ({}) is up to date.", check.current_wave)
+                                };
+                                self.push_toast(ToastKind::Success, msg);
+                            }
+                        }
+                        Err(err) => {
+                            if notify_if_latest {
+                                let msg = format!(
+                                    "{}: {err}",
+                                    self.i18n.tr(
+                                        "Kiểm tra cập nhật Git thất bại",
+                                        "Git Modpack update check failed"
+                                    )
+                                );
+                                self.push_toast(ToastKind::Error, msg);
+                            }
+                        }
+                    }
+                }
                 AppAsyncEvent::GitPackSyncFinished {
                     target_key,
                     is_server,
                     target_id,
                     result,
                     cancelled,
+                    prelaunch_server,
+                    prelaunch_warning,
                 } => {
                     if self.git_pack_syncing_id.as_deref() == Some(&target_key) {
                         self.git_pack_syncing_id = None;
@@ -10760,65 +11066,131 @@ impl LauncherAppState {
                     } else {
                         match result {
                             Ok(sum) => {
-                                if is_server {
-                                    self.servers.servers =
-                                        self.db.list_servers().unwrap_or_default();
-                                    if self.servers.selected_server_id.as_deref()
-                                        == Some(&target_id)
-                                    {
-                                        self.sync_server_edit_draft();
-                                        self.sync_selected_server_git_binding();
-                                        self.refresh_selected_server_tabs();
-                                    }
-                                } else {
-                                    self.home.profiles =
-                                        self.db.list_profiles().unwrap_or_default();
-                                    if self.home.selected_profile_id.as_deref() == Some(&target_id)
-                                    {
-                                        self.sync_profile_edit_draft();
-                                        self.sync_selected_profile_git_binding();
-                                        self.refresh_selected_profile_tabs();
-                                    }
-                                }
-                                let total_changes =
-                                    sum.downloaded_files + sum.removed_files + sum.updated_archives;
-                                let msg = if total_changes == 0 {
-                                    if self.settings.language == Language::Vi {
+                                if let Some(warn) = prelaunch_warning {
+                                    let msg = if self.settings.language == Language::Vi {
                                         format!(
-                                            "Đã đồng bộ ({}) — tất cả tệp đều mới nhất!",
-                                            sum.new_wave
+                                            "Không kiểm tra được cập nhật Git, tiếp tục vào game: {warn}"
                                         )
                                     } else {
                                         format!(
-                                            "Synced ({}) — all files already up to date!",
-                                            sum.new_wave
+                                            "Could not check Git updates, launching anyway: {warn}"
                                         )
-                                    }
-                                } else if self.settings.language == Language::Vi {
-                                    format!(
-                                        "Đồng bộ Git ({}) xong: tải {}, xóa {}, cập nhật {} gói cấu hình.",
-                                        sum.new_wave,
-                                        sum.downloaded_files,
-                                        sum.removed_files,
-                                        sum.updated_archives
-                                    )
+                                    };
+                                    self.push_toast(ToastKind::Info, msg);
                                 } else {
-                                    format!(
-                                        "Git sync ({}) complete: downloaded {}, removed {}, updated {} bundle(s).",
-                                        sum.new_wave,
-                                        sum.downloaded_files,
-                                        sum.removed_files,
-                                        sum.updated_archives
-                                    )
-                                };
-                                self.push_toast(ToastKind::Success, msg);
+                                    self.git_pack_last_checked_at
+                                        .insert(target_key.clone(), Instant::now());
+                                    self.git_pack_updates.insert(
+                                        target_key,
+                                        GitModpackUpdateCheck {
+                                            current_wave: sum.new_wave.clone(),
+                                            remote_wave: sum.new_wave.clone(),
+                                            current_version: sum.binding.installed_version.clone(),
+                                            remote_version: sum.binding.installed_version.clone(),
+                                            added_files: 0,
+                                            updated_files: 0,
+                                            removed_files: 0,
+                                            updated_archives: 0,
+                                            has_updates: false,
+                                            checked_at: Utc::now().timestamp(),
+                                        },
+                                    );
+                                }
+                                let total_changes =
+                                    sum.downloaded_files + sum.removed_files + sum.updated_archives;
+                                if total_changes > 0 {
+                                    if is_server {
+                                        self.servers.servers =
+                                            self.db.list_servers().unwrap_or_default();
+                                        if self.servers.selected_server_id.as_deref()
+                                            == Some(&target_id)
+                                        {
+                                            self.sync_server_edit_draft();
+                                            self.sync_selected_server_git_binding();
+                                            self.refresh_selected_server_tabs();
+                                        }
+                                    } else {
+                                        self.home.profiles =
+                                            self.db.list_profiles().unwrap_or_default();
+                                        if self.home.selected_profile_id.as_deref()
+                                            == Some(&target_id)
+                                        {
+                                            self.sync_profile_edit_draft();
+                                            self.sync_selected_profile_git_binding();
+                                            self.refresh_selected_profile_tabs();
+                                        }
+                                    }
+                                } else if is_server
+                                    && self.servers.selected_server_id.as_deref()
+                                        == Some(&target_id)
+                                {
+                                    self.sync_selected_server_git_binding();
+                                } else if !is_server
+                                    && self.home.selected_profile_id.as_deref() == Some(&target_id)
+                                {
+                                    self.sync_selected_profile_git_binding();
+                                }
+
+                                if total_changes > 0 || prelaunch_server.is_none() {
+                                    let msg = if total_changes == 0 {
+                                        if self.settings.language == Language::Vi {
+                                            format!(
+                                                "Đã đồng bộ ({}) — tất cả tệp đều mới nhất!",
+                                                sum.new_wave
+                                            )
+                                        } else {
+                                            format!(
+                                                "Synced ({}) — all files already up to date!",
+                                                sum.new_wave
+                                            )
+                                        }
+                                    } else if self.settings.language == Language::Vi {
+                                        format!(
+                                            "Đồng bộ Git ({}) xong: tải {}, xóa {}, cập nhật {} gói cấu hình.",
+                                            sum.new_wave,
+                                            sum.downloaded_files,
+                                            sum.removed_files,
+                                            sum.updated_archives
+                                        )
+                                    } else {
+                                        format!(
+                                            "Git sync ({}) complete: downloaded {}, removed {}, updated {} bundle(s).",
+                                            sum.new_wave,
+                                            sum.downloaded_files,
+                                            sum.removed_files,
+                                            sum.updated_archives
+                                        )
+                                    };
+                                    self.push_toast(ToastKind::Success, msg);
+                                }
+
+                                if let Some(qp) = prelaunch_server {
+                                    if let (Some(prof), Some(acct)) = (
+                                        self.home
+                                            .profiles
+                                            .iter()
+                                            .find(|p| p.id == target_id)
+                                            .cloned(),
+                                        self.selected_account().cloned(),
+                                    ) {
+                                        self.launch_profile_now(prof, acct, qp);
+                                    }
+                                }
                             }
                             Err(err) => {
-                                let msg = format!(
-                                    "{}: {err}",
-                                    self.i18n
-                                        .tr("Đồng bộ Git thất bại", "Git Modpack sync failed")
-                                );
+                                let msg = if prelaunch_server.is_some() {
+                                    if self.settings.language == Language::Vi {
+                                        format!("Không thể cập nhật Git Modpack trước khi vào game: {err}")
+                                    } else {
+                                        format!("Pre-launch Git Modpack sync failed: {err}")
+                                    }
+                                } else {
+                                    format!(
+                                        "{}: {err}",
+                                        self.i18n
+                                            .tr("Đồng bộ Git thất bại", "Git Modpack sync failed")
+                                    )
+                                };
                                 self.push_toast(ToastKind::Error, msg);
                             }
                         }

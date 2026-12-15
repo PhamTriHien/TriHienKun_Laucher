@@ -311,6 +311,17 @@ pub fn render_home_view(
 
             render_hero_launch_banner(app, ui, &profile, render_state);
             ui.add_space(if compact { 8.0 } else { 10.0 });
+            if let Some(binding) = app.home.selected_profile_git_binding.clone() {
+                crate::views::git_pack::render_git_pack_update_banner(
+                    app,
+                    ui,
+                    false,
+                    &profile.id,
+                    &binding,
+                    "home_git_pack_update_banner",
+                    if compact { 8.0 } else { 10.0 },
+                );
+            }
             render_profile_tabs_bar(app, ui);
             ui.add_space(8.0);
             render_active_home_tab(app, ui, &profile, false, viewport_h);
@@ -1228,25 +1239,30 @@ fn render_tab_content(
             app.open_mod_sync_modal_for_profile(profile.id.clone(), tab);
         }
 
-        if let Some(ref binding) = app.home.selected_profile_git_binding.clone() {
-            let syncing_this = app.git_pack_syncing_id.as_deref()
-                == Some(format!("profile:{}", profile.id).as_str());
-            ui.add_enabled_ui(!syncing_this && app.git_pack_syncing_id.is_none(), |ui| {
-                let sync_lbl = if syncing_this {
-                    app.i18n.tr("Đang đồng bộ Git...", "Syncing Git...")
-                } else {
-                    app.i18n.tr("Đồng bộ Git", "Sync Git")
-                };
-                if primary_icon_button(ui, VectorIcon::Refresh, sync_lbl).clicked() {
-                    app.click_sfx();
-                    app.start_git_pack_sync_for_profile(profile.id.clone());
-                }
-            });
-            badge(ui, &format!("Git: {}", binding.installed_wave), ACCENT_CYAN);
+        if let Some(binding) = app.home.selected_profile_git_binding.clone() {
+            crate::views::git_pack::render_git_pack_sync_toolbar(
+                app,
+                ui,
+                false,
+                &profile.id,
+                &binding,
+            );
         }
     });
 
     if kind == ContentKind::Mod {
+        if let Some(binding) = app.home.selected_profile_git_binding.clone() {
+            ui.add_space(4.0);
+            let mut auto_sync = binding.auto_sync_before_launch;
+            let chk_lbl = app
+                .i18n
+                .tr("Tự đồng bộ trước khi chạy", "Auto-sync before launch")
+                .to_string();
+            if crate::views::wrapped_checkbox(ui, &mut auto_sync, chk_lbl).changed() {
+                app.click_sfx();
+                app.set_git_pack_auto_sync(&profile.id, auto_sync);
+            }
+        }
         let host_key = format!("profile:{}", profile.id);
         let host_running = matches!(
             app.mod_sync.host_statuses.get(&host_key),

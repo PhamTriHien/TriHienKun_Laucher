@@ -85,6 +85,7 @@ impl eframe::App for TriHienKunApp {
         self.state.drain_async_events();
         self.state.tick_auto_updater();
         self.state.tick_mod_sync();
+        self.state.tick_git_pack_updates();
 
         if self.state.font_scale_drag_dirty && !ctx.egui_is_using_pointer() {
             self.state.font_scale_drag_dirty = false;

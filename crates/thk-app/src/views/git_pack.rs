@@ -4,7 +4,8 @@ use crate::fx3d::{
 };
 use crate::state::{LauncherAppState, ModpackInstallTarget};
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_BLUE, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_RED, ACCENT_VIOLET,
+    readable_accent_ink, ACCENT_AMBER, ACCENT_BLUE, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_RED,
+    ACCENT_VIOLET,
 };
 use crate::views::{
     badge, bounded_wrap_label, centered_window_rect, danger_icon_button, format_bytes,
@@ -16,6 +17,146 @@ use thk_mods::{
     manifest_side_counts, GitModpackTargetSide, DEFAULT_GIT_MODPACK_BRANCH,
     DEFAULT_GIT_MODPACK_REPO,
 };
+
+pub(crate) fn render_git_pack_update_banner(
+    app: &mut LauncherAppState,
+    ui: &mut egui::Ui,
+    is_server: bool,
+    target_id: &str,
+    binding: &thk_mods::GitModpackBinding,
+    id_salt: &str,
+    bottom_space: f32,
+) {
+    let target_key = if is_server {
+        format!("server:{target_id}")
+    } else {
+        format!("profile:{target_id}")
+    };
+    let Some(update) = app.git_pack_updates.get(&target_key).cloned() else {
+        return;
+    };
+    if !update.has_updates {
+        return;
+    }
+
+    let dark = ui.visuals().dark_mode;
+    let syncing_this = app.git_pack_syncing_id.as_deref() == Some(target_key.as_str());
+    let delta_total =
+        update.added_files + update.updated_files + update.removed_files + update.updated_archives;
+
+    gaming_card_3d(ui, id_salt, false, ACCENT_AMBER, Margin::same(12), |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.vertical(|ui| {
+                let heading_vi = format!(
+                    "Có bản cập nhật Modpack ({}) — {} → {}",
+                    binding.pack_name, update.current_wave, update.remote_wave
+                );
+                let heading_en = format!(
+                    "Modpack Update Available ({}) — {} → {}",
+                    binding.pack_name, update.current_wave, update.remote_wave
+                );
+                ui.label(
+                    RichText::new(app.i18n.tr(&heading_vi, &heading_en))
+                        .strong()
+                        .size(13.5)
+                        .color(readable_accent_ink(ACCENT_AMBER, dark)),
+                );
+                if delta_total > 0 {
+                    let details_vi = format!(
+                        "+{} tệp mới · {} cập nhật · -{} gỡ bỏ · {} gói cấu hình",
+                        update.added_files,
+                        update.updated_files,
+                        update.removed_files,
+                        update.updated_archives
+                    );
+                    let details_en = format!(
+                        "+{} added · {} updated · -{} removed · {} bundle(s)",
+                        update.added_files,
+                        update.updated_files,
+                        update.removed_files,
+                        update.updated_archives
+                    );
+                    ui.label(
+                        RichText::new(app.i18n.tr(&details_vi, &details_en))
+                            .size(12.0)
+                            .weak(),
+                    );
+                }
+            });
+
+            ui.add_enabled_ui(!syncing_this && app.git_pack_syncing_id.is_none(), |ui| {
+                let lbl = if syncing_this {
+                    app.i18n.tr("Đang cập nhật...", "Updating...")
+                } else {
+                    app.i18n.tr("Cập nhật ngay", "Update Now")
+                };
+                if primary_icon_button(ui, VectorIcon::Refresh, lbl).clicked() {
+                    app.click_sfx();
+                    if is_server {
+                        app.start_git_pack_sync_for_server(target_id.to_string());
+                    } else {
+                        app.start_git_pack_sync_for_profile(target_id.to_string());
+                    }
+                }
+            });
+        });
+    });
+    if bottom_space > 0.0 {
+        ui.add_space(bottom_space);
+    }
+}
+
+pub(crate) fn render_git_pack_sync_toolbar(
+    app: &mut LauncherAppState,
+    ui: &mut egui::Ui,
+    is_server: bool,
+    target_id: &str,
+    binding: &thk_mods::GitModpackBinding,
+) {
+    let target_key = if is_server {
+        format!("server:{target_id}")
+    } else {
+        format!("profile:{target_id}")
+    };
+    let syncing_this = app.git_pack_syncing_id.as_deref() == Some(target_key.as_str());
+    let checking_this = app.git_pack_checking_keys.contains(&target_key);
+    let has_updates = app
+        .git_pack_updates
+        .get(&target_key)
+        .is_some_and(|u| u.has_updates);
+
+    ui.add_enabled_ui(!syncing_this && app.git_pack_syncing_id.is_none(), |ui| {
+        let sync_lbl = if syncing_this {
+            app.i18n.tr("Đang đồng bộ Git...", "Syncing Git...")
+        } else {
+            app.i18n.tr("Đồng bộ Git", "Sync Git")
+        };
+        if primary_icon_button(ui, VectorIcon::Refresh, sync_lbl).clicked() {
+            app.click_sfx();
+            if is_server {
+                app.start_git_pack_sync_for_server(target_id.to_string());
+            } else {
+                app.start_git_pack_sync_for_profile(target_id.to_string());
+            }
+        }
+    });
+    ui.add_enabled_ui(!checking_this && app.git_pack_syncing_id.is_none(), |ui| {
+        let check_lbl = if checking_this {
+            app.i18n.tr("Đang kiểm tra...", "Checking...")
+        } else {
+            app.i18n.tr("Kiểm tra", "Check")
+        };
+        if secondary_icon_button(ui, VectorIcon::Search, check_lbl).clicked() {
+            app.click_sfx();
+            app.check_git_pack_update_for(is_server, target_id.to_string(), true);
+        }
+    });
+    badge(ui, &format!("Git: {}", binding.installed_wave), ACCENT_CYAN);
+    if has_updates {
+        badge(ui, app.i18n.tr("Có bản mới", "Update ready"), ACCENT_AMBER);
+    }
+}
 
 pub fn render_git_pack_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
     let Some(snap) = app.git_pack_modal.clone() else {
