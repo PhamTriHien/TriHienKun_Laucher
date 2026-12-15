@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod git_pack;
 pub mod home;
 pub mod mobile_game;
 pub mod mod_sync;
@@ -1238,10 +1239,16 @@ fn render_bottom_status_bar(
         .as_ref()
         .filter(|m| m.installing && m.minimized)
         .map(|m| m.profile_name.clone());
+    let minimized_git_title = app
+        .git_pack_modal
+        .as_ref()
+        .filter(|m| m.installing && m.minimized)
+        .map(|m| m.profile_name.clone());
     if app.active_progress.is_none()
         && app.busy_message.is_none()
         && minimized_mp_title.is_none()
         && minimized_disk_title.is_none()
+        && minimized_git_title.is_none()
     {
         return false;
     }
@@ -1249,7 +1256,8 @@ fn render_bottom_status_bar(
     let extra_tasks = app.active_tasks.len().saturating_sub(1);
     let can_cancel = app.can_cancel_primary_task()
         || minimized_mp_title.is_some()
-        || minimized_disk_title.is_some();
+        || minimized_disk_title.is_some()
+        || minimized_git_title.is_some();
     let bottom_pad = if compact_portrait { 0.0 } else { insets.bottom };
     let left_pad = if compact_portrait { insets.left } else { 0.0 };
     let bar_margin = Margin {
@@ -1293,6 +1301,7 @@ fn render_bottom_status_bar(
                 } else if let Some(mp_title) = minimized_mp_title
                     .as_ref()
                     .or(minimized_disk_title.as_ref())
+                    .or(minimized_git_title.as_ref())
                 {
                     ui.spinner();
                     ui.label(
@@ -1306,8 +1315,14 @@ fn render_bottom_status_bar(
                     );
                 }
 
-                if can_cancel || minimized_mp_title.is_some() || minimized_disk_title.is_some() {
-                    let has_reopen = minimized_mp_title.is_some() || minimized_disk_title.is_some();
+                if can_cancel
+                    || minimized_mp_title.is_some()
+                    || minimized_disk_title.is_some()
+                    || minimized_git_title.is_some()
+                {
+                    let has_reopen = minimized_mp_title.is_some()
+                        || minimized_disk_title.is_some()
+                        || minimized_git_title.is_some();
                     let min_right_w =
                         (if has_reopen { 268.0 } else { 108.0 }) * app.settings.font_scale.max(1.0);
                     let render_actions = |app: &mut LauncherAppState, ui: &mut egui::Ui| {
@@ -1335,6 +1350,18 @@ fn render_bottom_status_bar(
                             if let Some(m) = app.disk_pack_modal.as_mut() {
                                 m.minimized = false;
                             }
+                        } else if minimized_git_title.is_some()
+                            && secondary_icon_button(
+                                ui,
+                                VectorIcon::Globe,
+                                app.i18n.tr("Mở cửa sổ Git Modpack", "Show Git Cloner"),
+                            )
+                            .clicked()
+                        {
+                            app.click_sfx();
+                            if let Some(m) = app.git_pack_modal.as_mut() {
+                                m.minimized = false;
+                            }
                         }
                         if can_cancel
                             && danger_icon_button(
@@ -1351,6 +1378,8 @@ fn render_bottom_status_bar(
                                 app.cancel_modpack_modal_install();
                             } else if minimized_disk_title.is_some() {
                                 app.cancel_disk_pack_import();
+                            } else if minimized_git_title.is_some() {
+                                app.cancel_git_pack_clone();
                             }
                         }
                     };
@@ -1372,6 +1401,8 @@ fn render_bottom_status_bar(
                                     app.cancel_modpack_modal_install();
                                 } else if minimized_disk_title.is_some() {
                                     app.cancel_disk_pack_import();
+                                } else if minimized_git_title.is_some() {
+                                    app.cancel_git_pack_clone();
                                 }
                             }
                             if minimized_mp_title.is_some()
@@ -1396,6 +1427,18 @@ fn render_bottom_status_bar(
                             {
                                 app.click_sfx();
                                 if let Some(m) = app.disk_pack_modal.as_mut() {
+                                    m.minimized = false;
+                                }
+                            } else if minimized_git_title.is_some()
+                                && secondary_icon_button(
+                                    ui,
+                                    VectorIcon::Globe,
+                                    app.i18n.tr("Mở cửa sổ Git Modpack", "Show Git Cloner"),
+                                )
+                                .clicked()
+                            {
+                                app.click_sfx();
+                                if let Some(m) = app.git_pack_modal.as_mut() {
                                     m.minimized = false;
                                 }
                             }

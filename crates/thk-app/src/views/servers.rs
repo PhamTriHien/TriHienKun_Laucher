@@ -162,6 +162,20 @@ pub fn render_servers_view(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                         app.show_new_server_modal = true;
                     }
 
+                    ui.add_space(4.0);
+                    if tactile_button_3d(
+                        ui,
+                        Some(VectorIcon::Globe),
+                        app.i18n.t("server.clone_git_pack"),
+                        ButtonStyle3d::SecondaryGlass,
+                        vec2(btn_w, 32.0),
+                    )
+                    .clicked()
+                    {
+                        app.click_sfx();
+                        app.open_git_pack_modal(crate::state::ModpackInstallTarget::DedicatedServer);
+                    }
+
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(4.0);
@@ -352,6 +366,17 @@ fn render_compact_server_bar(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                     let eng = app.servers.new_draft.engine;
                     app.ensure_engine_versions(eng);
                     app.show_new_server_modal = true;
+                }
+
+                if secondary_icon_button(
+                    ui,
+                    VectorIcon::Globe,
+                    app.i18n.tr("Clone Git", "Clone Git"),
+                )
+                .clicked()
+                {
+                    app.click_sfx();
+                    app.open_git_pack_modal(crate::state::ModpackInstallTarget::DedicatedServer);
                 }
             });
         },
@@ -1513,6 +1538,23 @@ fn render_tab_plugins_mods(
                 {
                     app.click_sfx();
                     app.open_mod_sync_modal_for_server(srv.id.clone());
+                }
+
+                if let Some(ref binding) = app.servers.selected_server_git_binding.clone() {
+                    let syncing_this = app.git_pack_syncing_id.as_deref()
+                        == Some(format!("server:{}", srv.id).as_str());
+                    ui.add_enabled_ui(!syncing_this && app.git_pack_syncing_id.is_none(), |ui| {
+                        let sync_lbl = if syncing_this {
+                            app.i18n.tr("Đang đồng bộ Git...", "Syncing Git...")
+                        } else {
+                            app.i18n.tr("Đồng bộ Git", "Sync Git")
+                        };
+                        if primary_icon_button(ui, VectorIcon::Refresh, sync_lbl).clicked() {
+                            app.click_sfx();
+                            app.start_git_pack_sync_for_server(srv.id.clone());
+                        }
+                    });
+                    badge(ui, &format!("Git: {}", binding.installed_wave), ACCENT_CYAN);
                 }
             });
 

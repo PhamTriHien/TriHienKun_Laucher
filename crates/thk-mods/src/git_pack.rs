@@ -1,0 +1,1480 @@
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use thk_core::archive::extract_zip_cancellable;
+use thk_core::hash::sha256_file;
+use thk_core::models::{
+    ContentKind, DownloadProgress, InstalledContentRecord, LoaderType, ProviderSource,
+};
+use thk_core::{DownloadManager, DownloadTask, SafePath, ThkError, ThkResult};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+pub const DEFAULT_GIT_MODPACK_REPO: &str = "https://github.com/PhamTriHien/TriHienKun_Modpack";
+pub const DEFAULT_GIT_MODPACK_BRANCH: &str = "trihienkun-modpack";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GitModpackSide {
+    Both,
+    Client,
+    Server,
+}
+
+impl GitModpackSide {
+    pub fn matches_target(self, target: GitModpackTargetSide) -> bool {
+        matches!(
+            (self, target),
+            (Self::Both, _)
+                | (Self::Client, GitModpackTargetSide::Client)
+                | (Self::Server, GitModpackTargetSide::Server)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GitModpackTargetSide {
+    Client,
+    Server,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitModpackManifest {
+    pub schema_version: u32,
+    pub id: String,
+    pub name: String,
+    pub wave: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    pub minecraft_version: String,
+    pub loader: String,
+    #[serde(default)]
+    pub loader_version: Option<String>,
+    #[serde(default)]
+    pub java_version: Option<u32>,
+    #[serde(default)]
+    pub recommended_client_ram_mb: Option<u32>,
+    #[serde(default)]
+    pub recommended_server_ram_mb: Option<u32>,
+    #[serde(default)]
+    pub files: Vec<GitModpackFileEntry>,
+    #[serde(default)]
+    pub archives: Vec<GitModpackArchiveEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitModpackFileEntry {
+    pub path: String,
+    pub side: GitModpackSide,
+    pub size: u64,
+    pub sha256: String,
+    #[serde(default)]
+    pub sha1: Option<String>,
+    #[serde(default)]
+    pub sha512: Option<String>,
+    pub urls: Vec<String>,
+    #[serde(default)]
+    pub preserve_if_exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitModpackArchiveEntry {
+    pub id: String,
+    pub side: GitModpackSide,
+    pub extract_to: String,
+    pub size: u64,
+    pub sha256: String,
+    pub urls: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedGitModpackSource {
+    pub repo_slug: String,
+    pub branch: String,
+    pub manifest_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitModpackBinding {
+    pub repo: String,
+    pub branch: String,
+    pub manifest_url: String,
+    pub side: GitModpackTargetSide,
+    pub pack_id: String,
+    pub pack_name: String,
+    pub installed_wave: String,
+    pub installed_version: String,
+    #[serde(default)]
+    pub installed_archives: BTreeMap<String, String>,
+    #[serde(default)]
+    pub managed_files: BTreeMap<String, String>,
+    #[serde(default)]
+    pub last_synced_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct GitModpackInstallOutcome {
+    pub imported_meta: crate::ImportedPackMetadata,
+    pub binding: GitModpackBinding,
+    pub downloaded_files: usize,
+    pub extracted_archives: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct GitModpackSyncSummary {
+    pub previous_wave: String,
+    pub new_wave: String,
+    pub game_version: String,
+    pub loader: LoaderType,
+    pub loader_version: Option<String>,
+    pub downloaded_files: usize,
+    pub removed_files: usize,
+    pub updated_archives: usize,
+    pub skipped_files: usize,
+    pub skipped_archives: usize,
+    pub binding: GitModpackBinding,
+    pub installed_content: Vec<InstalledContentRecord>,
+    pub removed_content: Vec<(ContentKind, String)>,
+}
+
+#[derive(Deserialize)]
+struct GithubRepoMeta {
+    default_branch: Option<String>,
+}
+
+struct TempZipGuard(PathBuf);
+
+impl Drop for TempZipGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn validate_http_url(url: &str) -> ThkResult<()> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return Err(ThkError::InvalidInput(format!(
+            "Invalid modpack URL: '{trimmed}'"
+        )));
+    }
+    if trimmed.starts_with("https://") {
+        return Ok(());
+    }
+    if trimmed.starts_with("http://127.0.0.1:")
+        || trimmed.starts_with("http://127.0.0.1/")
+        || trimmed.starts_with("http://localhost:")
+        || trimmed.starts_with("http://localhost/")
+    {
+        return Ok(());
+    }
+    Err(ThkError::InvalidInput(format!(
+        "Modpack URLs must use HTTPS: '{trimmed}'"
+    )))
+}
+
+fn validate_branch_name(branch: &str) -> ThkResult<String> {
+    let clean = branch.trim().trim_matches('/');
+    if clean.is_empty()
+        || clean.contains("..")
+        || clean.contains('\\')
+        || clean.contains('?')
+        || clean.contains('#')
+        || clean.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ThkError::InvalidInput(format!(
+            "Invalid Git branch name: '{branch}'"
+        )));
+    }
+    Ok(clean.to_string())
+}
+
+fn validate_repo_segment(seg: &str, raw: &str) -> ThkResult<String> {
+    let clean = seg.trim();
+    if clean.is_empty()
+        || clean == "."
+        || clean == ".."
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean.contains(':')
+        || clean
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '?' || c == '#')
+    {
+        return Err(ThkError::InvalidInput(format!(
+            "Invalid Git repository reference: '{raw}'"
+        )));
+    }
+    Ok(clean.to_string())
+}
+
+pub fn parse_git_modpack_input(
+    repo_or_url: &str,
+    branch_override: Option<&str>,
+) -> ThkResult<ResolvedGitModpackSource> {
+    let raw = repo_or_url.trim();
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ThkError::InvalidInput(
+            "Please enter a GitHub repository or manifest URL".into(),
+        ));
+    }
+    if raw.contains('\\') || raw.contains("..") {
+        return Err(ThkError::InvalidInput(format!(
+            "Invalid path sequence in repository reference: '{raw}'"
+        )));
+    }
+
+    let override_branch = match branch_override.map(str::trim).filter(|b| !b.is_empty()) {
+        Some(b) => Some(validate_branch_name(b)?),
+        None => None,
+    };
+
+    if raw.starts_with("https://") || raw.starts_with("http://") {
+        validate_http_url(raw)?;
+        let no_frag = raw.split('#').next().unwrap_or(raw);
+        let path_part = no_frag.split('?').next().unwrap_or(no_frag);
+        if path_part.to_ascii_lowercase().ends_with(".json") {
+            let after_scheme = no_frag
+                .strip_prefix("https://")
+                .or_else(|| no_frag.strip_prefix("http://"))
+                .unwrap_or(no_frag);
+            let mut slug = after_scheme.to_string();
+            if let Some((host, rest)) = after_scheme.split_once('/') {
+                if host.eq_ignore_ascii_case("raw.githubusercontent.com") {
+                    let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+                    if parts.len() >= 4 {
+                        let decoded_branch = urlencoding::decode(parts[2])
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| parts[2].to_string());
+                        return Ok(ResolvedGitModpackSource {
+                            repo_slug: format!("{}/{}", parts[0], parts[1]),
+                            branch: override_branch.unwrap_or(decoded_branch),
+                            manifest_url: no_frag.to_string(),
+                        });
+                    }
+                }
+                slug = format!("{host}/{}", rest.split('?').next().unwrap_or(""));
+            }
+            return Ok(ResolvedGitModpackSource {
+                repo_slug: slug,
+                branch: override_branch.unwrap_or_default(),
+                manifest_url: no_frag.to_string(),
+            });
+        }
+
+        let after_scheme = path_part
+            .strip_prefix("https://")
+            .or_else(|| path_part.strip_prefix("http://"))
+            .unwrap_or("");
+        let (host, rest) = after_scheme.split_once('/').ok_or_else(|| {
+            ThkError::InvalidInput(format!("Incomplete GitHub repository URL: '{raw}'"))
+        })?;
+        if !host.eq_ignore_ascii_case("github.com") && !host.eq_ignore_ascii_case("www.github.com")
+        {
+            return Err(ThkError::InvalidInput(format!(
+                "Unsupported Git URL host '{host}'. Use a GitHub repo URL or direct .json manifest URL."
+            )));
+        }
+
+        let segments: Vec<&str> = rest
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if segments.len() < 2 {
+            return Err(ThkError::InvalidInput(format!(
+                "GitHub URL must include owner and repository: '{raw}'"
+            )));
+        }
+        let owner = validate_repo_segment(segments[0], raw)?;
+        let repo_raw = segments[1].strip_suffix(".git").unwrap_or(segments[1]);
+        let repo = validate_repo_segment(repo_raw, raw)?;
+
+        let url_branch = if segments.len() >= 4 && segments[2] == "tree" {
+            let joined = segments[3..].join("/");
+            let decoded = urlencoding::decode(&joined)
+                .map(|c| c.into_owned())
+                .unwrap_or(joined);
+            Some(validate_branch_name(&decoded)?)
+        } else if segments.len() == 2 {
+            None
+        } else {
+            return Err(ThkError::InvalidInput(format!(
+                "Unsupported GitHub repository URL path: '{raw}'"
+            )));
+        };
+
+        let branch = override_branch.or(url_branch).unwrap_or_default();
+        let manifest_url = if branch.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/modpack-manifest.json"
+            )
+        };
+        return Ok(ResolvedGitModpackSource {
+            repo_slug: format!("{owner}/{repo}"),
+            branch,
+            manifest_url,
+        });
+    }
+
+    let clean = raw.strip_suffix(".git").unwrap_or(raw).trim_matches('/');
+    let parts: Vec<&str> = clean.split('/').collect();
+    if parts.len() != 2 {
+        return Err(ThkError::InvalidInput(format!(
+            "Expected 'owner/repo', GitHub URL, or .json manifest URL: '{raw}'"
+        )));
+    }
+    let owner = validate_repo_segment(parts[0], raw)?;
+    let repo = validate_repo_segment(parts[1], raw)?;
+    let branch = override_branch.unwrap_or_default();
+    let manifest_url = if branch.is_empty() {
+        String::new()
+    } else {
+        format!("https://raw.githubusercontent.com/{owner}/{repo}/{branch}/modpack-manifest.json")
+    };
+    Ok(ResolvedGitModpackSource {
+        repo_slug: format!("{owner}/{repo}"),
+        branch,
+        manifest_url,
+    })
+}
+
+fn normalize_manifest_rel_path(raw: &str, allow_dot_root: bool) -> ThkResult<String> {
+    let trimmed = raw.trim().replace('\\', "/");
+    if trimmed.is_empty() {
+        if allow_dot_root {
+            return Ok(String::new());
+        }
+        return Err(ThkError::InvalidInput(
+            "Manifest entry path must not be empty".into(),
+        ));
+    }
+    if allow_dot_root && trimmed == "." {
+        return Ok(String::new());
+    }
+    if trimmed.ends_with('/') {
+        return Err(ThkError::InvalidInput(format!(
+            "Manifest entry path must refer to a file or directory without trailing '/': '{raw}'"
+        )));
+    }
+    let anchor = Path::new("thk-manifest-anchor");
+    let resolved = SafePath::resolve_child(anchor, &trimmed)?;
+    let rel = resolved
+        .strip_prefix(anchor)
+        .map_err(|_| ThkError::PathTraversal(PathBuf::from(raw)))?;
+    let normalized = rel.to_string_lossy().replace('\\', "/");
+    if normalized.is_empty() && !allow_dot_root {
+        return Err(ThkError::PathTraversal(PathBuf::from(raw)));
+    }
+    Ok(normalized)
+}
+
+pub fn validate_git_modpack_manifest(manifest: &GitModpackManifest) -> ThkResult<()> {
+    if manifest.schema_version != 1 {
+        return Err(ThkError::InvalidInput(format!(
+            "Unsupported modpack manifest schema_version {} (expected 1)",
+            manifest.schema_version
+        )));
+    }
+    if manifest.name.trim().is_empty() {
+        return Err(ThkError::InvalidInput(
+            "Modpack manifest missing name".into(),
+        ));
+    }
+    if manifest.minecraft_version.trim().is_empty() {
+        return Err(ThkError::InvalidInput(
+            "Modpack manifest missing minecraft_version".into(),
+        ));
+    }
+    SafePath::validate_single_name(&manifest.minecraft_version)?;
+
+    let mut seen_paths = HashSet::with_capacity(manifest.files.len());
+    for file in &manifest.files {
+        let rel = normalize_manifest_rel_path(&file.path, false)?;
+        if !seen_paths.insert(rel.to_ascii_lowercase()) {
+            return Err(ThkError::InvalidInput(format!(
+                "Duplicate file path in modpack manifest: '{}'",
+                file.path
+            )));
+        }
+        if file.urls.is_empty() {
+            return Err(ThkError::InvalidInput(format!(
+                "Manifest file '{}' has no download URLs",
+                file.path
+            )));
+        }
+        for u in &file.urls {
+            validate_http_url(u)?;
+        }
+        if file.sha256.trim().len() != 64
+            || !file.sha256.trim().chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(ThkError::InvalidInput(format!(
+                "Manifest file '{}' has invalid SHA-256 checksum",
+                file.path
+            )));
+        }
+    }
+
+    let mut seen_archives = HashSet::with_capacity(manifest.archives.len());
+    for arch in &manifest.archives {
+        if arch.id.trim().is_empty() || !seen_archives.insert(arch.id.clone()) {
+            return Err(ThkError::InvalidInput(format!(
+                "Invalid or duplicate archive id '{}'",
+                arch.id
+            )));
+        }
+        normalize_manifest_rel_path(&arch.extract_to, true)?;
+        if arch.urls.is_empty() {
+            return Err(ThkError::InvalidInput(format!(
+                "Manifest archive '{}' has no download URLs",
+                arch.id
+            )));
+        }
+        for u in &arch.urls {
+            validate_http_url(u)?;
+        }
+        if arch.sha256.trim().len() != 64
+            || !arch.sha256.trim().chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(ThkError::InvalidInput(format!(
+                "Manifest archive '{}' has invalid SHA-256 checksum",
+                arch.id
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+pub async fn fetch_git_modpack_manifest(
+    downloader: &DownloadManager,
+    repo_or_url: &str,
+    branch_override: Option<&str>,
+) -> ThkResult<(ResolvedGitModpackSource, GitModpackManifest)> {
+    let mut source = parse_git_modpack_input(repo_or_url, branch_override)?;
+
+    if source.manifest_url.is_empty() {
+        let meta_url = format!("https://api.github.com/repos/{}", source.repo_slug);
+        let resolved_branch = match downloader
+            .get_json_with_headers::<GithubRepoMeta>(
+                &meta_url,
+                &[("Accept", "application/vnd.github+json")],
+            )
+            .await
+        {
+            Ok(meta) => meta
+                .default_branch
+                .filter(|b| !b.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_GIT_MODPACK_BRANCH.to_string()),
+            Err(_) => DEFAULT_GIT_MODPACK_BRANCH.to_string(),
+        };
+        let branch = validate_branch_name(&resolved_branch)?;
+        source.manifest_url = format!(
+            "https://raw.githubusercontent.com/{}/{}/modpack-manifest.json",
+            source.repo_slug, branch
+        );
+        source.branch = branch;
+    }
+
+    let manifest: GitModpackManifest = downloader
+        .get_json_with_headers(&source.manifest_url, &[("Cache-Control", "no-cache")])
+        .await?;
+    validate_git_modpack_manifest(&manifest)?;
+    Ok((source, manifest))
+}
+
+pub fn manifest_side_counts(
+    manifest: &GitModpackManifest,
+    target: GitModpackTargetSide,
+) -> (usize, usize, u64) {
+    let mut mods = 0usize;
+    let mut total_files = 0usize;
+    let mut total_bytes = 0u64;
+    for f in &manifest.files {
+        if f.side.matches_target(target) {
+            total_files += 1;
+            total_bytes = total_bytes.saturating_add(f.size);
+            let rel = f.path.replace('\\', "/");
+            if rel.starts_with("mods/") && rel.to_ascii_lowercase().ends_with(".jar") {
+                mods += 1;
+            }
+        }
+    }
+    for a in &manifest.archives {
+        if a.side.matches_target(target) {
+            total_files += 1;
+            total_bytes = total_bytes.saturating_add(a.size);
+        }
+    }
+    (mods, total_files, total_bytes)
+}
+
+fn build_download_task_for_file(
+    entry: &GitModpackFileEntry,
+    dest: PathBuf,
+    overwrite: bool,
+) -> DownloadTask {
+    let mut task = DownloadTask::new(entry.urls[0].clone(), dest);
+    if entry.urls.len() > 1 {
+        task.fallback_urls = entry.urls[1..].to_vec();
+    }
+    task.expected_sha256 = Some(entry.sha256.trim().to_ascii_lowercase());
+    task.expected_sha1 = entry.sha1.as_ref().map(|s| s.trim().to_ascii_lowercase());
+    task.expected_sha512 = entry.sha512.as_ref().map(|s| s.trim().to_ascii_lowercase());
+    if entry.size > 0 {
+        task.expected_size = Some(entry.size);
+    }
+    task.force_overwrite = overwrite;
+    task.label = entry.path.clone();
+    task
+}
+
+fn record_from_manifest_file(
+    entry: &GitModpackFileEntry,
+    enabled: bool,
+    now: i64,
+) -> Option<InstalledContentRecord> {
+    let normalized = entry.path.replace('\\', "/");
+    let (subdir, fname) = normalized.split_once('/')?;
+    if fname.contains('/') {
+        return None;
+    }
+    let kind = match subdir {
+        "mods" => ContentKind::Mod,
+        "shaderpacks" => ContentKind::Shader,
+        "resourcepacks" => ContentKind::ResourcePack,
+        _ => return None,
+    };
+    let (title, version_number) = crate::split_filename_title_and_version(fname);
+    let (provider, project_id, version_id) = entry
+        .urls
+        .first()
+        .and_then(|u| crate::modrinth::parse_modrinth_cdn_ids(u))
+        .map(|(pid, vid)| (ProviderSource::Modrinth, pid, vid))
+        .unwrap_or_else(|| (ProviderSource::Local, String::new(), String::new()));
+
+    Some(InstalledContentRecord {
+        profile_id: String::new(),
+        content_kind: kind,
+        file_name: fname.to_string(),
+        sha1: entry.sha1.clone().unwrap_or_default(),
+        provider,
+        project_id,
+        version_id,
+        title,
+        version_number,
+        icon_url: None,
+        enabled,
+        installed_at: now,
+    })
+}
+
+fn check_cancel(cancel: Option<&CancellationToken>) -> ThkResult<()> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(ThkError::Cancelled);
+    }
+    Ok(())
+}
+
+async fn download_and_extract_archive<F>(
+    downloader: &DownloadManager,
+    arch: &GitModpackArchiveEntry,
+    target_dir: &Path,
+    cache_dir: &Path,
+    cancel: Option<CancellationToken>,
+    on_progress: &F,
+    phase: &str,
+) -> ThkResult<()>
+where
+    F: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
+{
+    check_cancel(cancel.as_ref())?;
+    tokio::fs::create_dir_all(cache_dir).await?;
+    let extract_rel = normalize_manifest_rel_path(&arch.extract_to, true)?;
+    let extract_dest = if extract_rel.is_empty() {
+        target_dir.to_path_buf()
+    } else {
+        SafePath::resolve_child(target_dir, &extract_rel)?
+    };
+
+    let tmp_name = format!("git-pack-{}-{}.zip", Uuid::new_v4(), arch.id);
+    let tmp_zip = SafePath::resolve_child(cache_dir, &tmp_name)?;
+    let _guard = TempZipGuard(tmp_zip.clone());
+
+    let mut task = DownloadTask::new(arch.urls[0].clone(), tmp_zip.clone());
+    if arch.urls.len() > 1 {
+        task.fallback_urls = arch.urls[1..].to_vec();
+    }
+    task.expected_sha256 = Some(arch.sha256.trim().to_ascii_lowercase());
+    if arch.size > 0 {
+        task.expected_size = Some(arch.size);
+    }
+    task.force_overwrite = true;
+    task.label = format!("archive:{}", arch.id);
+
+    downloader
+        .download_batch(
+            &format!("Downloading bundle {}", arch.id),
+            vec![task],
+            1,
+            cancel.clone(),
+            on_progress.clone(),
+        )
+        .await?;
+
+    check_cancel(cancel.as_ref())?;
+    on_progress(DownloadProgress {
+        phase: phase.to_string(),
+        message: format!("Extracting {}...", arch.id),
+        completed_files: 0,
+        total_files: 1,
+        downloaded_bytes: 0,
+        total_bytes: arch.size,
+        bytes_per_sec: 0,
+        percent: 94.0,
+    });
+
+    let zip_owned = tmp_zip.clone();
+    let dest_owned = extract_dest.clone();
+    let cancel_owned = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        extract_zip_cancellable(&zip_owned, &dest_owned, cancel_owned.as_ref())
+    })
+    .await
+    .map_err(|e| ThkError::Process(format!("Archive extraction worker failed: {e}")))??;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn install_git_modpack<F>(
+    downloader: &DownloadManager,
+    manifest: &GitModpackManifest,
+    source: &ResolvedGitModpackSource,
+    target: GitModpackTargetSide,
+    dest_dir: &Path,
+    cache_dir: &Path,
+    cancel: Option<CancellationToken>,
+    on_progress: F,
+) -> ThkResult<GitModpackInstallOutcome>
+where
+    F: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
+{
+    check_cancel(cancel.as_ref())?;
+    validate_git_modpack_manifest(manifest)?;
+    tokio::fs::create_dir_all(dest_dir).await?;
+
+    let matching_files: Vec<&GitModpackFileEntry> = manifest
+        .files
+        .iter()
+        .filter(|f| f.side.matches_target(target))
+        .collect();
+    let matching_archives: Vec<&GitModpackArchiveEntry> = manifest
+        .archives
+        .iter()
+        .filter(|a| a.side.matches_target(target))
+        .collect();
+
+    let mut tasks = Vec::with_capacity(matching_files.len());
+    let mut managed_files = BTreeMap::new();
+    let mut installed_content = Vec::new();
+    let now = Utc::now().timestamp();
+
+    for entry in &matching_files {
+        let rel = normalize_manifest_rel_path(&entry.path, false)?;
+        let dest = SafePath::resolve_child(dest_dir, &rel)?;
+        tasks.push(build_download_task_for_file(entry, dest, false));
+        if !entry.preserve_if_exists {
+            managed_files.insert(rel, entry.sha256.trim().to_ascii_lowercase());
+        }
+        if let Some(rec) = record_from_manifest_file(entry, true, now) {
+            installed_content.push(rec);
+        }
+    }
+
+    let downloaded_files = tasks.len();
+    if !tasks.is_empty() {
+        downloader
+            .download_batch(
+                &format!("Cloning {}", manifest.name),
+                tasks,
+                downloader.max_concurrency(),
+                cancel.clone(),
+                on_progress.clone(),
+            )
+            .await?;
+    }
+
+    let mut installed_archives = BTreeMap::new();
+    for arch in &matching_archives {
+        download_and_extract_archive(
+            downloader,
+            arch,
+            dest_dir,
+            cache_dir,
+            cancel.clone(),
+            &on_progress,
+            "Extracting Modpack Bundles",
+        )
+        .await?;
+        installed_archives.insert(arch.id.clone(), arch.sha256.trim().to_ascii_lowercase());
+    }
+
+    let loader = LoaderType::from_str_lossy(&manifest.loader);
+    let recommended_ram_mb = match target {
+        GitModpackTargetSide::Client => manifest.recommended_client_ram_mb,
+        GitModpackTargetSide::Server => manifest.recommended_server_ram_mb,
+    };
+
+    let binding = GitModpackBinding {
+        repo: source.repo_slug.clone(),
+        branch: source.branch.clone(),
+        manifest_url: source.manifest_url.clone(),
+        side: target,
+        pack_id: manifest.id.clone(),
+        pack_name: manifest.name.clone(),
+        installed_wave: manifest.wave.clone(),
+        installed_version: manifest.version.clone(),
+        installed_archives,
+        managed_files,
+        last_synced_at: now,
+    };
+
+    Ok(GitModpackInstallOutcome {
+        imported_meta: crate::ImportedPackMetadata {
+            name: manifest.name.clone(),
+            game_version: manifest.minecraft_version.clone(),
+            loader,
+            loader_version: manifest.loader_version.clone(),
+            icon_url: None,
+            recommended_ram_mb,
+            installed_content,
+        },
+        binding,
+        downloaded_files,
+        extracted_archives: matching_archives.len(),
+    })
+}
+
+fn disabled_variant_path(path: &Path) -> Option<PathBuf> {
+    let fname = path.file_name()?.to_string_lossy();
+    if fname.to_ascii_lowercase().ends_with(".disabled") {
+        return None;
+    }
+    Some(path.with_file_name(format!("{fname}.disabled")))
+}
+
+pub async fn sync_git_modpack<F>(
+    downloader: &DownloadManager,
+    binding: &GitModpackBinding,
+    target_dir: &Path,
+    cache_dir: &Path,
+    cancel: Option<CancellationToken>,
+    on_progress: F,
+) -> ThkResult<GitModpackSyncSummary>
+where
+    F: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
+{
+    check_cancel(cancel.as_ref())?;
+    on_progress(DownloadProgress {
+        phase: "Checking Git Manifest".into(),
+        message: format!("Fetching manifest ({})...", binding.branch),
+        completed_files: 0,
+        total_files: 1,
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        bytes_per_sec: 0,
+        percent: 5.0,
+    });
+
+    let manifest: GitModpackManifest = downloader
+        .get_json_with_headers(&binding.manifest_url, &[("Cache-Control", "no-cache")])
+        .await?;
+    validate_git_modpack_manifest(&manifest)?;
+    check_cancel(cancel.as_ref())?;
+
+    let matching_files: Vec<GitModpackFileEntry> = manifest
+        .files
+        .iter()
+        .filter(|f| f.side.matches_target(binding.side))
+        .cloned()
+        .collect();
+    let matching_archives: Vec<GitModpackArchiveEntry> = manifest
+        .archives
+        .iter()
+        .filter(|a| a.side.matches_target(binding.side))
+        .cloned()
+        .collect();
+
+    struct FilePlanItem {
+        entry: GitModpackFileEntry,
+        dest: PathBuf,
+    }
+    let mut candidates = Vec::with_capacity(matching_files.len());
+    let mut new_managed_files = BTreeMap::new();
+    let mut desired_rel_set = HashSet::with_capacity(matching_files.len());
+
+    for entry in matching_files {
+        let rel = normalize_manifest_rel_path(&entry.path, false)?;
+        let dest = SafePath::resolve_child(target_dir, &rel)?;
+        desired_rel_set.insert(rel.clone());
+        if !entry.preserve_if_exists {
+            new_managed_files.insert(rel.clone(), entry.sha256.trim().to_ascii_lowercase());
+        }
+        candidates.push(FilePlanItem { entry, dest });
+    }
+
+    on_progress(DownloadProgress {
+        phase: "Comparing Local Files".into(),
+        message: format!("Verifying {} files...", candidates.len()),
+        completed_files: 0,
+        total_files: candidates.len().max(1),
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        bytes_per_sec: 0,
+        percent: 12.0,
+    });
+
+    struct SyncScanOutcome {
+        tasks: Vec<DownloadTask>,
+        enabled_states: Vec<(GitModpackFileEntry, bool)>,
+        skipped_files: usize,
+        stale_disabled_to_remove: Vec<PathBuf>,
+    }
+
+    let cancel_scan = cancel.clone();
+    let scan_outcome = tokio::task::spawn_blocking(move || -> ThkResult<SyncScanOutcome> {
+        let mut tasks = Vec::new();
+        let mut enabled_states = Vec::with_capacity(candidates.len());
+        let mut skipped_files = 0usize;
+        let mut stale_disabled_to_remove = Vec::new();
+
+        for item in candidates {
+            check_cancel(cancel_scan.as_ref())?;
+            if item.entry.preserve_if_exists && item.dest.is_file() {
+                skipped_files += 1;
+                enabled_states.push((item.entry, true));
+                continue;
+            }
+            let expected_sha = item.entry.sha256.trim();
+            let matches_disk = |p: &Path| -> bool {
+                let Ok(meta) = std::fs::metadata(p) else {
+                    return false;
+                };
+                if !meta.is_file() {
+                    return false;
+                }
+                if item.entry.size > 0 && meta.len() != item.entry.size {
+                    return false;
+                }
+                sha256_file(p)
+                    .map(|actual| actual.eq_ignore_ascii_case(expected_sha))
+                    .unwrap_or(false)
+            };
+
+            if matches_disk(&item.dest) {
+                skipped_files += 1;
+                enabled_states.push((item.entry, true));
+                continue;
+            }
+            if let Some(dis) = disabled_variant_path(&item.dest) {
+                if matches_disk(&dis) {
+                    skipped_files += 1;
+                    enabled_states.push((item.entry, false));
+                    continue;
+                }
+                if dis.is_file() {
+                    stale_disabled_to_remove.push(dis);
+                }
+            }
+            let task = build_download_task_for_file(&item.entry, item.dest.clone(), true);
+            enabled_states.push((item.entry, true));
+            tasks.push(task);
+        }
+        Ok(SyncScanOutcome {
+            tasks,
+            enabled_states,
+            skipped_files,
+            stale_disabled_to_remove,
+        })
+    })
+    .await
+    .map_err(|e| ThkError::Process(format!("Sync verification worker failed: {e}")))??;
+
+    for dis_path in scan_outcome.stale_disabled_to_remove {
+        let _ = std::fs::remove_file(&dis_path);
+    }
+
+    let skipped_files = scan_outcome.skipped_files;
+    let enabled_states = scan_outcome.enabled_states;
+    let tasks = scan_outcome.tasks;
+    let downloaded_files = tasks.len();
+    if !tasks.is_empty() {
+        downloader
+            .download_batch(
+                &format!("Syncing {}", manifest.name),
+                tasks,
+                downloader.max_concurrency(),
+                cancel.clone(),
+                on_progress.clone(),
+            )
+            .await?;
+    }
+
+    check_cancel(cancel.as_ref())?;
+
+    let mut removed_files = 0usize;
+    let mut removed_content = Vec::new();
+    for old_rel in binding.managed_files.keys() {
+        if desired_rel_set.contains(old_rel) {
+            continue;
+        }
+        let Ok(target_path) = SafePath::resolve_child(target_dir, old_rel) else {
+            continue;
+        };
+        let mut deleted_any = false;
+        if target_path.is_file() && tokio::fs::remove_file(&target_path).await.is_ok() {
+            removed_files += 1;
+            deleted_any = true;
+        }
+        if let Some(dis_path) = disabled_variant_path(&target_path) {
+            if dis_path.is_file() && tokio::fs::remove_file(&dis_path).await.is_ok() {
+                removed_files += 1;
+                deleted_any = true;
+            }
+        }
+        if deleted_any {
+            if let Some((subdir, fname)) = old_rel.split_once('/') {
+                if !fname.contains('/') {
+                    let kind = match subdir {
+                        "mods" => Some(ContentKind::Mod),
+                        "shaderpacks" => Some(ContentKind::Shader),
+                        "resourcepacks" => Some(ContentKind::ResourcePack),
+                        _ => None,
+                    };
+                    if let Some(ck) = kind {
+                        removed_content.push((ck, fname.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut updated_archives = 0usize;
+    let mut skipped_archives = 0usize;
+    let mut new_installed_archives = BTreeMap::new();
+
+    for arch in &matching_archives {
+        let expected_sha = arch.sha256.trim().to_ascii_lowercase();
+        let unchanged = binding
+            .installed_archives
+            .get(&arch.id)
+            .is_some_and(|prev| prev.eq_ignore_ascii_case(&expected_sha));
+        if unchanged {
+            skipped_archives += 1;
+            new_installed_archives.insert(arch.id.clone(), expected_sha);
+            continue;
+        }
+        download_and_extract_archive(
+            downloader,
+            arch,
+            target_dir,
+            cache_dir,
+            cancel.clone(),
+            &on_progress,
+            "Updating Modpack Bundles",
+        )
+        .await?;
+        updated_archives += 1;
+        new_installed_archives.insert(arch.id.clone(), expected_sha);
+    }
+
+    let now = Utc::now().timestamp();
+    let installed_content: Vec<InstalledContentRecord> = enabled_states
+        .iter()
+        .filter_map(|(entry, enabled)| record_from_manifest_file(entry, *enabled, now))
+        .collect();
+
+    let mut updated_binding = binding.clone();
+    updated_binding.pack_id = manifest.id.clone();
+    updated_binding.pack_name = manifest.name.clone();
+    updated_binding.installed_wave = manifest.wave.clone();
+    updated_binding.installed_version = manifest.version.clone();
+    updated_binding.installed_archives = new_installed_archives;
+    updated_binding.managed_files = new_managed_files;
+    updated_binding.last_synced_at = now;
+
+    Ok(GitModpackSyncSummary {
+        previous_wave: binding.installed_wave.clone(),
+        new_wave: manifest.wave.clone(),
+        game_version: manifest.minecraft_version.clone(),
+        loader: LoaderType::from_str_lossy(&manifest.loader),
+        loader_version: manifest.loader_version.clone(),
+        downloaded_files,
+        removed_files,
+        updated_archives,
+        skipped_files,
+        skipped_archives,
+        binding: updated_binding,
+        installed_content,
+        removed_content,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use thk_core::hash::{sha1_bytes, sha256_bytes};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    fn make_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut buf);
+            for (name, data) in entries {
+                zw.start_file(*name, SimpleFileOptions::default()).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    struct MockHttpState {
+        routes: Mutex<HashMap<String, Vec<u8>>>,
+        request_counts: Mutex<HashMap<String, usize>>,
+    }
+
+    async fn spawn_mock_http(routes: HashMap<String, Vec<u8>>) -> (String, Arc<MockHttpState>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(MockHttpState {
+            routes: Mutex::new(routes),
+            request_counts: Mutex::new(HashMap::new()),
+        });
+        let state_bg = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let state_conn = Arc::clone(&state_bg);
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut req_buf).await else {
+                        return;
+                    };
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    let path = req_str
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    {
+                        let mut counts = state_conn.request_counts.lock().unwrap();
+                        *counts.entry(path.clone()).or_insert(0) += 1;
+                    }
+                    let body_opt = state_conn.routes.lock().unwrap().get(&path).cloned();
+                    match body_opt {
+                        Some(body) => {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes()).await;
+                            let _ = stream.write_all(&body).await;
+                        }
+                        None => {
+                            let hdr = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(hdr.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), state)
+    }
+
+    #[test]
+    fn parse_git_modpack_input_handles_urls_tree_slugs_and_rejects_traversal() {
+        let s1 = parse_git_modpack_input(
+            "https://github.com/PhamTriHien/TriHienKun_Modpack",
+            Some("trihienkun-modpack"),
+        )
+        .unwrap();
+        assert_eq!(s1.repo_slug, "PhamTriHien/TriHienKun_Modpack");
+        assert_eq!(s1.branch, "trihienkun-modpack");
+        assert_eq!(
+            s1.manifest_url,
+            "https://raw.githubusercontent.com/PhamTriHien/TriHienKun_Modpack/trihienkun-modpack/modpack-manifest.json"
+        );
+
+        let s2 = parse_git_modpack_input(
+            "https://github.com/PhamTriHien/TriHienKun_Modpack.git/tree/release%2Fv63",
+            None,
+        )
+        .unwrap();
+        assert_eq!(s2.branch, "release/v63");
+        assert_eq!(
+            s2.manifest_url,
+            "https://raw.githubusercontent.com/PhamTriHien/TriHienKun_Modpack/release/v63/modpack-manifest.json"
+        );
+
+        let s3 = parse_git_modpack_input("PhamTriHien/TriHienKun_Modpack", Some("main")).unwrap();
+        assert_eq!(s3.repo_slug, "PhamTriHien/TriHienKun_Modpack");
+        assert_eq!(
+            s3.manifest_url,
+            "https://raw.githubusercontent.com/PhamTriHien/TriHienKun_Modpack/main/modpack-manifest.json"
+        );
+
+        let s4 =
+            parse_git_modpack_input("http://127.0.0.1:8080/modpack-manifest.json", None).unwrap();
+        assert_eq!(
+            s4.manifest_url,
+            "http://127.0.0.1:8080/modpack-manifest.json"
+        );
+
+        assert!(parse_git_modpack_input("file:///etc/passwd", None).is_err());
+        assert!(parse_git_modpack_input("../evil/repo", Some("main")).is_err());
+        assert!(parse_git_modpack_input("http://example.com/modpack-manifest.json", None).is_err());
+    }
+
+    #[tokio::test]
+    async fn clone_and_incremental_delta_sync_client_and_server() {
+        let shared_jar_v1 = b"shared-mod-binary-v1".to_vec();
+        let client_jar = b"client-iris-shader-helper".to_vec();
+        let removable_jar = b"old-mod-to-remove-in-v2".to_vec();
+        let updated_jar_v2 = b"shared-mod-binary-v2-updated".to_vec();
+        let new_jar_v2 = b"new-server-and-client-mod-v2".to_vec();
+        let options_txt = b"renderDistance:8\nlang:en_us\n".to_vec();
+
+        let shared_zip = make_zip_bytes(&[("common.toml", b"enabled = true\n")]);
+        let client_zip = make_zip_bytes(&[("iris.properties", b"enableShaders=false\n")]);
+
+        let mut routes: HashMap<String, Vec<u8>> = HashMap::new();
+        routes.insert("/mods/shared.jar".into(), shared_jar_v1.clone());
+        routes.insert("/mods/client_only.jar".into(), client_jar.clone());
+        routes.insert("/mods/removable.jar".into(), removable_jar.clone());
+        routes.insert("/mods/shared_v2.jar".into(), updated_jar_v2.clone());
+        routes.insert("/mods/added_v2.jar".into(), new_jar_v2.clone());
+        routes.insert("/options.txt".into(), options_txt.clone());
+        routes.insert("/shared-cfg.zip".into(), shared_zip.clone());
+        routes.insert("/client-cfg.zip".into(), client_zip.clone());
+
+        let (base_url, http_state) = spawn_mock_http(routes).await;
+
+        let make_file =
+            |path: &str, side: GitModpackSide, endpoint: &str, bytes: &[u8], preserve: bool| {
+                GitModpackFileEntry {
+                    path: path.into(),
+                    side,
+                    size: bytes.len() as u64,
+                    sha256: sha256_bytes(bytes),
+                    sha1: Some(sha1_bytes(bytes)),
+                    sha512: None,
+                    urls: vec![format!("{base_url}{endpoint}")],
+                    preserve_if_exists: preserve,
+                }
+            };
+
+        let manifest_v1 = GitModpackManifest {
+            schema_version: 1,
+            id: "test-pack".into(),
+            name: "Test Pack".into(),
+            wave: "V1".into(),
+            version: "26.3-v1".into(),
+            description: "Test".into(),
+            minecraft_version: "26.3".into(),
+            loader: "fabric".into(),
+            loader_version: Some("0.20.1".into()),
+            java_version: Some(25),
+            recommended_client_ram_mb: Some(8192),
+            recommended_server_ram_mb: Some(6144),
+            files: vec![
+                make_file(
+                    "mods/shared.jar",
+                    GitModpackSide::Both,
+                    "/mods/shared.jar",
+                    &shared_jar_v1,
+                    false,
+                ),
+                make_file(
+                    "mods/client_only.jar",
+                    GitModpackSide::Client,
+                    "/mods/client_only.jar",
+                    &client_jar,
+                    false,
+                ),
+                make_file(
+                    "mods/removable.jar",
+                    GitModpackSide::Both,
+                    "/mods/removable.jar",
+                    &removable_jar,
+                    false,
+                ),
+                make_file(
+                    "options.txt",
+                    GitModpackSide::Client,
+                    "/options.txt",
+                    &options_txt,
+                    true,
+                ),
+            ],
+            archives: vec![
+                GitModpackArchiveEntry {
+                    id: "config-shared".into(),
+                    side: GitModpackSide::Both,
+                    extract_to: "config".into(),
+                    size: shared_zip.len() as u64,
+                    sha256: sha256_bytes(&shared_zip),
+                    urls: vec![format!("{base_url}/shared-cfg.zip")],
+                },
+                GitModpackArchiveEntry {
+                    id: "config-client".into(),
+                    side: GitModpackSide::Client,
+                    extract_to: "config".into(),
+                    size: client_zip.len() as u64,
+                    sha256: sha256_bytes(&client_zip),
+                    urls: vec![format!("{base_url}/client-cfg.zip")],
+                },
+            ],
+        };
+
+        let manifest_url = format!("{base_url}/modpack-manifest.json");
+        http_state.routes.lock().unwrap().insert(
+            "/modpack-manifest.json".into(),
+            serde_json::to_vec(&manifest_v1).unwrap(),
+        );
+
+        let tmp = std::env::temp_dir().join(format!("thk-gitpack-test-{}", Uuid::new_v4()));
+        let client_dir = tmp.join("client");
+        let server_dir = tmp.join("server");
+        let cache_dir = tmp.join("cache");
+        let dl = DownloadManager::new().unwrap();
+        dl.set_max_concurrency(4);
+
+        let (src, fetched) = fetch_git_modpack_manifest(&dl, &manifest_url, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            manifest_side_counts(&fetched, GitModpackTargetSide::Client).0,
+            3
+        );
+        assert_eq!(
+            manifest_side_counts(&fetched, GitModpackTargetSide::Server).0,
+            2
+        );
+
+        // 1. Fresh Client Clone
+        let cli_outcome = install_git_modpack(
+            &dl,
+            &fetched,
+            &src,
+            GitModpackTargetSide::Client,
+            &client_dir,
+            &cache_dir,
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(cli_outcome.downloaded_files, 4);
+        assert_eq!(cli_outcome.extracted_archives, 2);
+        assert!(client_dir.join("mods/shared.jar").is_file());
+        assert!(client_dir.join("mods/client_only.jar").is_file());
+        assert!(client_dir.join("mods/removable.jar").is_file());
+        assert!(client_dir.join("options.txt").is_file());
+        assert!(client_dir.join("config/common.toml").is_file());
+        assert!(client_dir.join("config/iris.properties").is_file());
+
+        // 2. Fresh Server Clone (client-only files & archives excluded)
+        let srv_outcome = install_git_modpack(
+            &dl,
+            &fetched,
+            &src,
+            GitModpackTargetSide::Server,
+            &server_dir,
+            &cache_dir,
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(srv_outcome.downloaded_files, 2);
+        assert_eq!(srv_outcome.extracted_archives, 1);
+        assert!(server_dir.join("mods/shared.jar").is_file());
+        assert!(!server_dir.join("mods/client_only.jar").exists());
+        assert!(!server_dir.join("options.txt").exists());
+        assert!(server_dir.join("config/common.toml").is_file());
+        assert!(!server_dir.join("config/iris.properties").exists());
+
+        // 3. Simulate local user edits + unmanaged mod, then switch server manifest to V2
+        std::fs::write(
+            client_dir.join("options.txt"),
+            b"renderDistance:12\nlang:vi_vn\n",
+        )
+        .unwrap();
+        std::fs::write(client_dir.join("mods/user-extra.jar"), b"user-custom-mod").unwrap();
+
+        let manifest_v2 = GitModpackManifest {
+            wave: "V2".into(),
+            version: "26.3-v2".into(),
+            files: vec![
+                make_file(
+                    "mods/shared.jar",
+                    GitModpackSide::Both,
+                    "/mods/shared_v2.jar",
+                    &updated_jar_v2,
+                    false,
+                ),
+                make_file(
+                    "mods/client_only.jar",
+                    GitModpackSide::Client,
+                    "/mods/client_only.jar",
+                    &client_jar,
+                    false,
+                ),
+                make_file(
+                    "mods/added_v2.jar",
+                    GitModpackSide::Both,
+                    "/mods/added_v2.jar",
+                    &new_jar_v2,
+                    false,
+                ),
+                make_file(
+                    "options.txt",
+                    GitModpackSide::Client,
+                    "/options.txt",
+                    &options_txt,
+                    true,
+                ),
+            ],
+            ..manifest_v1
+        };
+        http_state.routes.lock().unwrap().insert(
+            "/modpack-manifest.json".into(),
+            serde_json::to_vec(&manifest_v2).unwrap(),
+        );
+        http_state.request_counts.lock().unwrap().clear();
+
+        let progress_calls = Arc::new(AtomicUsize::new(0));
+        let progress_bg = Arc::clone(&progress_calls);
+        let sync_res = sync_git_modpack(
+            &dl,
+            &cli_outcome.binding,
+            &client_dir,
+            &cache_dir,
+            None,
+            move |_| {
+                progress_bg.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(progress_calls.load(Ordering::Relaxed) >= 2);
+        assert_eq!(sync_res.previous_wave, "V1");
+        assert_eq!(sync_res.new_wave, "V2");
+        assert_eq!(sync_res.downloaded_files, 2);
+        assert_eq!(sync_res.removed_files, 1);
+        assert_eq!(sync_res.updated_archives, 0);
+        assert_eq!(sync_res.skipped_archives, 2);
+        assert_eq!(sync_res.skipped_files, 2);
+        assert_eq!(
+            std::fs::read(client_dir.join("mods/shared.jar")).unwrap(),
+            updated_jar_v2
+        );
+        assert!(client_dir.join("mods/added_v2.jar").is_file());
+        assert!(!client_dir.join("mods/removable.jar").exists());
+        assert_eq!(
+            std::fs::read(client_dir.join("options.txt")).unwrap(),
+            b"renderDistance:12\nlang:vi_vn\n"
+        );
+        assert!(client_dir.join("mods/user-extra.jar").is_file());
+
+        // Confirm unchanged client_only.jar and unchanged archives were NOT re-fetched
+        {
+            let reqs = http_state.request_counts.lock().unwrap();
+            assert_eq!(reqs.get("/mods/client_only.jar").copied().unwrap_or(0), 0);
+            assert_eq!(reqs.get("/shared-cfg.zip").copied().unwrap_or(0), 0);
+            assert_eq!(reqs.get("/client-cfg.zip").copied().unwrap_or(0), 0);
+        }
+
+        // 4. Verify SHA-256 mismatch rejection
+        http_state
+            .routes
+            .lock()
+            .unwrap()
+            .insert("/corrupt.jar".into(), b"wrong-bytes".to_vec());
+        let bad_manifest = GitModpackManifest {
+            wave: "V3-bad".into(),
+            version: "26.3-v3".into(),
+            files: vec![GitModpackFileEntry {
+                path: "mods/bad.jar".into(),
+                side: GitModpackSide::Client,
+                size: 11,
+                sha256: "0".repeat(64),
+                sha1: None,
+                sha512: None,
+                urls: vec![format!("{base_url}/corrupt.jar")],
+                preserve_if_exists: false,
+            }],
+            archives: Vec::new(),
+            ..manifest_v2
+        };
+        let bad_dir = tmp.join("bad_client");
+        let err = install_git_modpack(
+            &dl,
+            &bad_manifest,
+            &src,
+            GitModpackTargetSide::Client,
+            &bad_dir,
+            &cache_dir,
+            None,
+            |_| {},
+        )
+        .await;
+        assert!(err.is_err());
+        assert!(!bad_dir.join("mods/bad.jar").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    #[ignore = "live network"]
+    async fn live_trihienkun_modpack_manifest_fetch_and_counts() {
+        let dl = DownloadManager::new().unwrap();
+        let (src, manifest) = fetch_git_modpack_manifest(
+            &dl,
+            DEFAULT_GIT_MODPACK_REPO,
+            Some(DEFAULT_GIT_MODPACK_BRANCH),
+        )
+        .await
+        .unwrap();
+        assert_eq!(src.repo_slug, "PhamTriHien/TriHienKun_Modpack");
+        assert_eq!(src.branch, "trihienkun-modpack");
+        assert_eq!(manifest.wave, "V63");
+        assert_eq!(manifest.minecraft_version, "26.3");
+        let (cli_mods, cli_files, _) =
+            manifest_side_counts(&manifest, GitModpackTargetSide::Client);
+        let (srv_mods, srv_files, _) =
+            manifest_side_counts(&manifest, GitModpackTargetSide::Server);
+        assert_eq!(cli_mods, 663);
+        assert_eq!(srv_mods, 565);
+        assert!(cli_files > 663);
+        assert!(srv_files > 565);
+        assert_eq!(manifest.archives.len(), 7);
+    }
+}

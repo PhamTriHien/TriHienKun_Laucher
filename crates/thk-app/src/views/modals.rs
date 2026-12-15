@@ -66,6 +66,9 @@ pub fn render_all_modals(app: &mut LauncherAppState, ctx: &egui::Context) {
     if app.disk_pack_modal.as_ref().is_some_and(|m| !m.minimized) {
         render_disk_pack_import_modal(app, ctx);
     }
+    if app.git_pack_modal.as_ref().is_some_and(|m| !m.minimized) {
+        crate::views::git_pack::render_git_pack_modal(app, ctx);
+    }
     if app.show_close_confirm_modal {
         render_close_confirm_modal(app, ctx);
     }

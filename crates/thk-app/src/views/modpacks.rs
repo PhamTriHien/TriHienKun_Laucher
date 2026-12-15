@@ -266,6 +266,17 @@ fn render_top_command_bar(app: &mut LauncherAppState, ui: &mut egui::Ui) {
             app.import_modpack_from_disk();
         }
 
+        if secondary_icon_button(
+            ui,
+            VectorIcon::Globe,
+            app.i18n.tr("Clone Git Modpack", "Clone Git Modpack"),
+        )
+        .clicked()
+        {
+            app.click_sfx();
+            app.open_git_pack_modal(crate::state::ModpackInstallTarget::ClientProfile);
+        }
+
         if app
             .modpacks
             .install_modal

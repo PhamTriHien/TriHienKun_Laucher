@@ -187,6 +187,20 @@ pub fn render_home_view(
                         app.import_modpack_from_disk();
                     }
 
+                    ui.add_space(4.0);
+                    if tactile_button_3d(
+                        ui,
+                        Some(VectorIcon::Globe),
+                        app.i18n.t("home.clone_git_pack"),
+                        ButtonStyle3d::SecondaryGlass,
+                        vec2(btn_w, 32.0),
+                    )
+                    .clicked()
+                    {
+                        app.click_sfx();
+                        app.open_git_pack_modal(crate::state::ModpackInstallTarget::ClientProfile);
+                    }
+
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(4.0);
@@ -375,6 +389,17 @@ fn render_compact_profile_bar(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                 {
                     app.click_sfx();
                     app.import_modpack_from_disk();
+                }
+
+                if secondary_icon_button(
+                    ui,
+                    VectorIcon::Globe,
+                    app.i18n.tr("Clone Git", "Clone Git"),
+                )
+                .clicked()
+                {
+                    app.click_sfx();
+                    app.open_git_pack_modal(crate::state::ModpackInstallTarget::ClientProfile);
                 }
             });
         },
@@ -1201,6 +1226,23 @@ fn render_tab_content(
                 crate::state::ModSyncUiTab::Host
             };
             app.open_mod_sync_modal_for_profile(profile.id.clone(), tab);
+        }
+
+        if let Some(ref binding) = app.home.selected_profile_git_binding.clone() {
+            let syncing_this = app.git_pack_syncing_id.as_deref()
+                == Some(format!("profile:{}", profile.id).as_str());
+            ui.add_enabled_ui(!syncing_this && app.git_pack_syncing_id.is_none(), |ui| {
+                let sync_lbl = if syncing_this {
+                    app.i18n.tr("Đang đồng bộ Git...", "Syncing Git...")
+                } else {
+                    app.i18n.tr("Đồng bộ Git", "Sync Git")
+                };
+                if primary_icon_button(ui, VectorIcon::Refresh, sync_lbl).clicked() {
+                    app.click_sfx();
+                    app.start_git_pack_sync_for_profile(profile.id.clone());
+                }
+            });
+            badge(ui, &format!("Git: {}", binding.installed_wave), ACCENT_CYAN);
         }
     });
 

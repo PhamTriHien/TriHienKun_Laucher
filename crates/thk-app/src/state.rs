@@ -42,19 +42,21 @@ use thk_launcher::{
 use thk_mods::{
     check_local_content_updates, delete_local_content, delete_local_world,
     delete_server_addon_file, enrich_unmatched_via_curseforge_fingerprint,
-    enrich_unmatched_via_modrinth_sha1, fetch_provider_project, fetch_provider_versions,
-    import_curseforge_zip, import_mrpack_archive, import_server_addon_jar,
+    enrich_unmatched_via_modrinth_sha1, fetch_git_modpack_manifest, fetch_provider_project,
+    fetch_provider_versions, import_curseforge_zip, import_mrpack_archive, import_server_addon_jar,
     inspect_modpack_for_server, install_curseforge_content, install_curseforge_modpack_version,
-    install_ftb_modpack_version, install_modrinth_content, install_modrinth_modpack_version,
-    install_selected_optimizations, install_server_provider_addon, install_spiget_plugin,
-    install_technic_modpack_version, list_local_content, list_local_worlds,
-    list_server_addon_files, loader_to_server_engine, populate_server_from_cloud_modpack,
-    populate_server_from_modpack_archive, populate_server_from_profile,
-    resolve_optimization_suggestions, search_provider, target_supports_optimizations,
-    toggle_local_content, toggle_server_addon_file, ContentUpdateCandidate, ImportedPackMetadata,
-    LocalContentItem, LocalWorldInfo, OptimizationTarget, ProjectDetail, ProjectSummary,
-    ProjectVersion, ResolvedOptimizationSuggestion, SearchQuery, SearchSort, ServerAddonFile,
-    ServerModpackInspection,
+    install_ftb_modpack_version, install_git_modpack, install_modrinth_content,
+    install_modrinth_modpack_version, install_selected_optimizations,
+    install_server_provider_addon, install_spiget_plugin, install_technic_modpack_version,
+    list_local_content, list_local_worlds, list_server_addon_files, loader_to_server_engine,
+    populate_server_from_cloud_modpack, populate_server_from_modpack_archive,
+    populate_server_from_profile, resolve_optimization_suggestions, search_provider,
+    sync_git_modpack, target_supports_optimizations, toggle_local_content,
+    toggle_server_addon_file, ContentUpdateCandidate, GitModpackBinding, GitModpackManifest,
+    GitModpackSyncSummary, GitModpackTargetSide, ImportedPackMetadata, LocalContentItem,
+    LocalWorldInfo, OptimizationTarget, ProjectDetail, ProjectSummary, ProjectVersion,
+    ResolvedGitModpackSource, ResolvedOptimizationSuggestion, SearchQuery, SearchSort,
+    ServerAddonFile, ServerModpackInspection, DEFAULT_GIT_MODPACK_BRANCH, DEFAULT_GIT_MODPACK_REPO,
 };
 use thk_network::{
     decode_mod_sync_key, delete_mod_sync_secret, derive_permanent_room_code,
@@ -221,6 +223,28 @@ pub struct DiskPackImportModalState {
     pub error_msg: Option<String>,
 }
 
+#[derive(Clone)]
+pub struct GitPackModalState {
+    pub repo_input: String,
+    pub branch_input: String,
+    pub fetching: bool,
+    pub resolved_source: Option<ResolvedGitModpackSource>,
+    pub manifest: Option<GitModpackManifest>,
+    pub target: ModpackInstallTarget,
+    pub profile_name: String,
+    pub ram_mb: u32,
+    pub custom_dir: Option<PathBuf>,
+    pub server_name: String,
+    pub server_port: u16,
+    pub server_ram_min_mb: u32,
+    pub server_ram_max_mb: u32,
+    pub server_accept_eula: bool,
+    pub server_custom_dir: Option<PathBuf>,
+    pub installing: bool,
+    pub minimized: bool,
+    pub error_msg: Option<String>,
+}
+
 pub enum AppAsyncEvent {
     Toast {
         kind: ToastKind,
@@ -293,6 +317,22 @@ pub enum AppAsyncEvent {
     DiskPackCustomDirPicked(PathBuf),
     DiskPackImportFinished {
         result: Result<GameProfile, String>,
+        cancelled: bool,
+    },
+    GitPackManifestFetched(Result<(ResolvedGitModpackSource, GitModpackManifest), String>),
+    GitPackCustomDirPicked {
+        is_server: bool,
+        path: PathBuf,
+    },
+    GitPackCloneFinished {
+        result: Result<ModpackInstallOutcome, String>,
+        cancelled: bool,
+    },
+    GitPackSyncFinished {
+        target_key: String,
+        is_server: bool,
+        target_id: String,
+        result: Result<GitModpackSyncSummary, String>,
         cancelled: bool,
     },
     ModpackSearchCompleted {
@@ -687,6 +727,7 @@ pub struct HomeViewState {
     pub log_filter: String,
     pub auto_scroll_logs: bool,
     pub daily_stats: Vec<DailyPlayStat>,
+    pub selected_profile_git_binding: Option<GitModpackBinding>,
 }
 
 impl Default for HomeViewState {
@@ -727,6 +768,7 @@ impl Default for HomeViewState {
             log_filter: String::new(),
             auto_scroll_logs: true,
             daily_stats: Vec::new(),
+            selected_profile_git_binding: None,
         }
     }
 }
@@ -1012,6 +1054,7 @@ pub struct ServersViewState {
     pub ftp_deploying: bool,
     pub ftp_deploy_cancel: Option<CancellationToken>,
     pub ftp_last_status: Option<(bool, String)>,
+    pub selected_server_git_binding: Option<GitModpackBinding>,
 }
 
 impl Default for ServersViewState {
@@ -1075,6 +1118,7 @@ impl Default for ServersViewState {
             ftp_deploying: false,
             ftp_deploy_cancel: None,
             ftp_last_status: None,
+            selected_server_git_binding: None,
         }
     }
 }
@@ -1344,6 +1388,10 @@ pub struct LauncherAppState {
     pub pending_delete_modal: Option<PendingDeleteModal>,
     pub disk_pack_modal: Option<DiskPackImportModalState>,
     pub disk_pack_cancel: Option<CancellationToken>,
+    pub git_pack_modal: Option<GitPackModalState>,
+    pub git_pack_cancel: Option<CancellationToken>,
+    pub git_pack_syncing_id: Option<String>,
+    pub git_pack_sync_cancel: Option<CancellationToken>,
     pub recovery_artifacts: Vec<RecoveryArtifact>,
     pub confirm_clear_recovery: bool,
     pub confirm_clear_cache: bool,
@@ -1540,6 +1588,10 @@ impl LauncherAppState {
             pending_delete_modal: None,
             disk_pack_modal: None,
             disk_pack_cancel: None,
+            git_pack_modal: None,
+            git_pack_cancel: None,
+            git_pack_syncing_id: None,
+            git_pack_sync_cancel: None,
             recovery_artifacts: Vec::new(),
             confirm_clear_recovery: false,
             confirm_clear_cache: false,
@@ -1598,6 +1650,8 @@ impl LauncherAppState {
         app.sync_server_edit_draft();
         app.sync_selected_server_ftp_config();
         app.sync_selected_server_room_config();
+        app.sync_selected_profile_git_binding();
+        app.sync_selected_server_git_binding();
         app.load_persisted_mod_sync_configs();
         app.refresh_mojang_versions();
         app.refresh_selected_profile_tabs();
@@ -1800,6 +1854,8 @@ impl LauncherAppState {
     pub fn primary_active_task(&self) -> Option<&ActiveTaskEntry> {
         self.active_tasks
             .get("modpack-install")
+            .or_else(|| self.active_tasks.get("git-pack-clone"))
+            .or_else(|| self.active_tasks.get("git-pack-sync"))
             .or_else(|| self.active_tasks.get("disk-pack-import"))
             .or_else(|| self.active_tasks.get("server-pack-create"))
             .or_else(|| self.active_tasks.values().next())
@@ -1816,6 +1872,14 @@ impl LauncherAppState {
         };
         if task.id == "modpack-install" {
             self.cancel_modpack_modal_install();
+            return;
+        }
+        if task.id == "git-pack-clone" {
+            self.cancel_git_pack_clone();
+            return;
+        }
+        if task.id == "git-pack-sync" {
+            self.cancel_git_pack_sync();
             return;
         }
         if task.id == "disk-pack-import" {
@@ -2332,6 +2396,7 @@ impl LauncherAppState {
         self.home.selected_entries.clear();
         self.home.content_updates.clear();
         self.sync_profile_edit_draft();
+        self.sync_selected_profile_git_binding();
         self.refresh_selected_profile_tabs();
     }
 
@@ -2349,6 +2414,7 @@ impl LauncherAppState {
         self.sync_server_edit_draft();
         self.sync_selected_server_ftp_config();
         self.sync_selected_server_room_config();
+        self.sync_selected_server_git_binding();
         self.refresh_selected_server_tabs();
     }
 
@@ -2609,6 +2675,9 @@ impl LauncherAppState {
                 let _ = self
                     .db
                     .set_kv(&format!("mod_sync_client:{profile_id}"), None);
+                let _ = self
+                    .db
+                    .set_kv(&format!("git_pack_profile:{profile_id}"), None);
                 let _ = delete_mod_sync_secret(&format!("mod-sync-client:{profile_id}"));
                 self.mod_sync.host_configs.remove(&host_key);
                 self.mod_sync.host_statuses.remove(&host_key);
@@ -2620,6 +2689,7 @@ impl LauncherAppState {
                 self.home.profiles = self.db.list_profiles().unwrap_or_default();
                 self.home.selected_profile_id = self.home.profiles.first().map(|p| p.id.clone());
                 self.sync_profile_edit_draft();
+                self.sync_selected_profile_git_binding();
                 self.refresh_selected_profile_tabs();
 
                 let shared_with_other = self
@@ -2709,6 +2779,9 @@ impl LauncherAppState {
                 let _ = self
                     .db
                     .set_kv(&format!("server_room_cfg:{server_id}"), None);
+                let _ = self
+                    .db
+                    .set_kv(&format!("git_pack_server:{server_id}"), None);
                 let host_key = format!("server:{server_id}");
                 self.stop_mod_sync_host_for(&host_key);
                 let _ = self.db.set_kv(&format!("mod_sync_host:{host_key}"), None);
@@ -2724,6 +2797,7 @@ impl LauncherAppState {
                 self.sync_server_edit_draft();
                 self.sync_selected_server_ftp_config();
                 self.sync_selected_server_room_config();
+                self.sync_selected_server_git_binding();
                 self.refresh_selected_server_tabs();
 
                 let shared_with_other = self
@@ -4018,6 +4092,624 @@ impl LauncherAppState {
                     });
                 }
             }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn sync_selected_profile_git_binding(&mut self) {
+        self.home.selected_profile_git_binding = self
+            .home
+            .selected_profile_id
+            .as_deref()
+            .and_then(|pid| {
+                self.db
+                    .get_kv(&format!("git_pack_profile:{pid}"))
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|raw| serde_json::from_str::<GitModpackBinding>(&raw).ok());
+    }
+
+    pub fn sync_selected_server_git_binding(&mut self) {
+        self.servers.selected_server_git_binding = self
+            .servers
+            .selected_server_id
+            .as_deref()
+            .and_then(|sid| {
+                self.db
+                    .get_kv(&format!("git_pack_server:{sid}"))
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|raw| serde_json::from_str::<GitModpackBinding>(&raw).ok());
+    }
+
+    pub fn open_git_pack_modal(&mut self, default_target: ModpackInstallTarget) {
+        if let Some(m) = self.git_pack_modal.as_mut() {
+            m.minimized = false;
+            let should_fetch = !m.installing && !m.fetching && m.manifest.is_none();
+            if !m.installing && !m.fetching {
+                m.target = default_target;
+            }
+            if should_fetch {
+                self.fetch_git_pack_manifest();
+            }
+            return;
+        }
+        let default_ram = self.settings.default_ram_mb.max(4096);
+        self.git_pack_modal = Some(GitPackModalState {
+            repo_input: DEFAULT_GIT_MODPACK_REPO.to_string(),
+            branch_input: DEFAULT_GIT_MODPACK_BRANCH.to_string(),
+            fetching: false,
+            resolved_source: None,
+            manifest: None,
+            target: default_target,
+            profile_name: "Prominence II [MC 26.3]".to_string(),
+            ram_mb: default_ram,
+            custom_dir: None,
+            server_name: "Prominence II Server".to_string(),
+            server_port: 25565,
+            server_ram_min_mb: 2048,
+            server_ram_max_mb: 6144,
+            server_accept_eula: false,
+            server_custom_dir: None,
+            installing: false,
+            minimized: false,
+            error_msg: None,
+        });
+        self.fetch_git_pack_manifest();
+    }
+
+    pub fn fetch_git_pack_manifest(&mut self) {
+        let Some(m) = self.git_pack_modal.as_mut() else {
+            return;
+        };
+        if m.fetching || m.installing {
+            return;
+        }
+        let repo_input = m.repo_input.trim().to_string();
+        if repo_input.is_empty() {
+            m.error_msg = Some(
+                self.i18n
+                    .tr(
+                        "Vui lòng nhập đường dẫn kho GitHub hoặc tệp manifest.",
+                        "Please enter a GitHub repository URL or manifest link.",
+                    )
+                    .to_string(),
+            );
+            return;
+        }
+        let branch_opt = {
+            let trimmed = m.branch_input.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        };
+        m.fetching = true;
+        m.error_msg = None;
+
+        let dl = self.downloader.clone();
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            let res = fetch_git_modpack_manifest(&dl, &repo_input, branch_opt.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppAsyncEvent::GitPackManifestFetched(res));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn pick_git_pack_custom_dir(&mut self, is_server: bool) {
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let lang = self.settings.language;
+        self.rt.spawn(async move {
+            let prompt = if is_server {
+                tr_lang(
+                    lang,
+                    "Chọn thư mục lưu trữ Máy chủ",
+                    "Select Custom Server Directory",
+                )
+            } else {
+                tr_lang(
+                    lang,
+                    "Chọn thư mục lưu trữ Instance",
+                    "Select Custom Instance Directory",
+                )
+            };
+            if let Some(folder) = crate::dialogs::pick_folder_async(prompt).await {
+                let _ = tx.send(AppAsyncEvent::GitPackCustomDirPicked {
+                    is_server,
+                    path: folder,
+                });
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn cancel_git_pack_clone(&mut self) {
+        if let Some(tok) = self.git_pack_cancel.take() {
+            tok.cancel();
+        }
+    }
+
+    pub fn cancel_git_pack_sync(&mut self) {
+        if let Some(tok) = self.git_pack_sync_cancel.take() {
+            tok.cancel();
+        }
+    }
+
+    pub fn start_git_pack_clone(&mut self) {
+        let Some(modal_snap) = self.git_pack_modal.clone() else {
+            return;
+        };
+        if modal_snap.installing || modal_snap.fetching {
+            return;
+        }
+        let (Some(source), Some(manifest)) = (modal_snap.resolved_source, modal_snap.manifest)
+        else {
+            if let Some(m) = self.git_pack_modal.as_mut() {
+                m.error_msg = Some(
+                    self.i18n
+                        .tr(
+                            "Hãy nhấn 'Kiểm tra gói' để tải thông tin từ Git trước.",
+                            "Please inspect the Git repository first.",
+                        )
+                        .to_string(),
+                );
+            }
+            return;
+        };
+
+        let cancel = CancellationToken::new();
+        self.git_pack_cancel = Some(cancel.clone());
+        if let Some(m) = self.git_pack_modal.as_mut() {
+            m.installing = true;
+            m.error_msg = None;
+        }
+
+        let dl = self.downloader.clone();
+        let db = Arc::clone(&self.db);
+        let paths = self.paths.clone();
+        let sup = self.server_supervisor.clone();
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let default_ram = self.settings.default_ram_mb.max(2048);
+
+        self.rt.spawn(async move {
+            let tx_p = tx.clone();
+            let ctx_p = ctx.clone();
+            let cancel_p = cancel.clone();
+            let on_prog = move |p: DownloadProgress| {
+                let _ = tx_p.send(AppAsyncEvent::KeyedTaskProgress {
+                    task_id: "git-pack-clone".into(),
+                    progress: Some(p),
+                    cancel: Some(cancel_p.clone()),
+                });
+                ctx_p.request_repaint();
+            };
+
+            let res: thk_core::ThkResult<ModpackInstallOutcome> = match modal_snap.target {
+                ModpackInstallTarget::ClientProfile => {
+                    async {
+                        let desired_name = {
+                            let trimmed = modal_snap.profile_name.trim();
+                            if trimmed.is_empty() {
+                                manifest.name.clone()
+                            } else {
+                                trimmed.to_string()
+                            }
+                        };
+                        let desired_ram = modal_snap.ram_mb.max(2048);
+                        let id = Uuid::new_v4().to_string();
+                        let (inst_dir, is_custom_dir) = match modal_snap.custom_dir {
+                            Some(dir) => (dir, true),
+                            None => {
+                                let folder = format!(
+                                    "{}-{}",
+                                    SafePath::slugify_dir_name(&desired_name),
+                                    &id[..8]
+                                );
+                                let default_dir =
+                                    SafePath::resolve_child(&paths.instances_dir, &folder)?;
+                                (default_dir, false)
+                            }
+                        };
+
+                        let installation =
+                            crate::pack_install::PackInstallation::prepare(&inst_dir)?;
+                        let mut outcome = install_git_modpack(
+                            &dl,
+                            &manifest,
+                            &source,
+                            GitModpackTargetSide::Client,
+                            installation.payload(),
+                            &paths.cache_dir,
+                            Some(cancel.clone()),
+                            on_prog.clone(),
+                        )
+                        .await?;
+                        if cancel.is_cancelled() {
+                            return Err(thk_core::ThkError::Cancelled);
+                        }
+
+                        outcome.imported_meta.name = desired_name;
+                        let installed_records =
+                            std::mem::take(&mut outcome.imported_meta.installed_content);
+                        let mut profile = build_profile_from_imported_pack(
+                            id,
+                            inst_dir,
+                            outcome.imported_meta,
+                            default_ram,
+                        );
+                        profile.is_custom_path = is_custom_dir;
+                        profile.ram_mb = desired_ram;
+                        let binding_json = serde_json::to_string(&outcome.binding)?;
+                        let cancel_commit = cancel.clone();
+                        let db_commit = Arc::clone(&db);
+                        let prof_commit = tokio::task::spawn_blocking(
+                            move || -> thk_core::ThkResult<GameProfile> {
+                                installation.commit_with_progress(
+                                    &db_commit,
+                                    &profile,
+                                    &installed_records,
+                                    Some(&cancel_commit),
+                                    on_prog,
+                                )?;
+                                db_commit.set_kv(
+                                    &format!("git_pack_profile:{}", profile.id),
+                                    Some(&binding_json),
+                                )?;
+                                Ok(profile)
+                            },
+                        )
+                        .await
+                        .map_err(|e| {
+                            thk_core::ThkError::Process(format!("Git modpack commit failed: {e}"))
+                        })??;
+                        Ok(ModpackInstallOutcome::NewProfile(prof_commit))
+                    }
+                    .await
+                }
+                ModpackInstallTarget::DedicatedServer => {
+                    let desired_name = {
+                        let trimmed = modal_snap.server_name.trim();
+                        if trimmed.is_empty() {
+                            format!("{} Server", manifest.name)
+                        } else {
+                            trimmed.to_string()
+                        }
+                    };
+                    let id = Uuid::new_v4().to_string();
+                    let srv_dir_res = match modal_snap.server_custom_dir {
+                        Some(dir) => Ok((dir, true)),
+                        None => {
+                            let folder = format!(
+                                "{}-{}",
+                                SafePath::slugify_dir_name(&desired_name),
+                                &id[..8]
+                            );
+                            SafePath::resolve_child(&paths.servers_dir, &folder)
+                                .map(|dir| (dir, false))
+                        }
+                    };
+                    match srv_dir_res {
+                        Ok((srv_dir, is_custom_dir)) => {
+                            let ram_max_mb = modal_snap.server_ram_max_mb.max(2048);
+                            let ram_min_mb = modal_snap.server_ram_min_mb.clamp(512, ram_max_mb);
+                            let port = modal_snap.server_port.max(1024);
+                            provision_git_modpack_server(
+                                &dl,
+                                &sup,
+                                &db,
+                                &paths,
+                                id,
+                                desired_name,
+                                srv_dir,
+                                is_custom_dir,
+                                port,
+                                ram_min_mb,
+                                ram_max_mb,
+                                modal_snap.server_accept_eula,
+                                &source,
+                                &manifest,
+                                cancel.clone(),
+                                on_prog,
+                            )
+                            .await
+                            .map(ModpackInstallOutcome::NewServer)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+
+            let _ = tx.send(AppAsyncEvent::KeyedTaskProgress {
+                task_id: "git-pack-clone".into(),
+                progress: None,
+                cancel: None,
+            });
+            let cancelled =
+                cancel.is_cancelled() || matches!(res, Err(thk_core::ThkError::Cancelled));
+            let _ = tx.send(AppAsyncEvent::GitPackCloneFinished {
+                result: res.map_err(|e| e.to_string()),
+                cancelled,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn start_git_pack_sync_for_profile(&mut self, profile_id: String) {
+        if self.git_pack_syncing_id.is_some() {
+            let msg = self
+                .i18n
+                .tr(
+                    "Đang đồng bộ một gói Git Modpack khác, vui lòng chờ.",
+                    "Another Git modpack sync is already in progress.",
+                )
+                .to_string();
+            self.push_toast(ToastKind::Info, msg);
+            return;
+        }
+        if self
+            .instance_supervisor
+            .running_snapshots()
+            .iter()
+            .any(|s| s.key.profile_id == profile_id)
+        {
+            let msg = self
+                .i18n
+                .tr(
+                    "Vui lòng dừng game đang chạy trước khi đồng bộ Git.",
+                    "Please stop the running game before syncing from Git.",
+                )
+                .to_string();
+            self.push_toast(ToastKind::Error, msg);
+            return;
+        }
+        let Some(prof) = self
+            .home
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+        else {
+            return;
+        };
+        let kv_key = format!("git_pack_profile:{profile_id}");
+        let Ok(Some(binding_raw)) = self.db.get_kv(&kv_key) else {
+            return;
+        };
+        let Ok(binding) = serde_json::from_str::<GitModpackBinding>(&binding_raw) else {
+            return;
+        };
+
+        let target_key = format!("profile:{profile_id}");
+        let cancel = CancellationToken::new();
+        self.git_pack_syncing_id = Some(target_key.clone());
+        self.git_pack_sync_cancel = Some(cancel.clone());
+
+        let dl = self.downloader.clone();
+        let db = Arc::clone(&self.db);
+        let cache_dir = self.paths.cache_dir.clone();
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+
+        self.rt.spawn(async move {
+            let tx_p = tx.clone();
+            let ctx_p = ctx.clone();
+            let cancel_p = cancel.clone();
+            let on_prog = move |p: DownloadProgress| {
+                let _ = tx_p.send(AppAsyncEvent::KeyedTaskProgress {
+                    task_id: "git-pack-sync".into(),
+                    progress: Some(p),
+                    cancel: Some(cancel_p.clone()),
+                });
+                ctx_p.request_repaint();
+            };
+
+            let res: thk_core::ThkResult<GitModpackSyncSummary> = async {
+                let summary = sync_git_modpack(
+                    &dl,
+                    &binding,
+                    &prof.instance_path,
+                    &cache_dir,
+                    Some(cancel.clone()),
+                    on_prog,
+                )
+                .await?;
+                if cancel.is_cancelled() {
+                    return Err(thk_core::ThkError::Cancelled);
+                }
+
+                let binding_json = serde_json::to_string(&summary.binding)?;
+                let db_commit = Arc::clone(&db);
+                let pid = profile_id.clone();
+                let removed = summary.removed_content.clone();
+                let mut records = summary.installed_content.clone();
+                let gv = summary.game_version.clone();
+                let ldr = summary.loader;
+                let ldr_ver = summary.loader_version.clone();
+                tokio::task::spawn_blocking(move || -> thk_core::ThkResult<()> {
+                    for (kind, fname) in removed {
+                        db_commit.remove_installed_content(&pid, kind, &fname)?;
+                    }
+                    for rec in &mut records {
+                        rec.profile_id = pid.clone();
+                        db_commit.upsert_installed_content(rec)?;
+                    }
+                    if let Some(mut saved_prof) = db_commit.get_profile(&pid)? {
+                        if saved_prof.game_version != gv
+                            || saved_prof.loader != ldr
+                            || saved_prof.loader_version != ldr_ver
+                        {
+                            saved_prof.game_version = gv;
+                            saved_prof.loader = ldr;
+                            saved_prof.loader_version = ldr_ver;
+                            db_commit.upsert_profile(&saved_prof)?;
+                        }
+                    }
+                    db_commit.set_kv(&kv_key, Some(&binding_json))?;
+                    Ok(())
+                })
+                .await
+                .map_err(|e| {
+                    thk_core::ThkError::Process(format!("Git sync commit worker failed: {e}"))
+                })??;
+                Ok(summary)
+            }
+            .await;
+
+            let _ = tx.send(AppAsyncEvent::KeyedTaskProgress {
+                task_id: "git-pack-sync".into(),
+                progress: None,
+                cancel: None,
+            });
+            let cancelled =
+                cancel.is_cancelled() || matches!(res, Err(thk_core::ThkError::Cancelled));
+            let _ = tx.send(AppAsyncEvent::GitPackSyncFinished {
+                target_key,
+                is_server: false,
+                target_id: profile_id,
+                result: res.map_err(|e| e.to_string()),
+                cancelled,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn start_git_pack_sync_for_server(&mut self, server_id: String) {
+        if self.git_pack_syncing_id.is_some() {
+            let msg = self
+                .i18n
+                .tr(
+                    "Đang đồng bộ một gói Git Modpack khác, vui lòng chờ.",
+                    "Another Git modpack sync is already in progress.",
+                )
+                .to_string();
+            self.push_toast(ToastKind::Info, msg);
+            return;
+        }
+        if self.server_supervisor.runtime_state(&server_id) != ServerRuntimeState::Offline {
+            let msg = self
+                .i18n
+                .tr(
+                    "Vui lòng dừng máy chủ trước khi đồng bộ Git.",
+                    "Please stop the server before syncing from Git.",
+                )
+                .to_string();
+            self.push_toast(ToastKind::Error, msg);
+            return;
+        }
+        let Some(mut srv) = self
+            .servers
+            .servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .cloned()
+        else {
+            return;
+        };
+        let kv_key = format!("git_pack_server:{server_id}");
+        let Ok(Some(binding_raw)) = self.db.get_kv(&kv_key) else {
+            return;
+        };
+        let Ok(binding) = serde_json::from_str::<GitModpackBinding>(&binding_raw) else {
+            return;
+        };
+
+        let target_key = format!("server:{server_id}");
+        let cancel = CancellationToken::new();
+        self.git_pack_syncing_id = Some(target_key.clone());
+        self.git_pack_sync_cancel = Some(cancel.clone());
+
+        let dl = self.downloader.clone();
+        let sup = self.server_supervisor.clone();
+        let db = Arc::clone(&self.db);
+        let cache_dir = self.paths.cache_dir.clone();
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+
+        self.rt.spawn(async move {
+            let tx_p = tx.clone();
+            let ctx_p = ctx.clone();
+            let cancel_p = cancel.clone();
+            let on_prog = move |p: DownloadProgress| {
+                let _ = tx_p.send(AppAsyncEvent::KeyedTaskProgress {
+                    task_id: "git-pack-sync".into(),
+                    progress: Some(p),
+                    cancel: Some(cancel_p.clone()),
+                });
+                ctx_p.request_repaint();
+            };
+
+            let res: thk_core::ThkResult<GitModpackSyncSummary> = async {
+                let summary = sync_git_modpack(
+                    &dl,
+                    &binding,
+                    &srv.server_dir,
+                    &cache_dir,
+                    Some(cancel.clone()),
+                    on_prog.clone(),
+                )
+                .await?;
+                if cancel.is_cancelled() {
+                    return Err(thk_core::ThkError::Cancelled);
+                }
+
+                let new_engine = loader_to_server_engine(summary.loader)?;
+                let version_changed =
+                    srv.game_version != summary.game_version || srv.engine != new_engine;
+                srv.game_version = summary.game_version.clone();
+                srv.engine = new_engine;
+
+                let existing_jar_ok = !srv.jar_file.is_empty()
+                    && srv.server_dir.join(&srv.jar_file).is_file()
+                    && !version_changed;
+                if !existing_jar_ok {
+                    let found_jar = list_runnable_server_targets(&srv.server_dir)
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default();
+                    if !found_jar.is_empty() && !version_changed {
+                        srv.jar_file = found_jar;
+                    } else {
+                        let java_bin = sup.resolve_java_for_server(&srv).await?;
+                        if cancel.is_cancelled() {
+                            return Err(thk_core::ThkError::Cancelled);
+                        }
+                        srv.jar_file = install_server_engine(
+                            &dl,
+                            srv.engine,
+                            &srv.game_version,
+                            &srv.server_dir,
+                            &java_bin,
+                            on_prog,
+                        )
+                        .await?;
+                    }
+                }
+
+                let binding_json = serde_json::to_string(&summary.binding)?;
+                db.upsert_server(&srv)?;
+                db.set_kv(&kv_key, Some(&binding_json))?;
+                Ok(summary)
+            }
+            .await;
+
+            let _ = tx.send(AppAsyncEvent::KeyedTaskProgress {
+                task_id: "git-pack-sync".into(),
+                progress: None,
+                cancel: None,
+            });
+            let cancelled =
+                cancel.is_cancelled() || matches!(res, Err(thk_core::ThkError::Cancelled));
+            let _ = tx.send(AppAsyncEvent::GitPackSyncFinished {
+                target_key,
+                is_server: true,
+                target_id: server_id,
+                result: res.map_err(|e| e.to_string()),
+                cancelled,
+            });
             ctx.request_repaint();
         });
     }
@@ -8867,6 +9559,8 @@ impl LauncherAppState {
             && !any_server_running
             && self.active_tasks.is_empty()
             && !self.mod_sync.is_transferring()
+            && !self.git_pack_modal.as_ref().is_some_and(|m| m.installing)
+            && self.git_pack_syncing_id.is_none()
             && !self.updater.applying
     }
 
@@ -9937,6 +10631,193 @@ impl LauncherAppState {
                                     "{}: {err}",
                                     self.i18n
                                         .tr("Nhập Modpack thất bại", "Failed to import Modpack")
+                                );
+                                self.push_toast(ToastKind::Error, msg);
+                            }
+                        }
+                    }
+                }
+                AppAsyncEvent::GitPackManifestFetched(res) => {
+                    if let Some(m) = self.git_pack_modal.as_mut() {
+                        m.fetching = false;
+                        match res {
+                            Ok((src, mf)) => {
+                                m.branch_input = src.branch.clone();
+                                m.resolved_source = Some(src);
+                                m.profile_name = mf.name.clone();
+                                m.server_name = format!("{} Server", mf.name);
+                                m.ram_mb = mf
+                                    .recommended_client_ram_mb
+                                    .unwrap_or(self.settings.default_ram_mb)
+                                    .max(2048);
+                                m.server_ram_max_mb =
+                                    mf.recommended_server_ram_mb.unwrap_or(6144).max(2048);
+                                m.server_ram_min_mb = 2048u32.min(m.server_ram_max_mb);
+                                m.manifest = Some(mf);
+                                m.error_msg = None;
+                            }
+                            Err(err) => {
+                                m.manifest = None;
+                                m.resolved_source = None;
+                                m.error_msg = Some(err);
+                            }
+                        }
+                    }
+                }
+                AppAsyncEvent::GitPackCustomDirPicked { is_server, path } => {
+                    if let Some(m) = self.git_pack_modal.as_mut() {
+                        if is_server {
+                            m.server_custom_dir = Some(path);
+                        } else {
+                            m.custom_dir = Some(path);
+                        }
+                    }
+                }
+                AppAsyncEvent::GitPackCloneFinished { result, cancelled } => {
+                    self.git_pack_cancel = None;
+                    if cancelled {
+                        let cancel_msg = self
+                            .i18n
+                            .tr(
+                                "Đã hủy clone Modpack từ Git.",
+                                "Cancelled Git Modpack clone.",
+                            )
+                            .to_string();
+                        if let Some(m) = self.git_pack_modal.as_mut() {
+                            m.installing = false;
+                            m.minimized = false;
+                            m.error_msg = Some(cancel_msg.clone());
+                        }
+                        self.push_toast(ToastKind::Info, cancel_msg);
+                    } else {
+                        match result {
+                            Ok(ModpackInstallOutcome::NewProfile(profile)) => {
+                                let pname = profile.name.clone();
+                                let pid = profile.id.clone();
+                                self.git_pack_modal = None;
+                                self.home.profiles = self.db.list_profiles().unwrap_or_default();
+                                self.section = ActiveSection::Home;
+                                self.select_profile(pid);
+                                let msg = if self.settings.language == Language::Vi {
+                                    format!("Đã clone Profile Modpack '{pname}' sẵn sàng chơi!")
+                                } else {
+                                    format!("Cloned Modpack profile '{pname}' ready to play!")
+                                };
+                                self.push_toast(ToastKind::Success, msg);
+                            }
+                            Ok(ModpackInstallOutcome::NewServer(srv)) => {
+                                let sname = srv.name.clone();
+                                let sid = srv.id.clone();
+                                self.git_pack_modal = None;
+                                self.servers.servers = self.db.list_servers().unwrap_or_default();
+                                self.section = ActiveSection::Servers;
+                                self.select_server(sid);
+                                let msg = if self.settings.language == Language::Vi {
+                                    format!("Đã clone máy chủ Modpack '{sname}' sẵn sàng chạy!")
+                                } else {
+                                    format!("Cloned Modpack server '{sname}' ready to start!")
+                                };
+                                self.push_toast(ToastKind::Success, msg);
+                            }
+                            Ok(ModpackInstallOutcome::AddonInstalled { .. }) => {
+                                self.git_pack_modal = None;
+                            }
+                            Err(err) => {
+                                if let Some(m) = self.git_pack_modal.as_mut() {
+                                    m.installing = false;
+                                    m.minimized = false;
+                                    m.error_msg = Some(err.clone());
+                                }
+                                let msg = format!(
+                                    "{}: {err}",
+                                    self.i18n.tr(
+                                        "Clone Modpack từ Git thất bại",
+                                        "Git Modpack clone failed"
+                                    )
+                                );
+                                self.push_toast(ToastKind::Error, msg);
+                            }
+                        }
+                    }
+                }
+                AppAsyncEvent::GitPackSyncFinished {
+                    target_key,
+                    is_server,
+                    target_id,
+                    result,
+                    cancelled,
+                } => {
+                    if self.git_pack_syncing_id.as_deref() == Some(&target_key) {
+                        self.git_pack_syncing_id = None;
+                        self.git_pack_sync_cancel = None;
+                    }
+                    if cancelled {
+                        let msg = self
+                            .i18n
+                            .tr("Đã hủy đồng bộ Git Modpack.", "Cancelled Git Modpack sync.")
+                            .to_string();
+                        self.push_toast(ToastKind::Info, msg);
+                    } else {
+                        match result {
+                            Ok(sum) => {
+                                if is_server {
+                                    self.servers.servers =
+                                        self.db.list_servers().unwrap_or_default();
+                                    if self.servers.selected_server_id.as_deref()
+                                        == Some(&target_id)
+                                    {
+                                        self.sync_server_edit_draft();
+                                        self.sync_selected_server_git_binding();
+                                        self.refresh_selected_server_tabs();
+                                    }
+                                } else {
+                                    self.home.profiles =
+                                        self.db.list_profiles().unwrap_or_default();
+                                    if self.home.selected_profile_id.as_deref() == Some(&target_id)
+                                    {
+                                        self.sync_profile_edit_draft();
+                                        self.sync_selected_profile_git_binding();
+                                        self.refresh_selected_profile_tabs();
+                                    }
+                                }
+                                let total_changes =
+                                    sum.downloaded_files + sum.removed_files + sum.updated_archives;
+                                let msg = if total_changes == 0 {
+                                    if self.settings.language == Language::Vi {
+                                        format!(
+                                            "Đã đồng bộ ({}) — tất cả tệp đều mới nhất!",
+                                            sum.new_wave
+                                        )
+                                    } else {
+                                        format!(
+                                            "Synced ({}) — all files already up to date!",
+                                            sum.new_wave
+                                        )
+                                    }
+                                } else if self.settings.language == Language::Vi {
+                                    format!(
+                                        "Đồng bộ Git ({}) xong: tải {}, xóa {}, cập nhật {} gói cấu hình.",
+                                        sum.new_wave,
+                                        sum.downloaded_files,
+                                        sum.removed_files,
+                                        sum.updated_archives
+                                    )
+                                } else {
+                                    format!(
+                                        "Git sync ({}) complete: downloaded {}, removed {}, updated {} bundle(s).",
+                                        sum.new_wave,
+                                        sum.downloaded_files,
+                                        sum.removed_files,
+                                        sum.updated_archives
+                                    )
+                                };
+                                self.push_toast(ToastKind::Success, msg);
+                            }
+                            Err(err) => {
+                                let msg = format!(
+                                    "{}: {err}",
+                                    self.i18n
+                                        .tr("Đồng bộ Git thất bại", "Git Modpack sync failed")
                                 );
                                 self.push_toast(ToastKind::Error, msg);
                             }
@@ -11761,6 +12642,149 @@ pub(crate) fn preferred_server_version_index(versions: &[ProjectVersion]) -> usi
         .unwrap_or(0)
 }
 
+fn validate_empty_server_destination(db: &Database, srv_dir: &Path) -> thk_core::ThkResult<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(srv_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(thk_core::ThkError::InvalidInput(
+                "Server destination must be a regular directory".into(),
+            ));
+        }
+        if std::fs::read_dir(srv_dir)?.next().is_some() {
+            return Err(thk_core::ThkError::InvalidInput(
+                "Target server directory must be new or empty".into(),
+            ));
+        }
+    }
+
+    let canon_target = std::fs::canonicalize(srv_dir).ok();
+    let matches_target = |existing: &Path| {
+        existing == srv_dir
+            || canon_target
+                .as_ref()
+                .is_some_and(|t| std::fs::canonicalize(existing).as_ref().ok() == Some(t))
+    };
+    if db
+        .list_profiles()?
+        .iter()
+        .any(|p| matches_target(&p.instance_path))
+        || db
+            .list_servers()?
+            .iter()
+            .any(|s| matches_target(&s.server_dir))
+    {
+        return Err(thk_core::ThkError::InvalidInput(
+            "Target directory is already used by an existing Profile or Server".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn provision_git_modpack_server<F>(
+    dl: &DownloadManager,
+    sup: &LocalServerSupervisor,
+    db: &Database,
+    paths: &AppPaths,
+    id: String,
+    name: String,
+    srv_dir: PathBuf,
+    is_custom_dir: bool,
+    port: u16,
+    ram_min_mb: u32,
+    ram_max_mb: u32,
+    accept_eula: bool,
+    source: &ResolvedGitModpackSource,
+    manifest: &GitModpackManifest,
+    cancel: CancellationToken,
+    on_prog: F,
+) -> thk_core::ThkResult<ManagedServer>
+where
+    F: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
+{
+    validate_empty_server_destination(db, &srv_dir)?;
+    let _precheck_engine = loader_to_server_engine(LoaderType::from_str_lossy(&manifest.loader))?;
+    let created_fresh_dir = !srv_dir.exists();
+    let res: thk_core::ThkResult<ManagedServer> = async {
+        let outcome = install_git_modpack(
+            dl,
+            manifest,
+            source,
+            GitModpackTargetSide::Server,
+            &srv_dir,
+            &paths.cache_dir,
+            Some(cancel.clone()),
+            on_prog.clone(),
+        )
+        .await?;
+
+        if cancel.is_cancelled() {
+            return Err(thk_core::ThkError::Cancelled);
+        }
+
+        let mut init_props = BTreeMap::new();
+        init_props.insert("server-port".into(), port.to_string());
+        init_props.insert("motd".into(), format!("{name} - TriHienKun Laucher"));
+        write_server_properties_patch(&srv_dir, &init_props)?;
+        if accept_eula {
+            write_eula_accepted(&srv_dir)?;
+        }
+
+        let mut jar_target = list_runnable_server_targets(&srv_dir)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+
+        let mut srv = ManagedServer {
+            id: id.clone(),
+            name,
+            engine: loader_to_server_engine(outcome.imported_meta.loader)?,
+            game_version: outcome.imported_meta.game_version,
+            server_dir: srv_dir.clone(),
+            is_custom_dir,
+            port,
+            ram_min_mb,
+            ram_max_mb,
+            java_path: None,
+            jvm_flags: String::new(),
+            jar_file: jar_target.clone(),
+            created_at: Utc::now().timestamp(),
+        };
+
+        if jar_target.is_empty() {
+            let java_bin = sup.resolve_java_for_server(&srv).await?;
+            if cancel.is_cancelled() {
+                return Err(thk_core::ThkError::Cancelled);
+            }
+            jar_target = install_server_engine(
+                dl,
+                srv.engine,
+                &srv.game_version,
+                &srv.server_dir,
+                &java_bin,
+                on_prog,
+            )
+            .await?;
+            srv.jar_file = jar_target;
+        }
+
+        let binding_json = serde_json::to_string(&outcome.binding)?;
+        db.upsert_server(&srv)?;
+        db.set_kv(&format!("git_pack_server:{id}"), Some(&binding_json))?;
+        Ok(srv)
+    }
+    .await;
+
+    if res.is_err() && is_safe_managed_dir_to_delete(paths, &srv_dir) {
+        if created_fresh_dir {
+            let _ = tokio::fs::remove_dir_all(&srv_dir).await;
+        } else {
+            let _ = clear_directory_contents(&srv_dir);
+        }
+    }
+
+    res
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn provision_cloud_modpack_server<F>(
     dl: &DownloadManager,
@@ -11785,39 +12809,7 @@ pub(crate) async fn provision_cloud_modpack_server<F>(
 where
     F: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
 {
-    if let Ok(meta) = std::fs::symlink_metadata(&srv_dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(thk_core::ThkError::InvalidInput(
-                "Server destination must be a regular directory".into(),
-            ));
-        }
-        if std::fs::read_dir(&srv_dir)?.next().is_some() {
-            return Err(thk_core::ThkError::InvalidInput(
-                "Target server directory must be new or empty".into(),
-            ));
-        }
-    }
-
-    let canon_target = std::fs::canonicalize(&srv_dir).ok();
-    let matches_target = |existing: &Path| {
-        existing == srv_dir
-            || canon_target
-                .as_ref()
-                .is_some_and(|t| std::fs::canonicalize(existing).as_ref().ok() == Some(t))
-    };
-    if db
-        .list_profiles()?
-        .iter()
-        .any(|p| matches_target(&p.instance_path))
-        || db
-            .list_servers()?
-            .iter()
-            .any(|s| matches_target(&s.server_dir))
-    {
-        return Err(thk_core::ThkError::InvalidInput(
-            "Target directory is already used by an existing Profile or Server".into(),
-        ));
-    }
+    validate_empty_server_destination(db, &srv_dir)?;
 
     let created_fresh_dir = !srv_dir.exists();
     let res: thk_core::ThkResult<ManagedServer> = async {

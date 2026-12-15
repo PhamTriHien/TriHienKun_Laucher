@@ -2,6 +2,7 @@
 
 pub mod curseforge;
 pub mod ftb;
+pub mod git_pack;
 mod install;
 pub mod matcher;
 pub mod modrinth;
@@ -16,6 +17,13 @@ pub use curseforge::{
     install_curseforge_modpack_version,
 };
 pub use ftb::{install_ftb_modpack_version, populate_server_from_ftb_version};
+pub use git_pack::{
+    fetch_git_modpack_manifest, install_git_modpack, manifest_side_counts, parse_git_modpack_input,
+    sync_git_modpack, validate_git_modpack_manifest, GitModpackArchiveEntry, GitModpackBinding,
+    GitModpackFileEntry, GitModpackInstallOutcome, GitModpackManifest, GitModpackSide,
+    GitModpackSyncSummary, GitModpackTargetSide, ResolvedGitModpackSource,
+    DEFAULT_GIT_MODPACK_BRANCH, DEFAULT_GIT_MODPACK_REPO,
+};
 pub use matcher::{
     check_local_content_updates, compute_curseforge_fingerprint, delete_local_content,
     delete_local_world, delete_server_addon_file, enrich_unmatched_via_curseforge_fingerprint,
