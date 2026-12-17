@@ -346,6 +346,47 @@ pub async fn install_server_engine<F>(
 where
     F: Fn(DownloadProgress) + Send + Sync + 'static,
 {
+    install_server_engine_with_loader_version(
+        downloader,
+        engine,
+        mc_version,
+        None,
+        server_dir,
+        java_executable,
+        on_progress,
+    )
+    .await
+}
+
+fn select_fabric_loader_version<'a>(
+    loaders: &'a [FabricLoaderEntry],
+    preferred: Option<&'a str>,
+    clean_mc: &str,
+) -> ThkResult<&'a str> {
+    if let Some(req) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        SafePath::validate_single_name(req)?;
+        if let Some(found) = loaders.iter().find(|entry| entry.loader.version == req) {
+            return Ok(found.loader.version.as_str());
+        }
+    }
+    loaders
+        .first()
+        .map(|l| l.loader.version.as_str())
+        .ok_or_else(|| ThkError::Loader(format!("No Fabric loader for {clean_mc}")))
+}
+
+pub async fn install_server_engine_with_loader_version<F>(
+    downloader: &DownloadManager,
+    engine: ServerEngine,
+    mc_version: &str,
+    loader_version: Option<&str>,
+    server_dir: &Path,
+    java_executable: &Path,
+    on_progress: F,
+) -> ThkResult<String>
+where
+    F: Fn(DownloadProgress) + Send + Sync + 'static,
+{
     let clean_mc = SafePath::validate_single_name(mc_version)?;
     tokio::fs::create_dir_all(server_dir).await?;
 
@@ -412,10 +453,7 @@ where
             let loaders: Vec<FabricLoaderEntry> = downloader
                 .get_json(&format!("{FABRIC_META_BASE}/versions/loader/{clean_mc}"))
                 .await?;
-            let loader_ver = loaders
-                .first()
-                .map(|l| l.loader.version.as_str())
-                .ok_or_else(|| ThkError::Loader(format!("No Fabric loader for {clean_mc}")))?;
+            let loader_ver = select_fabric_loader_version(&loaders, loader_version, clean_mc)?;
             let installers: Vec<FabricVerNode> = downloader
                 .get_json(&format!("{FABRIC_META_BASE}/versions/installer"))
                 .await?;
@@ -1140,5 +1178,36 @@ mod paper_tests {
             select_arclight_release_asset(rel_1214_fallback, "1.21.4").unwrap();
         assert_eq!(chosen_fb.name, "arclight-neoforge-1.21.4-1.0.0.jar");
         assert_eq!(ldr_fb, "neoforge");
+    }
+
+    #[test]
+    fn fabric_loader_version_selection_pins_preferred_and_rejects_traversal() {
+        let loaders = vec![
+            FabricLoaderEntry {
+                loader: FabricVerNode {
+                    version: "0.20.2".into(),
+                },
+            },
+            FabricLoaderEntry {
+                loader: FabricVerNode {
+                    version: "0.20.1".into(),
+                },
+            },
+        ];
+
+        assert_eq!(
+            select_fabric_loader_version(&loaders, Some("0.20.1"), "26.4").unwrap(),
+            "0.20.1"
+        );
+        assert_eq!(
+            select_fabric_loader_version(&loaders, None, "26.4").unwrap(),
+            "0.20.2"
+        );
+        assert_eq!(
+            select_fabric_loader_version(&loaders, Some("0.19.0"), "26.4").unwrap(),
+            "0.20.2"
+        );
+        assert!(select_fabric_loader_version(&loaders, Some("../0.20.1"), "26.4").is_err());
+        assert!(select_fabric_loader_version(&[], None, "26.4").is_err());
     }
 }

@@ -79,11 +79,11 @@ use thk_server::{
     add_banned_ip, add_banned_player, compress_server_entries, delete_player_data,
     delete_server_entries, delete_server_ftp_password, deploy_server_via_ftp,
     detect_arclight_loader, extract_server_zip, import_external_file_streaming,
-    install_server_engine, is_eula_accepted, list_runnable_server_targets, list_server_dir,
-    list_supported_versions_for_engine, load_server_ftp_password, read_banned_ips,
-    read_banned_players, read_known_players, read_ops, read_server_properties,
-    read_server_text_file, read_whitelist, remove_banned_ip, remove_banned_player,
-    remove_op_player, remove_whitelist_player, resolve_effective_server_port,
+    install_server_engine, install_server_engine_with_loader_version, is_eula_accepted,
+    list_runnable_server_targets, list_server_dir, list_supported_versions_for_engine,
+    load_server_ftp_password, read_banned_ips, read_banned_players, read_known_players, read_ops,
+    read_server_properties, read_server_text_file, read_whitelist, remove_banned_ip,
+    remove_banned_player, remove_op_player, remove_whitelist_player, resolve_effective_server_port,
     resolve_player_uuid_for_server, save_server_ftp_password, test_ftp_connection,
     upsert_op_player, upsert_whitelist_player, write_eula_accepted, write_server_properties_patch,
     write_server_text_file, BannedIpEntry, BannedPlayerEntry, FtpDeployConfig, FtpDeploySummary,
@@ -338,7 +338,7 @@ pub enum AppAsyncEvent {
         target_key: String,
         is_server: bool,
         target_id: String,
-        result: Result<GitModpackSyncSummary, String>,
+        result: Result<Box<GitModpackSyncSummary>, String>,
         cancelled: bool,
         prelaunch_server: Option<Option<String>>,
         prelaunch_warning: Option<String>,
@@ -4250,7 +4250,7 @@ impl LauncherAppState {
             resolved_source: None,
             manifest: None,
             target: default_target,
-            profile_name: "Prominence II [MC 26.3]".to_string(),
+            profile_name: "Prominence II".to_string(),
             ram_mb: default_ram,
             custom_dir: None,
             server_name: "Prominence II Server".to_string(),
@@ -4743,7 +4743,7 @@ impl LauncherAppState {
                 target_key,
                 is_server: false,
                 target_id: profile_id,
-                result: res.map_err(|e| e.to_string()),
+                result: res.map(Box::new).map_err(|e| e.to_string()),
                 cancelled,
                 prelaunch_server,
                 prelaunch_warning,
@@ -4832,11 +4832,15 @@ impl LauncherAppState {
                 }
 
                 let new_engine = loader_to_server_engine(summary.loader)?;
-                let version_changed =
-                    srv.game_version != summary.game_version || srv.engine != new_engine;
+                let loader_version_changed = binding.installed_loader_version.is_some()
+                    && binding.installed_loader_version != summary.loader_version;
+                let version_changed = srv.game_version != summary.game_version
+                    || srv.engine != new_engine
+                    || loader_version_changed;
                 srv.game_version = summary.game_version.clone();
                 srv.engine = new_engine;
 
+                let old_jar_file = srv.jar_file.clone();
                 let existing_jar_ok = !srv.jar_file.is_empty()
                     && srv.server_dir.join(&srv.jar_file).is_file()
                     && !version_changed;
@@ -4852,15 +4856,28 @@ impl LauncherAppState {
                         if cancel.is_cancelled() {
                             return Err(thk_core::ThkError::Cancelled);
                         }
-                        srv.jar_file = install_server_engine(
+                        srv.jar_file = install_server_engine_with_loader_version(
                             &dl,
                             srv.engine,
                             &srv.game_version,
+                            summary.loader_version.as_deref(),
                             &srv.server_dir,
                             &java_bin,
                             on_prog,
                         )
                         .await?;
+                        if version_changed
+                            && !old_jar_file.is_empty()
+                            && old_jar_file != srv.jar_file
+                            && old_jar_file.starts_with("fabric-server-")
+                            && old_jar_file.ends_with(".jar")
+                        {
+                            if let Ok(old_path) =
+                                SafePath::resolve_child(&srv.server_dir, &old_jar_file)
+                            {
+                                let _ = tokio::fs::remove_file(old_path).await;
+                            }
+                        }
                     }
                 }
 
@@ -4882,7 +4899,7 @@ impl LauncherAppState {
                 target_key,
                 is_server: true,
                 target_id: server_id,
-                result: res.map_err(|e| e.to_string()),
+                result: res.map(Box::new).map_err(|e| e.to_string()),
                 cancelled,
                 prelaunch_server: None,
                 prelaunch_warning: None,
@@ -11098,7 +11115,31 @@ impl LauncherAppState {
                                 }
                                 let total_changes =
                                     sum.downloaded_files + sum.removed_files + sum.updated_archives;
-                                if total_changes > 0 {
+                                let metadata_changed = if is_server {
+                                    self.servers
+                                        .servers
+                                        .iter()
+                                        .find(|s| s.id == target_id)
+                                        .is_some_and(|s| {
+                                            s.game_version != sum.game_version
+                                                || loader_to_server_engine(sum.loader).ok()
+                                                    != Some(s.engine)
+                                        })
+                                } else {
+                                    self.home
+                                        .profiles
+                                        .iter()
+                                        .find(|p| p.id == target_id)
+                                        .is_some_and(|p| {
+                                            p.game_version != sum.game_version
+                                                || p.loader != sum.loader
+                                                || p.loader_version != sum.loader_version
+                                        })
+                                };
+                                let wave_changed = sum.previous_wave != sum.new_wave;
+                                let needs_reload =
+                                    total_changes > 0 || metadata_changed || wave_changed;
+                                if needs_reload {
                                     if is_server {
                                         self.servers.servers =
                                             self.db.list_servers().unwrap_or_default();
@@ -11131,8 +11172,22 @@ impl LauncherAppState {
                                     self.sync_selected_profile_git_binding();
                                 }
 
-                                if total_changes > 0 || prelaunch_server.is_none() {
-                                    let msg = if total_changes == 0 {
+                                if needs_reload || prelaunch_server.is_none() {
+                                    let msg = if total_changes == 0
+                                        && (metadata_changed || wave_changed)
+                                    {
+                                        if self.settings.language == Language::Vi {
+                                            format!(
+                                                "Đã đồng bộ ({}) — cập nhật cấu hình MC {}!",
+                                                sum.new_wave, sum.game_version
+                                            )
+                                        } else {
+                                            format!(
+                                                "Synced ({}) — updated MC {} metadata!",
+                                                sum.new_wave, sum.game_version
+                                            )
+                                        }
+                                    } else if total_changes == 0 {
                                         if self.settings.language == Language::Vi {
                                             format!(
                                                 "Đã đồng bộ ({}) — tất cả tệp đều mới nhất!",
@@ -13127,10 +13182,11 @@ where
             if cancel.is_cancelled() {
                 return Err(thk_core::ThkError::Cancelled);
             }
-            jar_target = install_server_engine(
+            jar_target = install_server_engine_with_loader_version(
                 dl,
                 srv.engine,
                 &srv.game_version,
+                outcome.imported_meta.loader_version.as_deref(),
                 &srv.server_dir,
                 &java_bin,
                 on_prog,

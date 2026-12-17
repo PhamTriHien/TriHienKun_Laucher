@@ -1,8 +1,10 @@
 use crate::state::{
     inspect_disk_pack_archive, is_safe_managed_dir_to_delete, AppAsyncEvent, DeleteTarget,
-    LauncherAppState, NewServerSourceMode, OptimizationQueryKey, OptimizationSuggestionDraft,
+    LauncherAppState, ModpackInstallTarget, NewServerSourceMode, OptimizationQueryKey,
+    OptimizationSuggestionDraft,
 };
 use crate::updater::VerifiedUpdate;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,7 +13,10 @@ use thk_core::models::{
     ProviderSource, ServerEngine,
 };
 use thk_core::{AppPaths, Database};
-use thk_mods::{OptimizationTarget, ProjectVersion, ResolvedOptimizationSuggestion, VersionFile};
+use thk_mods::{
+    GitModpackBinding, GitModpackSyncSummary, GitModpackTargetSide, OptimizationTarget,
+    ProjectVersion, ResolvedOptimizationSuggestion, VersionFile,
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zip::write::SimpleFileOptions;
@@ -1245,4 +1250,176 @@ fn server_permanent_room_code_persists_rotates_and_remembers_join_code() {
     drop(app3);
     drop(rt);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn git_pack_modal_default_and_metadata_only_sync_reload() {
+    with_test_state(|app, root| {
+        app.open_git_pack_modal(ModpackInstallTarget::ClientProfile);
+        {
+            let modal = app.git_pack_modal.as_ref().expect("git pack modal");
+            assert_eq!(modal.profile_name, "Prominence II");
+            assert!(!modal.profile_name.contains("26.3"));
+        }
+        app.git_pack_modal = None;
+
+        let prof_dir = root.join("git-pack-prof");
+        std::fs::create_dir_all(&prof_dir).unwrap();
+        let mut profile = GameProfile {
+            id: "git-prof-1".into(),
+            name: "Prominence II".into(),
+            game_version: "26.3".into(),
+            loader: LoaderType::Fabric,
+            loader_version: Some("0.19.5".into()),
+            instance_path: prof_dir,
+            is_custom_path: false,
+            ram_mb: 8192,
+            java_path: None,
+            jvm_args: String::new(),
+            auto_perf_mods: false,
+            icon_url: None,
+            window_width: None,
+            window_height: None,
+            fullscreen: false,
+            total_play_seconds: 0,
+            session_count: 0,
+            crash_count: 0,
+            last_played_at: None,
+            created_at: 1,
+        };
+        app.db.upsert_profile(&profile).unwrap();
+        app.home.profiles = app.db.list_profiles().unwrap();
+        app.home.selected_profile_id = Some(profile.id.clone());
+
+        profile.game_version = "26.4".into();
+        profile.loader_version = Some("0.20.1".into());
+        app.db.upsert_profile(&profile).unwrap();
+
+        let prof_binding = GitModpackBinding {
+            repo: "PhamTriHien/TriHienKun_Modpack".into(),
+            branch: "trihienkun-modpack".into(),
+            manifest_url: "https://example.invalid/modpack-manifest.json".into(),
+            side: GitModpackTargetSide::Client,
+            pack_id: "trihienkun-prominence-ii-26-4".into(),
+            pack_name: "Prominence II".into(),
+            installed_wave: "V64".into(),
+            installed_version: "26.4-v64".into(),
+            installed_mc_version: Some("26.4".into()),
+            installed_loader: Some("fabric".into()),
+            installed_loader_version: Some("0.20.1".into()),
+            installed_archives: BTreeMap::new(),
+            managed_files: BTreeMap::new(),
+            last_synced_at: 200,
+            auto_sync_before_launch: true,
+        };
+        let _ = app.ui_tx.send(AppAsyncEvent::GitPackSyncFinished {
+            target_key: "profile:git-prof-1".into(),
+            is_server: false,
+            target_id: "git-prof-1".into(),
+            result: Ok(Box::new(GitModpackSyncSummary {
+                previous_wave: "V63".into(),
+                new_wave: "V64".into(),
+                game_version: "26.4".into(),
+                loader: LoaderType::Fabric,
+                loader_version: Some("0.20.1".into()),
+                downloaded_files: 0,
+                removed_files: 0,
+                updated_archives: 0,
+                skipped_files: 0,
+                skipped_archives: 0,
+                binding: prof_binding,
+                installed_content: Vec::new(),
+                removed_content: Vec::new(),
+            })),
+            cancelled: false,
+            prelaunch_server: None,
+            prelaunch_warning: None,
+        });
+
+        let srv_dir = root.join("git-pack-srv");
+        std::fs::create_dir_all(&srv_dir).unwrap();
+        let mut server = ManagedServer {
+            id: "git-srv-1".into(),
+            name: "Prominence II Server".into(),
+            engine: ServerEngine::Fabric,
+            game_version: "26.3".into(),
+            server_dir: srv_dir,
+            is_custom_dir: false,
+            port: 25565,
+            ram_min_mb: 2048,
+            ram_max_mb: 6144,
+            java_path: None,
+            jvm_flags: String::new(),
+            jar_file: "fabric-server-26.3.jar".into(),
+            created_at: 1,
+        };
+        app.db.upsert_server(&server).unwrap();
+        app.servers.servers = app.db.list_servers().unwrap();
+        app.servers.selected_server_id = Some(server.id.clone());
+
+        server.game_version = "26.4".into();
+        server.jar_file = "fabric-server-26.4.jar".into();
+        app.db.upsert_server(&server).unwrap();
+
+        let srv_binding = GitModpackBinding {
+            repo: "PhamTriHien/TriHienKun_Modpack".into(),
+            branch: "trihienkun-modpack".into(),
+            manifest_url: "https://example.invalid/modpack-manifest.json".into(),
+            side: GitModpackTargetSide::Server,
+            pack_id: "trihienkun-prominence-ii-26-4".into(),
+            pack_name: "Prominence II Server".into(),
+            installed_wave: "V64".into(),
+            installed_version: "26.4-v64".into(),
+            installed_mc_version: Some("26.4".into()),
+            installed_loader: Some("fabric".into()),
+            installed_loader_version: Some("0.20.1".into()),
+            installed_archives: BTreeMap::new(),
+            managed_files: BTreeMap::new(),
+            last_synced_at: 200,
+            auto_sync_before_launch: false,
+        };
+        let _ = app.ui_tx.send(AppAsyncEvent::GitPackSyncFinished {
+            target_key: "server:git-srv-1".into(),
+            is_server: true,
+            target_id: "git-srv-1".into(),
+            result: Ok(Box::new(GitModpackSyncSummary {
+                previous_wave: "V63".into(),
+                new_wave: "V64".into(),
+                game_version: "26.4".into(),
+                loader: LoaderType::Fabric,
+                loader_version: Some("0.20.1".into()),
+                downloaded_files: 0,
+                removed_files: 0,
+                updated_archives: 0,
+                skipped_files: 0,
+                skipped_archives: 0,
+                binding: srv_binding,
+                installed_content: Vec::new(),
+                removed_content: Vec::new(),
+            })),
+            cancelled: false,
+            prelaunch_server: None,
+            prelaunch_warning: None,
+        });
+
+        app.drain_async_events();
+
+        let reloaded_prof = app
+            .home
+            .profiles
+            .iter()
+            .find(|p| p.id == "git-prof-1")
+            .expect("reloaded profile");
+        assert_eq!(reloaded_prof.game_version, "26.4");
+        assert_eq!(reloaded_prof.loader_version.as_deref(), Some("0.20.1"));
+
+        let reloaded_srv = app
+            .servers
+            .servers
+            .iter()
+            .find(|s| s.id == "git-srv-1")
+            .expect("reloaded server");
+        assert_eq!(reloaded_srv.game_version, "26.4");
+        assert_eq!(reloaded_srv.jar_file, "fabric-server-26.4.jar");
+    });
 }

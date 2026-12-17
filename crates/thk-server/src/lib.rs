@@ -27,7 +27,10 @@ pub use ftp_deploy::{
     load_server_ftp_password, normalize_remote_ftp_dir, save_server_ftp_password,
     test_ftp_connection, FtpDeployConfig, FtpDeploySummary,
 };
-pub use jars::{detect_arclight_loader, install_server_engine, list_supported_versions_for_engine};
+pub use jars::{
+    detect_arclight_loader, install_server_engine, install_server_engine_with_loader_version,
+    list_supported_versions_for_engine,
+};
 pub use manager::{
     build_server_jvm_and_target_args, resolve_effective_server_port, sanitize_console_command,
     strip_console_ansi_and_noise, LocalServerSupervisor, ServerResourceStats, ServerRuntimeState,

@@ -112,6 +112,12 @@ pub struct GitModpackBinding {
     pub installed_wave: String,
     pub installed_version: String,
     #[serde(default)]
+    pub installed_mc_version: Option<String>,
+    #[serde(default)]
+    pub installed_loader: Option<String>,
+    #[serde(default)]
+    pub installed_loader_version: Option<String>,
+    #[serde(default)]
     pub installed_archives: BTreeMap<String, String>,
     #[serde(default)]
     pub managed_files: BTreeMap<String, String>,
@@ -549,8 +555,22 @@ pub fn compare_manifest_against_binding(
         }
     }
 
+    let mc_changed = binding
+        .installed_mc_version
+        .as_deref()
+        .is_some_and(|v| v != manifest.minecraft_version);
+    let loader_changed = binding
+        .installed_loader
+        .as_deref()
+        .is_some_and(|l| !l.eq_ignore_ascii_case(&manifest.loader));
+    let loader_ver_changed = binding.installed_loader_version.is_some()
+        && binding.installed_loader_version != manifest.loader_version;
+
     let has_updates = binding.installed_wave != manifest.wave
         || binding.installed_version != manifest.version
+        || mc_changed
+        || loader_changed
+        || loader_ver_changed
         || added_files > 0
         || updated_files > 0
         || removed_files > 0
@@ -832,6 +852,9 @@ where
         pack_name: manifest.name.clone(),
         installed_wave: manifest.wave.clone(),
         installed_version: manifest.version.clone(),
+        installed_mc_version: Some(manifest.minecraft_version.clone()),
+        installed_loader: Some(manifest.loader.clone()),
+        installed_loader_version: manifest.loader_version.clone(),
         installed_archives,
         managed_files,
         last_synced_at: now,
@@ -1098,6 +1121,9 @@ where
     updated_binding.pack_name = manifest.name.clone();
     updated_binding.installed_wave = manifest.wave.clone();
     updated_binding.installed_version = manifest.version.clone();
+    updated_binding.installed_mc_version = Some(manifest.minecraft_version.clone());
+    updated_binding.installed_loader = Some(manifest.loader.clone());
+    updated_binding.installed_loader_version = manifest.loader_version.clone();
     updated_binding.installed_archives = new_installed_archives;
     updated_binding.managed_files = new_managed_files;
     updated_binding.last_synced_at = now;
@@ -1565,6 +1591,9 @@ mod tests {
         let legacy_binding: GitModpackBinding =
             serde_json::from_str(legacy_json).expect("legacy binding");
         assert!(legacy_binding.auto_sync_before_launch);
+        assert_eq!(legacy_binding.installed_mc_version, None);
+        assert_eq!(legacy_binding.installed_loader, None);
+        assert_eq!(legacy_binding.installed_loader_version, None);
 
         let sha_mod_a = "1".repeat(64);
         let sha_mod_a_new = "2".repeat(64);
@@ -1641,6 +1670,14 @@ mod tests {
             }],
         };
 
+        let mut legacy_matching_manifest = base_manifest.clone();
+        legacy_matching_manifest.files.clear();
+        legacy_matching_manifest.archives.clear();
+        let legacy_check =
+            compare_manifest_against_binding(&legacy_binding, &legacy_matching_manifest)
+                .expect("legacy check");
+        assert!(!legacy_check.has_updates);
+
         let mut managed_files = BTreeMap::new();
         managed_files.insert("mods/a.jar".into(), sha_mod_a);
         managed_files.insert("mods/b.jar".into(), sha_mod_b);
@@ -1656,6 +1693,9 @@ mod tests {
             pack_name: "Test Pack".into(),
             installed_wave: "V1".into(),
             installed_version: "26.3-v1".into(),
+            installed_mc_version: Some("26.3".into()),
+            installed_loader: Some("fabric".into()),
+            installed_loader_version: Some("0.20.1".into()),
             installed_archives,
             managed_files,
             last_synced_at: 100,
@@ -1713,6 +1753,13 @@ mod tests {
         assert_eq!(remote_check.added_files, 1);
         assert_eq!(remote_check.removed_files, 1);
         assert_eq!(remote_check.updated_archives, 1);
+
+        // Loader version bump even with identical wave/version/files must report has_updates.
+        let mut loader_bump = base_manifest.clone();
+        loader_bump.loader_version = Some("0.20.2".into());
+        let loader_check =
+            compare_manifest_against_binding(&binding, &loader_bump).expect("loader check");
+        assert!(loader_check.has_updates);
 
         // Wave-only bump even without file deltas should still report has_updates.
         let mut wave_bump = base_manifest;
