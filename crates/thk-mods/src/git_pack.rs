@@ -1737,16 +1737,16 @@ mod tests {
         .unwrap();
         assert_eq!(src.repo_slug, "PhamTriHien/TriHienKun_Modpack");
         assert_eq!(src.branch, "trihienkun-modpack");
-        assert_eq!(manifest.wave, "V63");
-        assert_eq!(manifest.minecraft_version, "26.3");
+        assert_eq!(manifest.wave, "V64");
+        assert_eq!(manifest.minecraft_version, "26.4");
         let (cli_mods, cli_files, _) =
             manifest_side_counts(&manifest, GitModpackTargetSide::Client);
         let (srv_mods, srv_files, _) =
             manifest_side_counts(&manifest, GitModpackTargetSide::Server);
-        assert_eq!(cli_mods, 663);
-        assert_eq!(srv_mods, 565);
-        assert!(cli_files > 663);
-        assert!(srv_files > 565);
+        assert_eq!(cli_mods, 664);
+        assert_eq!(srv_mods, 566);
+        assert!(cli_files > 664);
+        assert!(srv_files > 566);
         assert_eq!(manifest.archives.len(), 7);
     }
 }
