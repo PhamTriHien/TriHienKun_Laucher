@@ -41,6 +41,7 @@ struct HostJniCache {
     on_launch_game: jmethodID,
     on_stop_game: jmethodID,
     on_refresh_host_state: jmethodID,
+    on_install_apk: jmethodID,
 }
 
 unsafe impl Send for HostJniCache {}
@@ -161,6 +162,12 @@ pub(crate) unsafe fn init_host(
                 activity_cls,
                 c"onBridgeRefreshHostState",
                 c"(Z)V",
+            )?,
+            on_install_apk: get_method_id(
+                env,
+                activity_cls,
+                c"onBridgeInstallApk",
+                c"(Ljava/lang/String;)V",
             )?,
         })
     })();
@@ -603,6 +610,12 @@ unsafe fn dispatch_bridge_command(env: *mut JNIEnv, cache: &HostJniCache, cmd: B
         }
         "stop_mobile_game" => {
             let _ = call_void_method(env, cache.activity_ref, cache.on_stop_game, &[]);
+        }
+        "install_apk" => {
+            let apk = cmd.apk_path.trim();
+            if !apk.is_empty() {
+                call_single_string_method(env, cache.activity_ref, cache.on_install_apk, apk);
+            }
         }
         _ => {}
     }

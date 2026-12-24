@@ -317,6 +317,12 @@ jobs:
 
       - name: Build 16 KB Page-Aligned Release APK
         shell: pwsh
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          THK_REQUIRE_PERSISTENT_KEYSTORE: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
         run: ./scripts/build-android-apk.ps1 -Profile release
 
       - name: Stage Android Release Asset & Compute SHA-256

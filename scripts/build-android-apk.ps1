@@ -228,46 +228,86 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "[6/6] Signing and verifying 16 KB page-aligned APK..."
-$KeystorePath = Join-Path $env:USERPROFILE ".android\debug.keystore"
-$StorePass = "android"
-$KeyAlias = "androiddebugkey"
-$KeyPass = "android"
+$TempKeystorePath = $null
+try {
+    $ConfiguredB64 = [System.Environment]::GetEnvironmentVariable("ANDROID_KEYSTORE_BASE64")
+    $ConfiguredPath = [System.Environment]::GetEnvironmentVariable("ANDROID_KEYSTORE_PATH")
+    $ConfiguredStorePass = [System.Environment]::GetEnvironmentVariable("ANDROID_KEYSTORE_PASSWORD")
+    $ConfiguredAlias = [System.Environment]::GetEnvironmentVariable("ANDROID_KEY_ALIAS")
+    $ConfiguredKeyPass = [System.Environment]::GetEnvironmentVariable("ANDROID_KEY_PASSWORD")
+    $RequirePersistent = ([System.Environment]::GetEnvironmentVariable("THK_REQUIRE_PERSISTENT_KEYSTORE") -eq "1")
 
-if (-not (Test-Path $KeystorePath)) {
-    $KeystorePath = Join-Path $AndroidOutRoot "thk-signing.jks"
-    $StorePass = "thklaucher2026"
-    $KeyAlias = "thklaucher"
-    $KeyPass = "thklaucher2026"
-    if (-not (Test-Path $KeystorePath)) {
-        & keytool -genkeypair -v `
-            -keystore $KeystorePath `
-            -storepass $StorePass `
-            -keypass $KeyPass `
-            -alias $KeyAlias `
-            -keyalg RSA `
-            -keysize 2048 `
-            -validity 10000 `
-            -dname "CN=TriHienKun Laucher, O=TriHienKun, C=VN"
-        if ($LASTEXITCODE -ne 0) {
-            throw "keytool failed to generate signing keystore"
+    if ($ConfiguredB64 -or $ConfiguredPath) {
+        if (-not $ConfiguredStorePass) {
+            throw "ANDROID_KEYSTORE_PASSWORD is required when ANDROID_KEYSTORE_BASE64 or ANDROID_KEYSTORE_PATH is set."
+        }
+        if (-not $ConfiguredAlias) {
+            throw "ANDROID_KEY_ALIAS is required when ANDROID_KEYSTORE_BASE64 or ANDROID_KEYSTORE_PATH is set."
+        }
+        if ($ConfiguredB64) {
+            $TempKeystorePath = Join-Path $StageDir "release-signing.jks"
+            $CleanB64 = ($ConfiguredB64 -replace '\s+', '')
+            [System.IO.File]::WriteAllBytes($TempKeystorePath, [System.Convert]::FromBase64String($CleanB64))
+            $KeystorePath = $TempKeystorePath
+        } else {
+            if (-not (Test-Path $ConfiguredPath)) {
+                throw "Configured ANDROID_KEYSTORE_PATH does not exist: $ConfiguredPath"
+            }
+            $KeystorePath = $ConfiguredPath
+        }
+        $StorePass = $ConfiguredStorePass
+        $KeyAlias = $ConfiguredAlias
+        $KeyPass = if ($ConfiguredKeyPass) { $ConfiguredKeyPass } else { $ConfiguredStorePass }
+        Write-Host "Using configured release signing keystore (alias: $KeyAlias)"
+    } elseif ($RequirePersistent) {
+        throw "THK_REQUIRE_PERSISTENT_KEYSTORE=1 requires ANDROID_KEYSTORE_BASE64 or ANDROID_KEYSTORE_PATH with ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS."
+    } else {
+        $KeystorePath = Join-Path $env:USERPROFILE ".android\debug.keystore"
+        $StorePass = "android"
+        $KeyAlias = "androiddebugkey"
+        $KeyPass = "android"
+
+        if (-not (Test-Path $KeystorePath)) {
+            $KeystorePath = Join-Path $AndroidOutRoot "thk-signing.jks"
+            $StorePass = "thklaucher2026"
+            $KeyAlias = "thklaucher"
+            $KeyPass = "thklaucher2026"
+            if (-not (Test-Path $KeystorePath)) {
+                & keytool -genkeypair -v `
+                    -keystore $KeystorePath `
+                    -storepass $StorePass `
+                    -keypass $KeyPass `
+                    -alias $KeyAlias `
+                    -keyalg RSA `
+                    -keysize 2048 `
+                    -validity 10000 `
+                    -dname "CN=TriHienKun Laucher, O=TriHienKun, C=VN"
+                if ($LASTEXITCODE -ne 0) {
+                    throw "keytool failed to generate signing keystore"
+                }
+            }
         }
     }
-}
 
-$OutApkName = "trihienkun-laucher-arm64-v8a-$Profile.apk"
-$OutApk = Join-Path $AndroidOutRoot $OutApkName
-& $ApkSigner sign `
-    --v1-signing-enabled true `
-    --v2-signing-enabled true `
-    --v3-signing-enabled true `
-    --ks $KeystorePath `
-    --ks-pass "pass:$StorePass" `
-    --ks-key-alias $KeyAlias `
-    --key-pass "pass:$KeyPass" `
-    --out $OutApk `
-    $AlignedApk
-if ($LASTEXITCODE -ne 0) {
-    throw "apksigner sign failed"
+    $OutApkName = "trihienkun-laucher-arm64-v8a-$Profile.apk"
+    $OutApk = Join-Path $AndroidOutRoot $OutApkName
+    & $ApkSigner sign `
+        --v1-signing-enabled true `
+        --v2-signing-enabled true `
+        --v3-signing-enabled true `
+        --ks $KeystorePath `
+        --ks-pass "pass:$StorePass" `
+        --ks-key-alias $KeyAlias `
+        --key-pass "pass:$KeyPass" `
+        --out $OutApk `
+        $AlignedApk
+    if ($LASTEXITCODE -ne 0) {
+        throw "apksigner sign failed"
+    }
+} finally {
+    if ($TempKeystorePath -and (Test-Path $TempKeystorePath)) {
+        Remove-Item -Path $TempKeystorePath -Force -ErrorAction SilentlyContinue
+    }
 }
 
 $AlignCheck = (& $ZipAlign -c -v -P 16 4 $OutApk) -join "`n"

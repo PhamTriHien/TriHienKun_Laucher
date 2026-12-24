@@ -67,6 +67,12 @@ public final class ThkNativeBridge {
         String[] stagedPaths
     );
 
+    public static native void nativeReportApkInstallResult(
+        String filesDir,
+        String status,
+        String detail
+    );
+
     public static native void nativeStartGameJvm(
         Context appContext,
         String filesDir,

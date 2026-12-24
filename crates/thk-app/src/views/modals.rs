@@ -3105,7 +3105,13 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                     }
                                 });
                                 if !rel.release_notes.is_empty() {
-                                    ui.label(RichText::new(&rel.release_notes).size(11.5).weak());
+                                    let plain_notes =
+                                        crate::updater::format_release_notes_plain(
+                                            &rel.release_notes,
+                                        );
+                                    if !plain_notes.is_empty() {
+                                        ui.label(RichText::new(plain_notes).size(11.5).weak());
+                                    }
                                 }
                             }
 
@@ -3121,18 +3127,20 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                     .color(ACCENT_EMERALD),
                                 );
                                 ui.horizontal_wrapped(|ui| {
-                                    if primary_icon_button(
-                                        ui,
-                                        VectorIcon::Sparkles,
+                                    let apply_label = if cfg!(target_os = "android") {
+                                        app.i18n.tr("Cài đặt bản cập nhật", "Install Update")
+                                    } else {
                                         app.i18n.tr(
                                             "Áp dụng & Khởi động lại ngay",
                                             "Apply & Restart Now",
-                                        ),
-                                    )
-                                    .clicked()
+                                        )
+                                    };
+                                    if primary_icon_button(ui, VectorIcon::Sparkles, apply_label)
+                                        .clicked()
                                     {
                                         app.apply_verified_app_update();
                                     }
+                                    #[cfg(not(target_os = "android"))]
                                     if secondary_icon_button(
                                         ui,
                                         VectorIcon::Folder,

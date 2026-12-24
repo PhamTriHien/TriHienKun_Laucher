@@ -388,11 +388,42 @@ pub fn apply_downloaded_update(update: &VerifiedUpdate) -> ThkResult<bool> {
     }
     #[cfg(target_os = "android")]
     {
-        Err(ThkError::Process(format!(
-            "Gói APK đã xác thực SHA-256 tại: {}",
-            update_file.display()
-        )))
+        let canonical_apk = update_file
+            .canonicalize()
+            .unwrap_or_else(|_| update_file.to_path_buf());
+        thk_core::android_bridge_send_cmd(&serde_json::json!({
+            "op": "install_apk",
+            "apk_path": canonical_apk.to_string_lossy(),
+        }))?;
+        Ok(false)
     }
+}
+
+pub fn format_release_notes_plain(raw: &str) -> String {
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let after_heading = if let Some(rest) = trimmed.strip_prefix('#') {
+            let rest = rest.trim_start_matches('#');
+            if rest.starts_with(char::is_whitespace) || rest.is_empty() {
+                rest.trim()
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        };
+        let normalized_bullet = after_heading
+            .strip_prefix("* ")
+            .map(|rest| format!("• {rest}"))
+            .unwrap_or_else(|| after_heading.to_string());
+        let cleaned = normalized_bullet
+            .replace("**", "")
+            .replace("__", "")
+            .replace('`', "");
+        lines.push(cleaned);
+    }
+    lines.join("\n").trim().to_string()
 }
 
 #[cfg(windows)]
@@ -569,5 +600,15 @@ mod tests {
             Some("trihienkun-laucher-linux-arm64")
         );
         assert_eq!(expected_asset_name_for("windows", "aarch64"), None);
+    }
+
+    #[test]
+    fn release_notes_formatter_strips_markdown_markers_without_breaking_urls() {
+        let raw = "## What's Changed\n* Fix **Android** update (`v1.0.7`)\n**Full Changelog**: https://github.com/PhamTriHien/TriHienKun_Laucher/compare/v1.0.6...v1.0.7";
+        let formatted = format_release_notes_plain(raw);
+        assert_eq!(
+            formatted,
+            "What's Changed\n• Fix Android update (v1.0.7)\nFull Changelog: https://github.com/PhamTriHien/TriHienKun_Laucher/compare/v1.0.6...v1.0.7"
+        );
     }
 }

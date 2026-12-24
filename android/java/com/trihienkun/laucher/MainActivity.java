@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.NativeActivity;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ComponentName;
@@ -11,6 +12,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.database.Cursor;
@@ -53,6 +55,10 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
@@ -61,6 +67,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class MainActivity extends NativeActivity {
     static {
@@ -69,12 +76,18 @@ public final class MainActivity extends NativeActivity {
 
     private static final int REQ_PICK_DOCUMENT = 4101;
     private static final int REQ_POST_NOTIFICATIONS = 4102;
+    private static final int REQ_MANAGE_UNKNOWN_APP_SOURCES = 4103;
+    private static final int REQ_APK_INSTALL_COMMIT = 4104;
+    private static final String ACTION_APK_INSTALL_RESULT = "com.trihienkun.laucher.APK_INSTALL_RESULT";
 
     private final Object pickLock = new Object();
     private final Object gameLock = new Object();
+    private final Object installLock = new Object();
+    private final AtomicBoolean apkInstallInProgress = new AtomicBoolean(false);
 
     private volatile boolean appInForeground = false;
     private String activePickId;
+    private String pendingInstallApkPath;
     private WifiManager.MulticastLock multicastLock;
     private PowerManager.WakeLock screenWakeLock;
 
@@ -172,6 +185,7 @@ public final class MainActivity extends NativeActivity {
             setTurnScreenOn(true);
         }
         super.onCreate(savedInstanceState);
+        handleApkInstallIntentIfPresent(getIntent());
         promoteOverLockScreen();
         applyImmersiveFullscreen();
         installWindowInsetsObserver();
@@ -185,6 +199,7 @@ public final class MainActivity extends NativeActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        handleApkInstallIntentIfPresent(intent);
         applyFocusIntentIfPresent(intent);
     }
 
@@ -711,6 +726,22 @@ public final class MainActivity extends NativeActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_MANAGE_UNKNOWN_APP_SOURCES) {
+            final String pendingPath;
+            synchronized (installLock) {
+                pendingPath = pendingInstallApkPath;
+                pendingInstallApkPath = null;
+            }
+            if (pendingPath != null) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O
+                    || getPackageManager().canRequestPackageInstalls()) {
+                    startApkInstall(pendingPath);
+                } else {
+                    reportApkInstallResult("permission_denied", "");
+                }
+            }
+            return;
+        }
         if (requestCode != REQ_PICK_DOCUMENT) {
             return;
         }
@@ -883,6 +914,203 @@ public final class MainActivity extends NativeActivity {
 
     public void onBridgeRefreshHostState(boolean includeNetworks) {
         syncHostAndNetworkToRust(includeNetworks);
+    }
+
+    public void onBridgeInstallApk(String apkPath) {
+        if (apkPath == null || apkPath.trim().isEmpty()) {
+            return;
+        }
+        final String trimmed = apkPath.trim();
+        runOnUiThread(() -> startApkInstall(trimmed));
+    }
+
+    private void reportApkInstallResult(String status, String detail) {
+        ThkNativeBridge.nativeReportApkInstallResult(
+            getFilesDir().getAbsolutePath(),
+            status != null ? status : "error",
+            detail != null ? detail : ""
+        );
+    }
+
+    private void startApkInstall(String apkPath) {
+        final File canonicalApk;
+        try {
+            File candidate = new File(apkPath).getCanonicalFile();
+            File updatesRoot = new File(getFilesDir(), ".TriHienKunLaucher/cache/updates")
+                .getCanonicalFile();
+            String rootPrefix = updatesRoot.getPath() + File.separator;
+            if (!candidate.isFile()
+                || candidate.length() <= 0
+                || !candidate.getName().toLowerCase(Locale.ROOT).endsWith(".apk")
+                || !candidate.getPath().startsWith(rootPrefix)) {
+                reportApkInstallResult("error", "Invalid update APK path");
+                return;
+            }
+            canonicalApk = candidate;
+        } catch (Throwable err) {
+            reportApkInstallResult("error", err.getMessage());
+            return;
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+            && !getPackageManager().canRequestPackageInstalls()) {
+            synchronized (installLock) {
+                pendingInstallApkPath = canonicalApk.getPath();
+            }
+            reportApkInstallResult("needs_permission", "");
+            try {
+                Intent intent = new Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + getPackageName())
+                );
+                startActivityForResult(intent, REQ_MANAGE_UNKNOWN_APP_SOURCES);
+            } catch (Throwable err) {
+                synchronized (installLock) {
+                    pendingInstallApkPath = null;
+                }
+                reportApkInstallResult("error", err.getMessage());
+            }
+            return;
+        }
+
+        if (!apkInstallInProgress.compareAndSet(false, true)) {
+            return;
+        }
+        Thread worker = new Thread(() -> {
+            try {
+                commitApkInstallSession(canonicalApk);
+            } finally {
+                apkInstallInProgress.set(false);
+            }
+        }, "thk-apk-install");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private void commitApkInstallSession(File apkFile) {
+        PackageInstaller.Session session = null;
+        boolean committed = false;
+        try {
+            long apkLen = apkFile.length();
+            PackageInstaller installer = getPackageManager().getPackageInstaller();
+            PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
+                PackageInstaller.SessionParams.MODE_FULL_INSTALL
+            );
+            params.setAppPackageName(getPackageName());
+            params.setSize(apkLen);
+            int sessionId = installer.createSession(params);
+            session = installer.openSession(sessionId);
+
+            try (InputStream in = new FileInputStream(apkFile);
+                 OutputStream out = session.openWrite("base.apk", 0, apkLen)) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) >= 0) {
+                    if (n > 0) {
+                        out.write(buf, 0, n);
+                    }
+                }
+                session.fsync(out);
+            }
+
+            Intent callbackIntent = new Intent(this, MainActivity.class);
+            callbackIntent.setAction(ACTION_APK_INSTALL_RESULT);
+            callbackIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                piFlags |= PendingIntent.FLAG_MUTABLE;
+            }
+            PendingIntent pending = PendingIntent.getActivity(
+                this,
+                REQ_APK_INSTALL_COMMIT,
+                callbackIntent,
+                piFlags
+            );
+            session.commit(pending.getIntentSender());
+            committed = true;
+        } catch (Throwable err) {
+            if (session != null && !committed) {
+                try {
+                    session.abandon();
+                } catch (Throwable ignored) {
+                }
+            }
+            String msg = err.getMessage();
+            reportApkInstallResult(
+                "error",
+                (msg != null && !msg.trim().isEmpty()) ? msg.trim() : err.getClass().getSimpleName()
+            );
+        } finally {
+            if (session != null) {
+                try {
+                    session.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static Intent extractParcelableIntentLegacy(Intent src, String key) {
+        return src.getParcelableExtra(key);
+    }
+
+    private static Intent extractParcelableIntent(Intent src, String key) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            return src.getParcelableExtra(key, Intent.class);
+        }
+        return extractParcelableIntentLegacy(src, key);
+    }
+
+    private void handleApkInstallIntentIfPresent(Intent intent) {
+        if (intent == null || !ACTION_APK_INSTALL_RESULT.equals(intent.getAction())) {
+            return;
+        }
+        intent.setAction(null);
+        int status = intent.getIntExtra(
+            PackageInstaller.EXTRA_STATUS,
+            PackageInstaller.STATUS_FAILURE
+        );
+        String detail = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+        if (detail == null) {
+            detail = "";
+        }
+        switch (status) {
+            case PackageInstaller.STATUS_PENDING_USER_ACTION: {
+                Intent confirmIntent = extractParcelableIntent(intent, Intent.EXTRA_INTENT);
+                if (confirmIntent == null) {
+                    reportApkInstallResult("error", "Missing installer confirmation intent");
+                    return;
+                }
+                try {
+                    startActivity(confirmIntent);
+                } catch (Throwable err) {
+                    reportApkInstallResult("error", err.getMessage());
+                }
+                break;
+            }
+            case PackageInstaller.STATUS_SUCCESS:
+                reportApkInstallResult("success", "");
+                break;
+            case PackageInstaller.STATUS_FAILURE_ABORTED:
+                reportApkInstallResult("aborted", detail);
+                break;
+            case PackageInstaller.STATUS_FAILURE_CONFLICT:
+                reportApkInstallResult("conflict", detail);
+                break;
+            case PackageInstaller.STATUS_FAILURE_STORAGE:
+                reportApkInstallResult("storage", detail);
+                break;
+            case PackageInstaller.STATUS_FAILURE_INCOMPATIBLE:
+                reportApkInstallResult("incompatible", detail);
+                break;
+            default:
+                reportApkInstallResult(
+                    "error",
+                    detail.trim().isEmpty() ? ("PackageInstaller status " + status) : detail.trim()
+                );
+                break;
+        }
     }
 
     private void requestIgnoreBatteryOptimizations() {

@@ -12,8 +12,8 @@ use crate::jni_helpers::{
     new_jni_string,
 };
 use crate::protocol::{
-    read_saved_orientation, resolve_launch_orientation, write_focus_mode_atomic,
-    AndroidPermissionSnapshot,
+    read_saved_orientation, resolve_launch_orientation, write_apk_install_event_atomic,
+    write_focus_mode_atomic, AndroidPermissionSnapshot,
 };
 use jni_sys::{jboolean, jclass, jint, jobject, jobjectArray, jstring, JNIEnv};
 use std::fs::File;
@@ -212,6 +212,24 @@ pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_native
         let id = jstring_to_string(env, req_id);
         let paths = jobject_array_to_strings(env, staged_paths);
         complete_pick_request(Path::new(dir.trim()), &id, paths);
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_nativeReportApkInstallResult(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    files_dir: jstring,
+    status: jstring,
+    detail: jstring,
+) {
+    run_jni_void(env, || {
+        let dir = jstring_to_string(env, files_dir);
+        let status_str = jstring_to_string(env, status);
+        let detail_str = jstring_to_string(env, detail);
+        if !dir.trim().is_empty() && !status_str.trim().is_empty() {
+            write_apk_install_event_atomic(Path::new(dir.trim()), &status_str, &detail_str);
+        }
     });
 }
 

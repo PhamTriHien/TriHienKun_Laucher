@@ -10514,6 +10514,7 @@ impl LauncherAppState {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     pub fn open_updates_folder(&mut self) {
         let dir = self.paths.cache_dir.join("updates");
         let _ = std::fs::create_dir_all(&dir);
@@ -10552,6 +10553,12 @@ impl LauncherAppState {
                     }
                     _ => {}
                 }
+            }
+            #[cfg(target_os = "android")]
+            if let Some(install_ev) = thk_core::poll_android_apk_install_event() {
+                let (kind, msg) =
+                    format_android_apk_install_toast(&install_ev, self.settings.language);
+                self.push_toast(kind, msg);
             }
         }
 
@@ -13318,4 +13325,118 @@ where
     }
 
     res
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn format_android_apk_install_toast(
+    event: &thk_core::AndroidApkInstallEvent,
+    lang: Language,
+) -> (ToastKind, String) {
+    let vi = lang == Language::Vi;
+    let detail = event.detail.trim();
+    match event.status.trim() {
+        "needs_permission" => (
+            ToastKind::Info,
+            if vi {
+                "Vui lòng cấp quyền cài đặt ứng dụng không rõ nguồn gốc để tiếp tục.".to_string()
+            } else {
+                "Please allow installing unknown apps to continue the update.".to_string()
+            },
+        ),
+        "permission_denied" => (
+            ToastKind::Error,
+            if vi {
+                "Chưa được cấp quyền cài đặt ứng dụng từ nguồn này.".to_string()
+            } else {
+                "Permission to install updates from this source was not granted.".to_string()
+            },
+        ),
+        "success" => (
+            ToastKind::Success,
+            if vi {
+                "Đã cài đặt bản cập nhật thành công.".to_string()
+            } else {
+                "Update installed successfully.".to_string()
+            },
+        ),
+        "aborted" => (
+            ToastKind::Info,
+            if vi {
+                "Đã hủy cài đặt bản cập nhật.".to_string()
+            } else {
+                "Update installation was cancelled.".to_string()
+            },
+        ),
+        "conflict" => (
+            ToastKind::Error,
+            if vi {
+                "Chữ ký gói cập nhật không khớp bản đang cài. Hãy gỡ bản cũ rồi cài bản mới từ trang phát hành một lần.".to_string()
+            } else {
+                "Update signature does not match the installed app. Uninstall the old build and install the release build once.".to_string()
+            },
+        ),
+        "storage" => (
+            ToastKind::Error,
+            if vi {
+                "Không đủ dung lượng trống để cài đặt bản cập nhật.".to_string()
+            } else {
+                "Not enough storage space to install the update.".to_string()
+            },
+        ),
+        "incompatible" => (
+            ToastKind::Error,
+            if vi {
+                "Gói cập nhật không tương thích với thiết bị này.".to_string()
+            } else {
+                "The update package is incompatible with this device.".to_string()
+            },
+        ),
+        _ => (
+            ToastKind::Error,
+            if detail.is_empty() {
+                if vi {
+                    "Không thể cài đặt bản cập nhật trên Android.".to_string()
+                } else {
+                    "Failed to install the update on Android.".to_string()
+                }
+            } else if vi {
+                format!("Không thể cài đặt bản cập nhật: {detail}")
+            } else {
+                format!("Failed to install the update: {detail}")
+            },
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn android_apk_install_toast_formats_bilingual_statuses() {
+        let ev = |status: &str, detail: &str| thk_core::AndroidApkInstallEvent {
+            status: status.into(),
+            detail: detail.into(),
+        };
+        let (kind, msg) =
+            format_android_apk_install_toast(&ev("needs_permission", ""), Language::Vi);
+        assert_eq!(kind, ToastKind::Info);
+        assert!(msg.contains("quyền cài đặt"));
+
+        let (kind, msg) = format_android_apk_install_toast(&ev("conflict", ""), Language::En);
+        assert_eq!(kind, ToastKind::Error);
+        assert!(msg.contains("signature"));
+
+        let (kind, msg) = format_android_apk_install_toast(&ev("aborted", ""), Language::Vi);
+        assert_eq!(kind, ToastKind::Info);
+        assert!(msg.contains("hủy"));
+
+        let (kind, msg) = format_android_apk_install_toast(&ev("success", ""), Language::En);
+        assert_eq!(kind, ToastKind::Success);
+        assert!(msg.contains("installed"));
+
+        let (kind, msg) = format_android_apk_install_toast(&ev("error", "disk I/O"), Language::Vi);
+        assert_eq!(kind, ToastKind::Error);
+        assert!(msg.contains("disk I/O"));
+    }
 }

@@ -61,8 +61,16 @@ pub struct BridgeCommandJson {
     pub status: String,
     pub session_id: String,
     pub spec_path: String,
+    pub apk_path: String,
     pub window_width: i32,
     pub window_height: i32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApkInstallEventJson {
+    pub status: String,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,6 +360,23 @@ pub fn write_focus_mode_atomic(files_dir: &Path, mode: &str) {
         "focus_mode.tmp",
         "focus_mode.txt",
         clean.as_bytes(),
+    );
+}
+
+pub fn write_apk_install_event_atomic(files_dir: &Path, status: &str, detail: &str) {
+    let payload = ApkInstallEventJson {
+        status: status.trim().to_string(),
+        detail: detail.trim().to_string(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    let bridge_dir = files_dir.join(".thk_bridge");
+    let _ = write_atomic_bytes(
+        &bridge_dir,
+        "apk_install_event.tmp",
+        "apk_install_event.json",
+        &bytes,
     );
 }
 
@@ -665,5 +690,28 @@ mod tests {
         let (even_w, even_h) = compute_scaled_window_size(1500, 2000, 1921, 1081);
         assert_eq!(even_w % 2, 0);
         assert_eq!(even_h % 2, 0);
+    }
+
+    #[test]
+    fn apk_install_command_and_event_roundtrip() {
+        let cmd: BridgeCommandJson = serde_json::from_str(
+            r#"{"op":"install_apk","apk_path":"/data/user/0/com.trihienkun.laucher/files/.TriHienKunLaucher/cache/updates/app.apk"}"#,
+        )
+        .unwrap();
+        assert_eq!(cmd.op, "install_apk");
+        assert!(cmd.apk_path.ends_with("app.apk"));
+
+        let dir = unique_temp_dir("apk-install");
+        write_apk_install_event_atomic(&dir, "conflict", "signature mismatch");
+        let raw = fs::read_to_string(dir.join(".thk_bridge/apk_install_event.json")).unwrap();
+        let parsed: ApkInstallEventJson = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            parsed,
+            ApkInstallEventJson {
+                status: "conflict".into(),
+                detail: "signature mismatch".into(),
+            }
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
