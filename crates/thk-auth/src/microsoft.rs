@@ -468,82 +468,6 @@ async fn handle_oauth_loopback(
     }
 }
 
-#[cfg(test)]
-mod loopback_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn untrusted_callbacks_do_not_consume_the_login_session() {
-        let (tx, mut rx) = tokio::sync::oneshot::channel();
-        let state = LoopbackCallbackState {
-            expected_state: "test-state".into(),
-            result_tx: Arc::new(Mutex::new(Some(tx))),
-        };
-        for params in [
-            HashMap::from([("code".into(), "test-code".into())]),
-            HashMap::from([
-                ("state".into(), "wrong".into()),
-                ("error".into(), "denied".into()),
-            ]),
-        ] {
-            let _ = handle_oauth_loopback(State(state.clone()), Query(params)).await;
-            assert!(matches!(
-                rx.try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-            ));
-        }
-        let _ = handle_oauth_loopback(
-            State(state),
-            Query(HashMap::from([
-                ("state".into(), "test-state".into()),
-                ("code".into(), "test-code".into()),
-            ])),
-        )
-        .await;
-        assert_eq!(rx.await.unwrap().unwrap(), "test-code");
-    }
-
-    #[tokio::test]
-    async fn empty_authorization_code_is_rejected() {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let state = LoopbackCallbackState {
-            expected_state: "test-state".into(),
-            result_tx: Arc::new(Mutex::new(Some(tx))),
-        };
-        let _ = handle_oauth_loopback(
-            State(state),
-            Query(HashMap::from([
-                ("state".into(), "test-state".into()),
-                ("code".into(), String::new()),
-            ])),
-        )
-        .await;
-        assert!(matches!(rx.await.unwrap(), Err(ThkError::Auth(_))));
-    }
-
-    #[tokio::test]
-    async fn dropping_loopback_guard_releases_listener_without_cancelling_parent() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let parent = CancellationToken::new();
-        let child = parent.child_token();
-        let guard = child.clone().drop_guard();
-        let task = tokio::spawn(async move {
-            axum::serve(listener, Router::new())
-                .with_graceful_shutdown(child.cancelled_owned())
-                .await
-                .unwrap();
-        });
-        drop(guard);
-        tokio::time::timeout(Duration::from_secs(5), task)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!parent.is_cancelled());
-        let _rebound = TcpListener::bind(address).await.unwrap();
-    }
-}
-
 pub async fn ensure_valid_minecraft_token(
     account: &mut Account,
     custom_client_id: Option<&str>,
@@ -1087,4 +1011,80 @@ async fn fetch_minecraft_profile(
         .and_then(|c| c.url.clone());
 
     Ok((uuid, username, skin_url, cape_url, skin_variant))
+}
+
+#[cfg(test)]
+mod loopback_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn untrusted_callbacks_do_not_consume_the_login_session() {
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let state = LoopbackCallbackState {
+            expected_state: "test-state".into(),
+            result_tx: Arc::new(Mutex::new(Some(tx))),
+        };
+        for params in [
+            HashMap::from([("code".into(), "test-code".into())]),
+            HashMap::from([
+                ("state".into(), "wrong".into()),
+                ("error".into(), "denied".into()),
+            ]),
+        ] {
+            let _ = handle_oauth_loopback(State(state.clone()), Query(params)).await;
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+        }
+        let _ = handle_oauth_loopback(
+            State(state),
+            Query(HashMap::from([
+                ("state".into(), "test-state".into()),
+                ("code".into(), "test-code".into()),
+            ])),
+        )
+        .await;
+        assert_eq!(rx.await.unwrap().unwrap(), "test-code");
+    }
+
+    #[tokio::test]
+    async fn empty_authorization_code_is_rejected() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let state = LoopbackCallbackState {
+            expected_state: "test-state".into(),
+            result_tx: Arc::new(Mutex::new(Some(tx))),
+        };
+        let _ = handle_oauth_loopback(
+            State(state),
+            Query(HashMap::from([
+                ("state".into(), "test-state".into()),
+                ("code".into(), String::new()),
+            ])),
+        )
+        .await;
+        assert!(matches!(rx.await.unwrap(), Err(ThkError::Auth(_))));
+    }
+
+    #[tokio::test]
+    async fn dropping_loopback_guard_releases_listener_without_cancelling_parent() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let parent = CancellationToken::new();
+        let child = parent.child_token();
+        let guard = child.clone().drop_guard();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, Router::new())
+                .with_graceful_shutdown(child.cancelled_owned())
+                .await
+                .unwrap();
+        });
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!parent.is_cancelled());
+        let _rebound = TcpListener::bind(address).await.unwrap();
+    }
 }

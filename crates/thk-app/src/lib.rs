@@ -5,8 +5,6 @@ mod dialogs;
 mod fx3d;
 mod pack_install;
 mod state;
-#[cfg(test)]
-mod state_tests;
 mod theme;
 mod tray;
 mod ui_assets;
@@ -410,6 +408,9 @@ fn run_android_app(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod state_tests;
 
 #[cfg(test)]
 mod tests {

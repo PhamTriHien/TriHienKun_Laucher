@@ -5,9 +5,6 @@ pub mod manifest;
 pub mod server;
 pub mod tunnel;
 
-#[cfg(test)]
-mod tests;
-
 pub use adaptive::{
     adaptive_chunk_size, adaptive_timeouts, AdaptiveConcurrencyController, BandwidthLimiter,
     RollingSpeedMeter,
@@ -383,3 +380,6 @@ pub fn load_mod_sync_secret(secret_id: &str) -> ThkResult<Option<String>> {
 pub fn delete_mod_sync_secret(secret_id: &str) -> ThkResult<()> {
     thk_core::delete_sandboxed_secret(secret_id)
 }
+
+#[cfg(test)]
+mod tests;

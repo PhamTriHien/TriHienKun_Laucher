@@ -21,10 +21,6 @@ use thk_core::models::{ContentKind, JavaRuntimeMode, Language, LoaderType, Provi
 use thk_launcher::InstanceKey;
 use thk_mods::ContentUpdateCandidate;
 
-#[cfg(all(test, windows))]
-#[path = "home_tests.rs"]
-mod tests;
-
 fn loader_accent_color(loader: LoaderType) -> Color32 {
     match loader {
         LoaderType::Fabric => ACCENT_EMERALD,
@@ -2709,3 +2705,7 @@ fn render_tab_analytics(
         );
     });
 }
+
+#[cfg(all(test, windows))]
+#[path = "home_tests.rs"]
+mod tests;

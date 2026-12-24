@@ -59,10 +59,6 @@ const MC_SERVER_AUTOCOMPLETE_CMDS: &[&str] = &[
     "gamerule keepInventory true",
 ];
 
-#[cfg(all(test, target_os = "windows"))]
-#[path = "visual_tests.rs"]
-mod visual_tests;
-
 use crate::views::bounded_wrap_label;
 
 fn paint_addon_thumbnail(
@@ -4637,3 +4633,7 @@ fn render_tab_network(
         }
     });
 }
+
+#[cfg(all(test, target_os = "windows"))]
+#[path = "visual_tests.rs"]
+mod visual_tests;
