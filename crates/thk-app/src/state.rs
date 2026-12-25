@@ -60,14 +60,14 @@ use thk_mods::{
     DEFAULT_GIT_MODPACK_REPO,
 };
 use thk_network::{
-    decode_mod_sync_key, delete_mod_sync_secret, derive_permanent_room_code,
+    decode_mod_sync_key, decode_room_ticket, delete_mod_sync_secret, derive_permanent_room_code,
     detect_local_network_snapshot, detect_primary_lan_ipv4, generate_auth_token,
-    generate_virtual_room_secret_key, load_mod_sync_secret, parse_virtual_room_secret_key,
-    ping_minecraft_server, save_mod_sync_secret, start_mod_sync_host, sync_mods_from_key,
-    ConnectedNetworkSnapshot, DiscordPresenceState, DiscordRpcService, LanShareCoordinator,
-    LanTunnelEvent, LanWorldAnnouncement, ModSourceMeta, ModSyncClientOptions,
-    ModSyncClientProgress, ModSyncHostConfig, ModSyncHostEvent, ModSyncHostHandle,
-    ModSyncHostStatus, ModSyncReport, ServerStatusPing, VirtualPortClientStatus,
+    generate_virtual_room_secret_key, load_mod_sync_secret, normalize_room_code_input,
+    parse_virtual_room_secret_key, ping_minecraft_server, save_mod_sync_secret,
+    start_mod_sync_host, sync_mods_from_key, ConnectedNetworkSnapshot, DiscordPresenceState,
+    DiscordRpcService, LanShareCoordinator, LanTunnelEvent, LanWorldAnnouncement, ModSourceMeta,
+    ModSyncClientOptions, ModSyncClientProgress, ModSyncHostConfig, ModSyncHostEvent,
+    ModSyncHostHandle, ModSyncHostStatus, ModSyncReport, ServerStatusPing, VirtualPortClientStatus,
     VirtualPortHostStatus,
 };
 use thk_renderer3d::{
@@ -83,7 +83,8 @@ use thk_server::{
     list_runnable_server_targets, list_server_dir, list_supported_versions_for_engine,
     load_server_ftp_password, read_banned_ips, read_banned_players, read_known_players, read_ops,
     read_server_properties, read_server_text_file, read_whitelist, remove_banned_ip,
-    remove_banned_player, remove_op_player, remove_whitelist_player, resolve_effective_server_port,
+    remove_banned_player, remove_op_player, remove_whitelist_player,
+    resolve_effective_server_bind_ip, resolve_effective_server_port,
     resolve_player_uuid_for_server, save_server_ftp_password, test_ftp_connection,
     upsert_op_player, upsert_whitelist_player, write_eula_accepted, write_server_properties_patch,
     write_server_text_file, BannedIpEntry, BannedPlayerEntry, FtpDeployConfig, FtpDeploySummary,
@@ -8284,6 +8285,7 @@ impl LauncherAppState {
         }
 
         let local_port = resolve_effective_server_port(&srv);
+        let bind_ip = resolve_effective_server_bind_ip(&srv);
         let motd = if self.servers.selected_server_id.as_deref() == Some(server_id) {
             self.servers
                 .properties_map
@@ -8311,7 +8313,13 @@ impl LauncherAppState {
         let secret_key_b64 = cfg.secret_key_b64;
         self.rt.spawn(async move {
             if let Err(e) = sup
-                .start_server_virtual_host(&srv.id, local_port, motd, Some(secret_key_b64.as_str()))
+                .start_server_virtual_host(
+                    &srv.id,
+                    local_port,
+                    motd,
+                    Some(secret_key_b64.as_str()),
+                    bind_ip,
+                )
                 .await
             {
                 if !matches!(e, thk_core::ThkError::Cancelled) {
@@ -9332,6 +9340,7 @@ impl LauncherAppState {
             .lan_modal
             .detected_world
             .as_ref()
+            .filter(|w| w.port == local_port)
             .map(|w| w.motd.clone())
             .unwrap_or_else(|| "Minecraft LAN World".to_string());
 
@@ -9365,6 +9374,12 @@ impl LauncherAppState {
 
     pub fn clear_lan_join_room_code(&mut self) {
         self.lan_modal.virtual_join_code_input.clear();
+        if matches!(
+            self.lan_modal.virtual_client_status,
+            VirtualPortClientStatus::Error(_)
+        ) {
+            self.lan_modal.virtual_client_status = VirtualPortClientStatus::Idle;
+        }
         let _ = self.db.set_kv("lan_last_join_room_code", None);
     }
 
@@ -9386,7 +9401,7 @@ impl LauncherAppState {
             return;
         }
 
-        let room_code = self.lan_modal.virtual_join_code_input.trim().to_string();
+        let room_code = normalize_room_code_input(&self.lan_modal.virtual_join_code_input);
         if room_code.is_empty() {
             let msg = self
                 .i18n
@@ -9395,6 +9410,16 @@ impl LauncherAppState {
                     "Paste a friend's Room Code first.",
                 )
                 .to_string();
+            self.push_toast(ToastKind::Error, msg);
+            return;
+        }
+        if let Err(e) = decode_room_ticket(&room_code) {
+            let err_msg = e.to_string();
+            self.lan_modal.virtual_client_status = VirtualPortClientStatus::Error(err_msg.clone());
+            let msg = format!(
+                "{}: {err_msg}",
+                self.i18n.tr("Không thể vào phòng", "Failed to join room")
+            );
             self.push_toast(ToastKind::Error, msg);
             return;
         }
@@ -9414,6 +9439,7 @@ impl LauncherAppState {
         };
 
         let announce_on_lan = self.lan_modal.virtual_join_announce_lan;
+        self.lan_modal.virtual_join_code_input = room_code.clone();
         let _ = self.db.set_kv("lan_last_join_room_code", Some(&room_code));
         self.lan_modal.virtual_client_status =
             VirtualPortClientStatus::Connecting { preferred_port };

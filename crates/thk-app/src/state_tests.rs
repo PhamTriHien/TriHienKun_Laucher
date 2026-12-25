@@ -1423,3 +1423,44 @@ fn git_pack_modal_default_and_metadata_only_sync_reload() {
         assert_eq!(reloaded_srv.jar_file, "fabric-server-26.4.jar");
     });
 }
+
+#[test]
+fn invalid_room_code_preserves_saved_code_and_clears_error_on_clear() {
+    with_test_state(|app, _root| {
+        let valid_secret = thk_network::generate_virtual_room_secret_key();
+        let valid_code = thk_network::derive_permanent_room_code(&valid_secret)
+            .expect("valid permanent room code");
+        app.db
+            .set_kv("lan_last_join_room_code", Some(&valid_code))
+            .expect("seed valid saved room code");
+
+        app.lan_modal.virtual_join_code_input = "not-a-valid-room-code".into();
+        app.toggle_lan_virtual_client();
+
+        assert!(matches!(
+            app.lan_modal.virtual_client_status,
+            thk_network::VirtualPortClientStatus::Error(_)
+        ));
+        assert_eq!(
+            app.db
+                .get_kv("lan_last_join_room_code")
+                .expect("read saved room code")
+                .as_deref(),
+            Some(valid_code.as_str()),
+            "invalid room code must not overwrite previously saved valid code"
+        );
+
+        app.clear_lan_join_room_code();
+        assert!(app.lan_modal.virtual_join_code_input.is_empty());
+        assert_eq!(
+            app.lan_modal.virtual_client_status,
+            thk_network::VirtualPortClientStatus::Idle
+        );
+        assert_eq!(
+            app.db
+                .get_kv("lan_last_join_room_code")
+                .expect("read cleared room code"),
+            None
+        );
+    });
+}

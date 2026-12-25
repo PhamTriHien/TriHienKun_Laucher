@@ -32,9 +32,9 @@ pub use jars::{
     list_supported_versions_for_engine,
 };
 pub use manager::{
-    build_server_jvm_and_target_args, resolve_effective_server_port, sanitize_console_command,
-    strip_console_ansi_and_noise, LocalServerSupervisor, ServerResourceStats, ServerRuntimeState,
-    ServerSupervisorEvent,
+    build_server_jvm_and_target_args, resolve_effective_server_bind_ip,
+    resolve_effective_server_port, sanitize_console_command, strip_console_ansi_and_noise,
+    LocalServerSupervisor, ServerResourceStats, ServerRuntimeState, ServerSupervisorEvent,
 };
 pub use telemetry::{
     extract_player_join_or_leave, fallback_tps_probe_command, is_automated_tps_probe_noise,

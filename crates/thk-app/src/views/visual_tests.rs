@@ -5950,3 +5950,107 @@ fn mod_sync_modal_renders_host_and_client_tabs_without_overflow_across_locales_a
         });
     }
 }
+
+#[test]
+fn lan_modal_error_states_keep_inputs_editable_and_running_client_exposes_quick_play() {
+    let _render_guard = VISUAL_RENDER_LOCK.lock().expect("visual renderer lock");
+    for language in [Language::Vi, Language::En] {
+        with_isolated_app(language, |app| {
+            app.settings.setup_completed = true;
+            app.show_lan_modal = true;
+            app.lan_modal.primary_lan_ip = Some("192.168.1.5".into());
+
+            // Join Error state must keep room-code input, Clear, and Reconnect buttons accessible.
+            app.lan_modal.virtual_mode = VirtualPortUiMode::Join;
+            app.lan_modal.virtual_join_code_input = "bad_code".into();
+            app.lan_modal.virtual_client_status =
+                thk_network::VirtualPortClientStatus::Error("Invalid code".into());
+
+            let code_lbl = app.i18n.tr("Mã Phòng:", "Room Code:").to_owned();
+            let clear_lbl = app.i18n.tr("Xóa", "Clear").to_owned();
+            let reconnect_lbl = app.i18n.tr("Kết nối lại", "Reconnect").to_owned();
+            let join_err_harness = harness(960.0, 760.0, |ui| {
+                crate::views::modals::render_all_modals(app, ui.ctx());
+            });
+            assert!(
+                join_err_harness
+                    .get_by_role_and_label(egui::Role::TextInput, &code_lbl)
+                    .rect()
+                    .width()
+                    > 60.0
+            );
+            assert!(join_err_harness.get_by_label("Invalid code").rect().width() > 20.0);
+            assert!(
+                join_err_harness
+                    .get_by_role_and_label(egui::Role::Button, &clear_lbl)
+                    .rect()
+                    .width()
+                    > 20.0
+            );
+            assert!(
+                join_err_harness
+                    .get_by_role_and_label(egui::Role::Button, &reconnect_lbl)
+                    .rect()
+                    .width()
+                    > 20.0
+            );
+            drop(join_err_harness);
+
+            // Host Error state must keep local-port input and Retry button accessible.
+            app.lan_modal.virtual_mode = VirtualPortUiMode::Host;
+            app.lan_modal.virtual_host_status =
+                thk_network::VirtualPortHostStatus::Error("Port closed".into());
+
+            let port_lbl = app.i18n.tr("Cổng nội bộ:", "Local Port:").to_owned();
+            let retry_lbl = app
+                .i18n
+                .tr("Tạo lại Mã Phòng", "Retry Room Code")
+                .to_owned();
+            let host_err_harness = harness(960.0, 760.0, |ui| {
+                crate::views::modals::render_all_modals(app, ui.ctx());
+            });
+            assert!(
+                host_err_harness
+                    .get_by_role_and_label(egui::Role::TextInput, &port_lbl)
+                    .rect()
+                    .width()
+                    > 40.0
+            );
+            assert!(host_err_harness.get_by_label("Port closed").rect().width() > 20.0);
+            assert!(
+                host_err_harness
+                    .get_by_role_and_label(egui::Role::Button, &retry_lbl)
+                    .rect()
+                    .width()
+                    > 20.0
+            );
+            drop(host_err_harness);
+
+            // Running Guest UI must expose both Copy Address and Play Now without horizontal overflow.
+            app.lan_modal.virtual_mode = VirtualPortUiMode::Join;
+            app.lan_modal.virtual_client_status =
+                thk_network::VirtualPortClientStatus::Running(thk_network::VirtualPortClientInfo {
+                    bound_port: 41234,
+                    local_endpoint: "127.0.0.1:41234".into(),
+                    motd: "Friend World".into(),
+                    remote_node_id: "0".repeat(64),
+                    announcing_lan: true,
+                    active_streams: 0,
+                });
+            let copy_lbl = app.i18n.tr("Sao chép địa chỉ", "Copy Address").to_owned();
+            let play_lbl = app.i18n.tr("Vào Game Ngay", "Play Now").to_owned();
+            let run_harness = harness(960.0, 760.0, |ui| {
+                crate::views::modals::render_all_modals(app, ui.ctx());
+            });
+            let copy_rect = run_harness
+                .get_by_role_and_label(egui::Role::Button, &copy_lbl)
+                .rect();
+            let play_rect = run_harness
+                .get_by_role_and_label(egui::Role::Button, &play_lbl)
+                .rect();
+            assert!(copy_rect.right() <= 960.5 && play_rect.right() <= 960.5);
+            assert!(copy_rect.width() > 20.0 && play_rect.width() > 20.0);
+            drop(run_harness);
+        });
+    }
+}

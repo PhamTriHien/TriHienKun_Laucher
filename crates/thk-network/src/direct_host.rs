@@ -425,12 +425,33 @@ fn is_private_lan_gateway_ip(ip: IpAddr) -> bool {
     }
 }
 
+fn is_private_http_gateway_url(url: &str) -> bool {
+    let Some(scheme) = url.get(..7) else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http://") {
+        return false;
+    }
+    let rest = &url[7..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
+        return false;
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        Some(_) => return false,
+        None => authority,
+    };
+    host.parse::<Ipv4Addr>()
+        .is_ok_and(|v4| is_private_lan_gateway_ip(IpAddr::V4(v4)))
+}
+
 fn extract_ssdp_location(packet: &str) -> Option<String> {
     for line in packet.lines() {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("location") {
                 let loc = v.trim();
-                if loc.starts_with("http://") {
+                if is_private_http_gateway_url(loc) {
                     return Some(loc.to_string());
                 }
             }
@@ -440,22 +461,33 @@ fn extract_ssdp_location(packet: &str) -> Option<String> {
 }
 
 fn resolve_control_url(location_url: &str, control_path: &str) -> Option<String> {
+    if !is_private_http_gateway_url(location_url) {
+        return None;
+    }
     let trimmed = control_path.trim();
-    if trimmed.starts_with("http://") {
-        return Some(trimmed.to_string());
-    }
-    let after_scheme = location_url.strip_prefix("http://")?;
-    let origin_end = after_scheme.find('/').unwrap_or(after_scheme.len());
-    let origin = &after_scheme[..origin_end];
-    if trimmed.starts_with('/') {
-        Some(format!("http://{origin}{trimmed}"))
+    let candidate = if trimmed
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+    {
+        trimmed.to_string()
     } else {
-        let base_dir = match after_scheme.rfind('/') {
-            Some(idx) => &after_scheme[..=idx],
-            None => return Some(format!("http://{origin}/{trimmed}")),
-        };
-        Some(format!("http://{base_dir}{trimmed}"))
-    }
+        let after_scheme = &location_url[7..];
+        let origin_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+        let origin = &after_scheme[..origin_end];
+        if trimmed.starts_with('/') {
+            format!("http://{origin}{trimmed}")
+        } else {
+            let base_dir = match after_scheme.rfind('/') {
+                Some(idx) => &after_scheme[..=idx],
+                None => {
+                    return is_private_http_gateway_url(&format!("http://{origin}/{trimmed}"))
+                        .then(|| format!("http://{origin}/{trimmed}"))
+                }
+            };
+            format!("http://{base_dir}{trimmed}")
+        }
+    };
+    is_private_http_gateway_url(&candidate).then_some(candidate)
 }
 
 fn parse_upnp_igd_description(xml: &str, location_url: &str) -> Option<(String, String, String)> {
@@ -904,10 +936,15 @@ fn spawn_tcp_bridge_worker(
 }
 
 pub(crate) fn send_lan_multicast_frame(payload: &[u8], interfaces: &[Ipv4Addr]) {
+    send_lan_multicast_frame_with_ttl(payload, interfaces, 4);
+}
+
+pub(crate) fn send_lan_multicast_frame_with_ttl(payload: &[u8], interfaces: &[Ipv4Addr], ttl: u32) {
     let dest = SocketAddrV4::new(MC_LAN_MULTICAST_GROUP, MC_LAN_MULTICAST_PORT);
     if interfaces.is_empty() {
         if let Ok(sock) = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
-            let _ = sock.set_multicast_ttl_v4(4);
+            let _ = sock.set_multicast_ttl_v4(ttl);
+            let _ = sock.set_multicast_loop_v4(true);
             let _ = sock.send_to(payload, dest);
         }
         return;
@@ -915,7 +952,8 @@ pub(crate) fn send_lan_multicast_frame(payload: &[u8], interfaces: &[Ipv4Addr]) 
 
     for &iface_ip in interfaces {
         if let Ok(sock) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
-            let _ = sock.set_multicast_ttl_v4(4);
+            let _ = sock.set_multicast_ttl_v4(ttl);
+            let _ = sock.set_multicast_loop_v4(true);
             let _ = sock.set_multicast_if_v4(&iface_ip);
             if sock
                 .bind(&SocketAddr::V4(SocketAddrV4::new(iface_ip, 0)).into())
@@ -1264,6 +1302,44 @@ mod tests {
         assert_eq!(
             extract_xml_tag_value(soap_resp, "NewExternalIPAddress").as_deref(),
             Some("14.234.190.58")
+        );
+
+        assert_eq!(
+            extract_ssdp_location(
+                "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:5000/igd.xml\r\n"
+            )
+            .as_deref(),
+            Some("http://192.168.1.1:5000/igd.xml")
+        );
+        assert!(extract_ssdp_location(
+            "HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:8080/igd.xml\r\n"
+        )
+        .is_none());
+        assert!(extract_ssdp_location(
+            "HTTP/1.1 200 OK\r\nLOCATION: http://evil.example.com/igd.xml\r\n"
+        )
+        .is_none());
+        assert_eq!(
+            resolve_control_url(
+                "http://192.168.1.1:5000/desc/root.xml",
+                "http://192.168.1.1:5000/ctrl"
+            )
+            .as_deref(),
+            Some("http://192.168.1.1:5000/ctrl")
+        );
+        assert!(resolve_control_url(
+            "http://192.168.1.1:5000/desc/root.xml",
+            "http://127.0.0.1:8080/ctrl"
+        )
+        .is_none());
+        assert!(resolve_control_url(
+            "http://192.168.1.1:5000/desc/root.xml",
+            "http://evil.example.com/ctrl"
+        )
+        .is_none());
+        assert!(
+            resolve_control_url("http://127.0.0.1:5000/desc/root.xml", "/upnp/control/wan")
+                .is_none()
         );
     }
 }

@@ -2065,12 +2065,17 @@ pub(crate) fn render_virtual_host_active_ui(
     copied
 }
 
+pub(crate) enum VirtualClientUiAction {
+    CopyAddress(String),
+    PlayNow(String),
+}
+
 pub(crate) fn render_virtual_client_active_ui(
     ui: &mut egui::Ui,
     i18n: &thk_core::I18n,
     info: &VirtualPortClientInfo,
-) -> Option<String> {
-    let mut copied: Option<String> = None;
+) -> Option<VirtualClientUiAction> {
+    let mut action: Option<VirtualClientUiAction> = None;
 
     ui.horizontal_wrapped(|ui| {
         badge(
@@ -2094,14 +2099,20 @@ pub(crate) fn render_virtual_client_active_ui(
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(i18n.tr("Địa chỉ vào game:", "Game Address:")).strong());
         badge(ui, &info.local_endpoint, ACCENT_EMERALD);
-        if primary_icon_button(
+        if primary_icon_button(ui, VectorIcon::Play, i18n.tr("Vào Game Ngay", "Play Now")).clicked()
+        {
+            action = Some(VirtualClientUiAction::PlayNow(info.local_endpoint.clone()));
+        }
+        if secondary_icon_button(
             ui,
             VectorIcon::Copy,
             i18n.tr("Sao chép địa chỉ", "Copy Address"),
         )
         .clicked()
         {
-            copied = Some(info.local_endpoint.clone());
+            action = Some(VirtualClientUiAction::CopyAddress(
+                info.local_endpoint.clone(),
+            ));
         }
     });
 
@@ -2114,5 +2125,5 @@ pub(crate) fn render_virtual_client_active_ui(
         .weak(),
     );
 
-    copied
+    action
 }

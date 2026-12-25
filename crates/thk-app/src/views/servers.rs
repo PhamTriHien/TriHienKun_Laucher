@@ -4271,6 +4271,40 @@ fn render_tab_network(
                     }
                 });
 
+                let online_mode = !app
+                    .servers
+                    .properties_map
+                    .get("online-mode")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
+                let mut ask_open_props = false;
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if online_mode {
+                        badge(
+                            ui,
+                            app.i18n.tr(
+                                "Tài khoản Offline: Đang chặn (online-mode)",
+                                "Offline Accounts: Blocked (online-mode)",
+                            ),
+                            ACCENT_AMBER,
+                        );
+                        if secondary_button(ui, app.i18n.tr("Cấu hình", "Configure")).clicked() {
+                            ask_open_props = true;
+                        }
+                    } else {
+                        badge(
+                            ui,
+                            app.i18n
+                                .tr("Tài khoản Offline: Cho phép", "Offline Accounts: Allowed"),
+                            ACCENT_EMERALD,
+                        );
+                    }
+                });
+                if ask_open_props {
+                    app.click_sfx();
+                    app.servers.active_tab = ServerTab::Properties;
+                }
+
                 ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(6.0);
@@ -4294,6 +4328,7 @@ fn render_tab_network(
                                     )
                                     .strong(),
                                 );
+                                badge(ui, app.i18n.tr("Đang tắt", "Offline"), ACCENT_AMBER);
                                 badge(ui, &format_room_code_preview(perm_code), ACCENT_CYAN);
                                 if primary_icon_button(
                                     ui,

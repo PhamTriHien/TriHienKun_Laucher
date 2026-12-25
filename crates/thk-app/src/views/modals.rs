@@ -15,7 +15,7 @@ use crate::views::{
     badge, bounded_wrap_label, centered_window_rect, danger_button, danger_icon_button,
     font_scale_selector, format_bytes, format_project_version_option, java_runtime_mode_selector,
     primary_icon_button, render_virtual_client_active_ui, render_virtual_host_active_ui,
-    secondary_button, secondary_icon_button,
+    secondary_button, secondary_icon_button, VirtualClientUiAction,
 };
 use egui::{vec2, Color32, Frame, Key, Margin, Order, RichText, ScrollArea};
 use thk_core::models::{
@@ -1541,6 +1541,7 @@ fn render_java_manager_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
 
 fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
     let mut open = app.show_lan_modal;
+    let mut launch_room_ep: Option<String> = None;
     let title = app
         .i18n
         .tr("Phòng Chơi LAN & Online", "LAN & Online Room")
@@ -1733,7 +1734,16 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                     let st_clone = app.lan_modal.virtual_host_status.clone();
                                     match &st_clone {
                                         VirtualPortHostStatus::Idle
-                                        | VirtualPortHostStatus::Stopped => {
+                                        | VirtualPortHostStatus::Stopped
+                                        | VirtualPortHostStatus::Error(_) => {
+                                            if let VirtualPortHostStatus::Error(err) = &st_clone {
+                                                ui.label(RichText::new(err).color(ACCENT_RED));
+                                                ui.add_space(2.0);
+                                            }
+                                            let is_error = matches!(
+                                                st_clone,
+                                                VirtualPortHostStatus::Error(_)
+                                            );
                                             ui.horizontal_wrapped(|ui| {
                                                 let port_lbl = ui.label(
                                                     RichText::new(app.i18n.tr(
@@ -1742,24 +1752,38 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                                     ))
                                                     .strong(),
                                                 );
-                                                ui.add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut app.lan_modal.manual_port_input,
+                                                let port_resp = ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut app.lan_modal.manual_port_input,
+                                                        )
+                                                        .id_salt("lan_vhost_local_port")
+                                                        .hint_text("25565")
+                                                        .desired_width(78.0),
                                                     )
-                                                    .id_salt("lan_vhost_local_port")
-                                                    .hint_text("25565")
-                                                    .desired_width(78.0),
-                                                )
-                                                .labelled_by(port_lbl.id);
-                                                if primary_icon_button(
-                                                    ui,
-                                                    VectorIcon::Globe,
+                                                    .labelled_by(port_lbl.id);
+                                                if is_error && port_resp.changed() {
+                                                    app.lan_modal.virtual_host_status =
+                                                        VirtualPortHostStatus::Idle;
+                                                }
+                                                let btn_icon = if is_error {
+                                                    VectorIcon::Refresh
+                                                } else {
+                                                    VectorIcon::Globe
+                                                };
+                                                let btn_lbl = if is_error {
+                                                    app.i18n.tr(
+                                                        "Tạo lại Mã Phòng",
+                                                        "Retry Room Code",
+                                                    )
+                                                } else {
                                                     app.i18n.tr(
                                                         "Tạo Mã Phòng",
                                                         "Create Room Code",
-                                                    ),
-                                                )
-                                                .clicked()
+                                                    )
+                                                };
+                                                if primary_icon_button(ui, btn_icon, btn_lbl)
+                                                    .clicked()
                                                 {
                                                     ask_toggle_v_host = true;
                                                 }
@@ -1801,21 +1825,6 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                                 ask_toggle_v_host = true;
                                             }
                                         }
-                                        VirtualPortHostStatus::Error(err) => {
-                                            ui.label(RichText::new(err).color(ACCENT_RED));
-                                            if primary_icon_button(
-                                                ui,
-                                                VectorIcon::Refresh,
-                                                app.i18n.tr(
-                                                    "Tạo lại Mã Phòng",
-                                                    "Retry Room Code",
-                                                ),
-                                            )
-                                            .clicked()
-                                            {
-                                                ask_toggle_v_host = true;
-                                            }
-                                        }
                                     }
                                     let _ = v_host_running || v_host_starting;
                                 }
@@ -1823,7 +1832,16 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                     let st_clone = app.lan_modal.virtual_client_status.clone();
                                     match &st_clone {
                                         VirtualPortClientStatus::Idle
-                                        | VirtualPortClientStatus::Stopped => {
+                                        | VirtualPortClientStatus::Stopped
+                                        | VirtualPortClientStatus::Error(_) => {
+                                            if let VirtualPortClientStatus::Error(err) = &st_clone {
+                                                ui.label(RichText::new(err).color(ACCENT_RED));
+                                                ui.add_space(2.0);
+                                            }
+                                            let is_error = matches!(
+                                                st_clone,
+                                                VirtualPortClientStatus::Error(_)
+                                            );
                                             ui.horizontal_wrapped(|ui| {
                                                 let code_lbl = ui.label(
                                                     RichText::new(
@@ -1833,18 +1851,25 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                                 );
                                                 let code_w = (ui.available_width() - 24.0)
                                                     .clamp(140.0, 340.0);
-                                                ui.add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut app.lan_modal.virtual_join_code_input,
+                                                let code_resp = ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut app
+                                                                .lan_modal
+                                                                .virtual_join_code_input,
+                                                        )
+                                                        .id_salt("lan_vjoin_code")
+                                                        .hint_text(app.i18n.tr(
+                                                            "Dán Mã Phòng thk1_...",
+                                                            "Paste thk1_... Room Code",
+                                                        ))
+                                                        .desired_width(code_w),
                                                     )
-                                                    .id_salt("lan_vjoin_code")
-                                                    .hint_text(app.i18n.tr(
-                                                        "Dán Mã Phòng thk1_...",
-                                                        "Paste thk1_... Room Code",
-                                                    ))
-                                                    .desired_width(code_w),
-                                                )
-                                                .labelled_by(code_lbl.id);
+                                                    .labelled_by(code_lbl.id);
+                                                if is_error && code_resp.changed() {
+                                                    app.lan_modal.virtual_client_status =
+                                                        VirtualPortClientStatus::Idle;
+                                                }
                                                 if !app.lan_modal.virtual_join_code_input.is_empty()
                                                     && secondary_icon_button(
                                                         ui,
@@ -1864,15 +1889,22 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                                     ))
                                                     .strong(),
                                                 );
-                                                ui.add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut app.lan_modal.virtual_join_port_input,
+                                                let join_port_resp = ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut app
+                                                                .lan_modal
+                                                                .virtual_join_port_input,
+                                                        )
+                                                        .id_salt("lan_vjoin_port")
+                                                        .hint_text(app.i18n.tr("Tự chọn", "Auto"))
+                                                        .desired_width(78.0),
                                                     )
-                                                    .id_salt("lan_vjoin_port")
-                                                    .hint_text(app.i18n.tr("Tự chọn", "Auto"))
-                                                    .desired_width(78.0),
-                                                )
-                                                .labelled_by(join_port_lbl.id);
+                                                    .labelled_by(join_port_lbl.id);
+                                                if is_error && join_port_resp.changed() {
+                                                    app.lan_modal.virtual_client_status =
+                                                        VirtualPortClientStatus::Idle;
+                                                }
                                                 crate::views::wrapped_checkbox(
                                                     ui,
                                                     &mut app.lan_modal.virtual_join_announce_lan,
@@ -1883,12 +1915,17 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                                 );
                                             });
                                             ui.add_space(4.0);
-                                            if primary_icon_button(
-                                                ui,
-                                                VectorIcon::Play,
-                                                app.i18n.tr("Vào Phòng Ngay", "Connect Room"),
-                                            )
-                                            .clicked()
+                                            let btn_icon = if is_error {
+                                                VectorIcon::Refresh
+                                            } else {
+                                                VectorIcon::Play
+                                            };
+                                            let btn_lbl = if is_error {
+                                                app.i18n.tr("Kết nối lại", "Reconnect")
+                                            } else {
+                                                app.i18n.tr("Vào Phòng Ngay", "Connect Room")
+                                            };
+                                            if primary_icon_button(ui, btn_icon, btn_lbl).clicked()
                                             {
                                                 ask_toggle_v_client = true;
                                             }
@@ -1912,28 +1949,23 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                             });
                                         }
                                         VirtualPortClientStatus::Running(info) => {
-                                            if let Some(ep) = render_virtual_client_active_ui(
+                                            if let Some(action) = render_virtual_client_active_ui(
                                                 ui, &app.i18n, info,
                                             ) {
-                                                copy_target = Some(ep);
+                                                match action {
+                                                    VirtualClientUiAction::CopyAddress(ep) => {
+                                                        copy_target = Some(ep);
+                                                    }
+                                                    VirtualClientUiAction::PlayNow(ep) => {
+                                                        launch_room_ep = Some(ep);
+                                                    }
+                                                }
                                             }
                                             ui.add_space(4.0);
                                             if danger_icon_button(
                                                 ui,
                                                 VectorIcon::Stop,
                                                 app.i18n.tr("Rời Phòng", "Leave Room"),
-                                            )
-                                            .clicked()
-                                            {
-                                                ask_toggle_v_client = true;
-                                            }
-                                        }
-                                        VirtualPortClientStatus::Error(err) => {
-                                            ui.label(RichText::new(err).color(ACCENT_RED));
-                                            if primary_icon_button(
-                                                ui,
-                                                VectorIcon::Refresh,
-                                                app.i18n.tr("Kết nối lại", "Reconnect"),
                                             )
                                             .clicked()
                                             {
@@ -1971,6 +2003,11 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                     }
                 });
         });
+    if let Some(ep) = launch_room_ep {
+        open = false;
+        app.click_sfx();
+        app.launch_selected_profile(Some(ep));
+    }
     app.show_lan_modal &= open;
 }
 

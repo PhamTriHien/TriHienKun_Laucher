@@ -36,8 +36,9 @@ pub use ping::{
 };
 pub use virtual_port::{
     decode_room_ticket, derive_permanent_room_code, encode_room_ticket,
-    generate_virtual_room_secret_key, parse_virtual_room_secret_key, start_virtual_port_client,
-    start_virtual_port_host, start_virtual_port_host_with_key, VirtualPortClientHandle,
+    generate_virtual_room_secret_key, normalize_room_code_input, parse_virtual_room_secret_key,
+    start_virtual_port_client, start_virtual_port_client_with_cancel, start_virtual_port_host,
+    start_virtual_port_host_with_cancel, start_virtual_port_host_with_key, VirtualPortClientHandle,
     VirtualPortClientInfo, VirtualPortClientStatus, VirtualPortHostHandle, VirtualPortHostInfo,
     VirtualPortHostStatus, VirtualRoomTicket, VIRTUAL_PORT_ALPN,
 };
@@ -64,22 +65,27 @@ mod tests {
         ));
         coordinator.stop_scan();
         assert!(!coordinator.is_scanning());
-        runtime.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                assert!(matches!(
-                    events.recv().await.unwrap(),
-                    LanTunnelEvent::ScannerStateChanged { active: false }
-                ));
-                assert!(matches!(
-                    events.recv().await.unwrap(),
-                    LanTunnelEvent::ScannerStateChanged { active: false }
-                ));
-            })
-            .await
-            .unwrap();
-        });
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            LanTunnelEvent::ScannerStateChanged { active: false }
+        ));
         coordinator.start_lan_scan(runtime.handle(), false).unwrap();
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            LanTunnelEvent::ScannerStateChanged { active: true }
+        ));
+        runtime.block_on(async {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        });
+        assert!(
+            events.try_recv().is_err(),
+            "stale stopped scan task must not emit active: false after restart"
+        );
         coordinator.stop_scan();
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            LanTunnelEvent::ScannerStateChanged { active: false }
+        ));
         assert!(matches!(coordinator.tunnel_status(), TunnelStatus::Idle));
     }
 
