@@ -41,6 +41,7 @@ struct HostJniCache {
     on_set_keep_alive: jmethodID,
     on_launch_game: jmethodID,
     on_stop_game: jmethodID,
+    on_set_game_surface_front: jmethodID,
     on_refresh_host_state: jmethodID,
     on_install_apk: jmethodID,
 }
@@ -137,7 +138,7 @@ pub(crate) unsafe fn init_host(
                 env,
                 activity_cls,
                 c"onBridgeReadClipboard",
-                c"(Ljava/lang/String;)V",
+                c"(Ljava/lang/String;Ljava/lang/String;)V",
             )?,
             on_pick_document: get_method_id(
                 env,
@@ -164,6 +165,12 @@ pub(crate) unsafe fn init_host(
                 c"(Ljava/lang/String;Ljava/lang/String;II)V",
             )?,
             on_stop_game: get_method_id(env, activity_cls, c"onBridgeStopGame", c"()V")?,
+            on_set_game_surface_front: get_method_id(
+                env,
+                activity_cls,
+                c"onBridgeSetGameSurfaceFront",
+                c"(Z)V",
+            )?,
             on_refresh_host_state: get_method_id(
                 env,
                 activity_cls,
@@ -618,6 +625,14 @@ unsafe fn dispatch_bridge_command(env: *mut JNIEnv, cache: &HostJniCache, cmd: B
         "stop_mobile_game" => {
             let _ = call_void_method(env, cache.activity_ref, cache.on_stop_game, &[]);
         }
+        "set_game_surface_front" => {
+            let _ = call_void_method(
+                env,
+                cache.activity_ref,
+                cache.on_set_game_surface_front,
+                &[jval_bool(cmd.enabled)],
+            );
+        }
         "install_apk" => {
             let apk = cmd.apk_path.trim();
             if !apk.is_empty() {
@@ -627,7 +642,18 @@ unsafe fn dispatch_bridge_command(env: *mut JNIEnv, cache: &HostJniCache, cmd: B
         "read_clipboard" => {
             let target = cmd.target.trim();
             if !target.is_empty() {
-                call_single_string_method(env, cache.activity_ref, cache.on_read_clipboard, target);
+                let j_target = new_jni_string(env, target);
+                let j_req_id = new_jni_string(env, cmd.request_id.trim());
+                if !j_target.is_null() && !j_req_id.is_null() {
+                    let _ = call_void_method(
+                        env,
+                        cache.activity_ref,
+                        cache.on_read_clipboard,
+                        &[jval_obj(j_target), jval_obj(j_req_id)],
+                    );
+                }
+                delete_local_ref(env, j_target);
+                delete_local_ref(env, j_req_id);
             }
         }
         _ => {}

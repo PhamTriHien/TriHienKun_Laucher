@@ -203,6 +203,12 @@ impl InstanceSupervisor {
                     req.profile.name, req.account.username
                 )));
             }
+            #[cfg(target_os = "android")]
+            if !guard.is_empty() {
+                return Err(ThkError::Process(
+                    "Trên Android chỉ chạy được một phiên Minecraft cùng lúc — hãy dừng game hiện tại trước khi mở Profile khác.".into(),
+                ));
+            }
             guard.insert(
                 key.clone(),
                 RunningInstanceEntry {
@@ -957,10 +963,7 @@ pub(crate) fn build_full_jvm_and_game_args(
             args.push("--quickPlayMultiplayer".into());
             args.push(addr.to_string());
         } else {
-            let (host, port) = match addr.rsplit_once(':') {
-                Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => (h, p),
-                _ => (addr, "25565"),
-            };
+            let (host, port) = split_legacy_server_addr(addr);
             args.push("--server".into());
             args.push(host.to_string());
             args.push("--port".into());
@@ -971,14 +974,90 @@ pub(crate) fn build_full_jvm_and_game_args(
     args
 }
 
-fn supports_quick_play(vj: &VanillaVersionJson) -> bool {
+pub(crate) fn split_legacy_server_addr(addr: &str) -> (&str, &str) {
+    let trimmed = addr.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            if let Some(port) = after.strip_prefix(':') {
+                if !port.is_empty() && port.parse::<u16>().is_ok() {
+                    return (host, port);
+                }
+            }
+            return (host, "25565");
+        }
+    }
+    let colon_count = trimmed.bytes().filter(|&b| b == b':').count();
+    if colon_count > 1 {
+        return (trimmed, "25565");
+    }
+    if let Some((host, port)) = trimmed.rsplit_once(':') {
+        if port.is_empty() {
+            return (host, "25565");
+        }
+        if port.parse::<u16>().is_ok() {
+            return (host, port);
+        }
+    }
+    (trimmed, "25565")
+}
+
+fn json_value_declares_quick_play_multiplayer(val: &Value) -> bool {
+    match val {
+        Value::String(s) => s == "--quickPlayMultiplayer" || s.contains("${quickPlayMultiplayer}"),
+        Value::Array(items) => items.iter().any(json_value_declares_quick_play_multiplayer),
+        Value::Object(map) => {
+            if map
+                .get("features")
+                .and_then(Value::as_object)
+                .is_some_and(|f| f.contains_key("is_quick_play_multiplayer"))
+            {
+                return true;
+            }
+            map.values().any(json_value_declares_quick_play_multiplayer)
+        }
+        _ => false,
+    }
+}
+
+fn parse_weekly_snapshot_year_week(id: &str) -> Option<(u32, u32)> {
+    let bytes = id.as_bytes();
+    if bytes.len() < 5 {
+        return None;
+    }
+    let w_pos = id.find(['w', 'W'])?;
+    if w_pos != 2 {
+        return None;
+    }
+    let year = id[..2].parse::<u32>().ok()?;
+    let rest = &id[3..];
+    let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len == 0 {
+        return None;
+    }
+    let week = rest[..digit_len].parse::<u32>().ok()?;
+    Some((year, week))
+}
+
+pub(crate) fn supports_quick_play(vj: &VanillaVersionJson) -> bool {
+    if let Some(ref arguments) = vj.arguments {
+        if arguments
+            .game
+            .iter()
+            .any(json_value_declares_quick_play_multiplayer)
+        {
+            return true;
+        }
+    }
+    if let Some((year, week)) = parse_weekly_snapshot_year_week(vj.id.trim()) {
+        return year >= 24 || (year == 23 && week >= 14);
+    }
     let parts: Vec<u32> = vj
         .id
         .split(['.', '-'])
         .filter_map(|s| s.parse::<u32>().ok())
         .collect();
     match parts.as_slice() {
-        [first, ..] if *first >= 25 => true,
+        [first, ..] if (25..100).contains(first) => true,
         [1, minor, ..] => *minor >= 20,
         _ => false,
     }

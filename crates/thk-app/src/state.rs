@@ -1026,6 +1026,8 @@ pub struct ServersViewState {
     pub editing_file_rel: Option<String>,
     pub editing_file_text: String,
     pub properties_map: BTreeMap<String, String>,
+    pub saved_properties_map: BTreeMap<String, String>,
+    pub confirm_regen_room_server_id: Option<String>,
     pub properties_filter: String,
     pub new_prop_key: String,
     pub new_prop_val: String,
@@ -1090,6 +1092,8 @@ impl Default for ServersViewState {
             editing_file_rel: None,
             editing_file_text: String::new(),
             properties_map: BTreeMap::new(),
+            saved_properties_map: BTreeMap::new(),
+            confirm_regen_room_server_id: None,
             properties_filter: String::new(),
             new_prop_key: String::new(),
             new_prop_val: String::new(),
@@ -1208,6 +1212,7 @@ pub struct LanModalState {
     pub virtual_join_code_input: String,
     pub virtual_join_port_input: String,
     pub virtual_join_announce_lan: bool,
+    pub last_quick_play_room_endpoint: Option<String>,
 }
 
 impl Default for LanModalState {
@@ -1227,6 +1232,7 @@ impl Default for LanModalState {
             virtual_join_code_input: String::new(),
             virtual_join_port_input: String::new(),
             virtual_join_announce_lan: true,
+            last_quick_play_room_endpoint: None,
         }
     }
 }
@@ -1430,8 +1436,12 @@ pub struct LauncherAppState {
     pub mobile_game: crate::views::mobile_game::MobileGameUiState,
     pub android_permissions: thk_core::AndroidPermissionStatus,
     pub last_android_poll: Instant,
+    pub has_system_tray: bool,
+    pub android_keep_alive_user_stopped: bool,
     #[cfg(target_os = "android")]
-    pub pending_clipboard_paste_until: Option<Instant>,
+    pub pending_clipboard_paste: Option<(String, Instant)>,
+    #[cfg(target_os = "android")]
+    pub clipboard_paste_seq: u64,
 }
 
 impl LauncherAppState {
@@ -1654,9 +1664,19 @@ impl LauncherAppState {
             mobile_game: crate::views::mobile_game::MobileGameUiState::default(),
             android_permissions: thk_core::read_android_permission_status(),
             last_android_poll: Instant::now(),
+            has_system_tray: false,
+            android_keep_alive_user_stopped: false,
             #[cfg(target_os = "android")]
-            pending_clipboard_paste_until: None,
+            pending_clipboard_paste: None,
+            #[cfg(target_os = "android")]
+            clipboard_paste_seq: 0,
         };
+
+        #[cfg(target_os = "android")]
+        {
+            // Discard any stale clipboard event left behind by a prior crashed session.
+            let _ = thk_core::poll_android_clipboard_read_event();
+        }
 
         app.server_supervisor.set_prefer_optimal_java(
             app.settings.java_runtime_mode == JavaRuntimeMode::OptimalGraalVm,
@@ -2027,6 +2047,77 @@ impl LauncherAppState {
         }
     }
 
+    pub fn has_active_online_room(&self) -> bool {
+        let host_active = matches!(
+            self.lan_modal.virtual_host_status,
+            VirtualPortHostStatus::Starting { .. } | VirtualPortHostStatus::Running(_)
+        );
+        let client_active = matches!(
+            self.lan_modal.virtual_client_status,
+            VirtualPortClientStatus::Connecting { .. } | VirtualPortClientStatus::Running(_)
+        );
+        let server_room_active = self.servers.server_virtual_hosts.values().any(|v| {
+            matches!(
+                v,
+                VirtualPortHostStatus::Starting { .. } | VirtualPortHostStatus::Running(_)
+            )
+        });
+        host_active || client_active || server_room_active
+    }
+
+    pub fn active_online_room_badge_text(&self) -> Option<String> {
+        let mut streams = 0usize;
+        let mut host_on = false;
+        let mut client_on = false;
+        let mut srv_rooms = 0usize;
+
+        match &self.lan_modal.virtual_host_status {
+            VirtualPortHostStatus::Starting { .. } => host_on = true,
+            VirtualPortHostStatus::Running(info) => {
+                host_on = true;
+                streams += info.active_streams;
+            }
+            _ => {}
+        }
+        match &self.lan_modal.virtual_client_status {
+            VirtualPortClientStatus::Connecting { .. } => client_on = true,
+            VirtualPortClientStatus::Running(info) => {
+                client_on = true;
+                streams += info.active_streams;
+            }
+            _ => {}
+        }
+        for st in self.servers.server_virtual_hosts.values() {
+            match st {
+                VirtualPortHostStatus::Starting { .. } => srv_rooms += 1,
+                VirtualPortHostStatus::Running(info) => {
+                    srv_rooms += 1;
+                    streams += info.active_streams;
+                }
+                _ => {}
+            }
+        }
+        if !host_on && !client_on && srv_rooms == 0 {
+            return None;
+        }
+        let base = if host_on && client_on {
+            self.i18n
+                .tr("Phòng Online (Mở & Vào)", "Online Room (Host & Join)")
+        } else if client_on {
+            self.i18n
+                .tr("Đang vào Phòng Online", "Online Room Connected")
+        } else if host_on {
+            self.i18n.tr("Đang mở Phòng Online", "Hosting Online Room")
+        } else {
+            self.i18n.tr("Phòng Server Online", "Server Online Room")
+        };
+        if streams > 0 {
+            Some(format!("{base} ({streams})"))
+        } else {
+            Some(base.to_string())
+        }
+    }
+
     pub fn sync_android_keep_alive_service(&self) {
         if !cfg!(target_os = "android") {
             return;
@@ -2038,19 +2129,9 @@ impl LauncherAppState {
                 ServerRuntimeState::Starting | ServerRuntimeState::Online
             )
         });
-        let lan_active = matches!(
-            self.lan_modal.virtual_host_status,
-            VirtualPortHostStatus::Starting { .. } | VirtualPortHostStatus::Running(_)
-        ) || matches!(
-            self.lan_modal.virtual_client_status,
-            VirtualPortClientStatus::Connecting { .. } | VirtualPortClientStatus::Running(_)
-        ) || self.servers.server_virtual_hosts.values().any(|v| {
-            matches!(
-                v,
-                VirtualPortHostStatus::Starting { .. } | VirtualPortHostStatus::Running(_)
-            )
-        });
-        let enabled = self.settings.mobile_keep_alive || game_active || server_active || lan_active;
+        let lan_active = self.has_active_online_room() || self.lan_modal.scanner_active;
+        let enabled = !self.android_keep_alive_user_stopped
+            && (self.settings.mobile_keep_alive || game_active || server_active || lan_active);
         let status_label = if game_active {
             self.i18n.tr(
                 "Đang chơi Minecraft • Giữ kết nối mạng nền",
@@ -4913,7 +4994,7 @@ impl LauncherAppState {
         });
     }
 
-    pub fn launch_selected_profile(&mut self, quick_play_server: Option<String>) {
+    pub fn launch_selected_profile(&mut self, quick_play_server: Option<String>) -> bool {
         let Some(profile) = self.selected_profile().cloned() else {
             let msg = self
                 .i18n
@@ -4923,7 +5004,7 @@ impl LauncherAppState {
                 )
                 .to_string();
             self.push_toast(ToastKind::Error, msg);
-            return;
+            return false;
         };
         let Some(account) = self.selected_account().cloned() else {
             self.section = ActiveSection::Accounts;
@@ -4935,7 +5016,7 @@ impl LauncherAppState {
                 )
                 .to_string();
             self.push_toast(ToastKind::Info, msg);
-            return;
+            return false;
         };
 
         let should_prelaunch_sync = self
@@ -4958,10 +5039,10 @@ impl LauncherAppState {
                     )
                     .to_string();
                 self.push_toast(ToastKind::Info, msg);
-                return;
+                return false;
             }
             self.start_mod_sync_client_for(&profile.id.clone(), Some(quick_play_server));
-            return;
+            return true;
         }
 
         if self
@@ -4977,13 +5058,13 @@ impl LauncherAppState {
                     )
                     .to_string();
                 self.push_toast(ToastKind::Info, msg);
-                return;
+                return false;
             }
             self.start_git_pack_sync_for_profile_inner(profile.id.clone(), Some(quick_play_server));
-            return;
+            return true;
         }
 
-        self.launch_profile_now(profile, account, quick_play_server);
+        self.launch_profile_now(profile, account, quick_play_server)
     }
 
     pub fn launch_profile_now(
@@ -4991,7 +5072,7 @@ impl LauncherAppState {
         profile: GameProfile,
         account: Account,
         quick_play_server: Option<String>,
-    ) {
+    ) -> bool {
         let custom_cid = {
             let trimmed = self.accounts.custom_client_id.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -5022,6 +5103,7 @@ impl LauncherAppState {
             },
         ) {
             Ok(_) => {
+                self.android_keep_alive_user_stopped = false;
                 self.audio
                     .play_sfx(self.settings.sfx_enabled, SoundEffect::Launch);
                 if cfg!(target_os = "android") {
@@ -5039,9 +5121,26 @@ impl LauncherAppState {
                         },
                     );
                 }
+                true
             }
-            Err(e) => self.push_toast(ToastKind::Error, e.to_string()),
+            Err(e) => {
+                self.push_toast(ToastKind::Error, e.to_string());
+                false
+            }
         }
+    }
+
+    fn is_stale_quick_play_room_endpoint(&self, qp: &Option<String>) -> bool {
+        let Some(ref ep) = qp else {
+            return false;
+        };
+        if self.lan_modal.last_quick_play_room_endpoint.as_deref() != Some(ep.as_str()) {
+            return false;
+        }
+        !matches!(
+            self.lan_modal.virtual_client_status,
+            VirtualPortClientStatus::Running(ref info) if info.local_endpoint == *ep
+        )
     }
 
     pub fn add_bookmark(&mut self) {
@@ -7111,6 +7210,7 @@ impl LauncherAppState {
         let Some(srv) = self.selected_server().cloned() else {
             self.servers.dir_entries.clear();
             self.servers.properties_map.clear();
+            self.servers.saved_properties_map.clear();
             self.servers.whitelist.clear();
             self.servers.banlist.clear();
             self.servers.ops_list.clear();
@@ -7124,6 +7224,7 @@ impl LauncherAppState {
         self.servers.dir_entries =
             list_server_dir(&srv.server_dir, &self.servers.current_rel_dir).unwrap_or_default();
         self.servers.properties_map = read_server_properties(&srv.server_dir).unwrap_or_default();
+        self.servers.saved_properties_map = self.servers.properties_map.clone();
         self.servers.whitelist = read_whitelist(&srv.server_dir).unwrap_or_default();
         self.servers.banlist = read_banned_players(&srv.server_dir).unwrap_or_default();
         self.servers.ops_list = read_ops(&srv.server_dir).unwrap_or_default();
@@ -7275,6 +7376,15 @@ impl LauncherAppState {
         let body = self.servers.editing_file_text.clone();
         match write_server_text_file(&srv_dir, &rel, &body) {
             Ok(()) => {
+                if rel
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("server.properties"))
+                {
+                    let reloaded = read_server_properties(&srv_dir).unwrap_or_default();
+                    self.servers.properties_map = reloaded.clone();
+                    self.servers.saved_properties_map = reloaded;
+                }
                 let msg = if self.settings.language == Language::Vi {
                     format!("Đã lưu tệp '{rel}'.")
                 } else {
@@ -7495,6 +7605,7 @@ impl LauncherAppState {
         }
         match write_server_properties_patch(&srv.server_dir, &self.servers.properties_map) {
             Ok(()) => {
+                self.servers.saved_properties_map = self.servers.properties_map.clone();
                 let msg = self
                     .i18n
                     .tr("Đã lưu server.properties!", "Saved server.properties!")
@@ -7800,6 +7911,7 @@ impl LauncherAppState {
         };
         match write_server_properties_patch(&srv.server_dir, &self.servers.properties_map) {
             Ok(()) => {
+                self.servers.saved_properties_map = self.servers.properties_map.clone();
                 if self.server_supervisor.runtime_state(&srv.id) == ServerRuntimeState::Online {
                     if let Some(wl) = self.servers.properties_map.get("white-list") {
                         if wl.trim().eq_ignore_ascii_case("true") {
@@ -8288,12 +8400,20 @@ impl LauncherAppState {
             return;
         }
 
-        let local_port = resolve_effective_server_port(&srv);
-        let bind_ip = resolve_effective_server_bind_ip(&srv);
+        let (bind_ip, local_port) = self
+            .server_supervisor
+            .running_server_endpoint(&srv.id)
+            .unwrap_or_else(|| {
+                (
+                    resolve_effective_server_bind_ip(&srv),
+                    resolve_effective_server_port(&srv),
+                )
+            });
         let motd = if self.servers.selected_server_id.as_deref() == Some(server_id) {
             self.servers
-                .properties_map
+                .saved_properties_map
                 .get("motd")
+                .or_else(|| self.servers.properties_map.get("motd"))
                 .cloned()
                 .filter(|s| !s.trim().is_empty())
         } else {
@@ -8305,45 +8425,28 @@ impl LauncherAppState {
         .unwrap_or_else(|| srv.name.clone());
         let cfg = self.ensure_server_virtual_room_config(&srv.id);
 
+        self.android_keep_alive_user_stopped = false;
+        let session = self
+            .server_supervisor
+            .begin_server_virtual_host_session(&srv.id);
         self.servers.server_virtual_hosts.insert(
             srv.id.clone(),
             VirtualPortHostStatus::Starting { local_port },
         );
         self.sync_android_keep_alive_service();
         let sup = self.server_supervisor.clone();
-        let lang = self.settings.language;
-        let tx = self.ui_tx.clone();
-        let ctx = self.egui_ctx.clone();
         let secret_key_b64 = cfg.secret_key_b64;
         self.rt.spawn(async move {
-            if let Err(e) = sup
-                .start_server_virtual_host(
+            let _ = sup
+                .start_server_virtual_host_with_session(
                     &srv.id,
+                    session,
                     local_port,
                     motd,
                     Some(secret_key_b64.as_str()),
                     bind_ip,
                 )
-                .await
-            {
-                if !matches!(e, thk_core::ThkError::Cancelled) {
-                    let err_msg = e.to_string();
-                    let _ = tx.send(AppAsyncEvent::Server(
-                        ServerSupervisorEvent::VirtualHostChanged {
-                            server_id: srv.id,
-                            status: VirtualPortHostStatus::Error(err_msg.clone()),
-                        },
-                    ));
-                    let _ = tx.send(AppAsyncEvent::Toast {
-                        kind: ToastKind::Error,
-                        text: format!(
-                            "{}: {err_msg}",
-                            tr_lang(lang, "Không thể tạo Mã Phòng", "Failed to create Room Code")
-                        ),
-                    });
-                    ctx.request_repaint();
-                }
-            }
+                .await;
         });
     }
 
@@ -9348,36 +9451,24 @@ impl LauncherAppState {
             .map(|w| w.motd.clone())
             .unwrap_or_else(|| "Minecraft LAN World".to_string());
 
+        self.android_keep_alive_user_stopped = false;
+        let session = self.lan_coordinator.begin_virtual_host_session();
         self.lan_modal.virtual_host_status = VirtualPortHostStatus::Starting { local_port };
         self.sync_android_keep_alive_service();
         let coord = self.lan_coordinator.clone();
-        let lang = self.settings.language;
-        let tx = self.ui_tx.clone();
-        let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
-            if let Err(e) = coord.start_virtual_host(local_port, motd).await {
-                if !matches!(e, thk_core::ThkError::Cancelled) {
-                    let err_msg = e.to_string();
-                    let _ = tx.send(AppAsyncEvent::Lan(
-                        LanTunnelEvent::VirtualHostStatusChanged(VirtualPortHostStatus::Error(
-                            err_msg.clone(),
-                        )),
-                    ));
-                    let _ = tx.send(AppAsyncEvent::Toast {
-                        kind: ToastKind::Error,
-                        text: format!(
-                            "{}: {err_msg}",
-                            tr_lang(lang, "Không thể tạo Mã Phòng", "Failed to create Room Code")
-                        ),
-                    });
-                    ctx.request_repaint();
-                }
-            }
+            let _ = coord
+                .start_virtual_host_with_session(session, local_port, motd)
+                .await;
         });
     }
 
     pub fn clear_lan_join_room_code(&mut self) {
         self.lan_modal.virtual_join_code_input.clear();
+        #[cfg(target_os = "android")]
+        {
+            self.pending_clipboard_paste = None;
+        }
         if matches!(
             self.lan_modal.virtual_client_status,
             VirtualPortClientStatus::Error(_)
@@ -9389,9 +9480,12 @@ impl LauncherAppState {
 
     #[cfg(target_os = "android")]
     pub fn request_paste_lan_join_room_code(&mut self) {
-        match crate::dialogs::request_android_clipboard_read("lan_join_code") {
+        self.clipboard_paste_seq = self.clipboard_paste_seq.saturating_add(1);
+        let req_id = format!("clip-{}", self.clipboard_paste_seq);
+        match crate::dialogs::request_android_clipboard_read("lan_join_code", &req_id) {
             Ok(()) => {
-                self.pending_clipboard_paste_until = Some(Instant::now() + Duration::from_secs(3));
+                self.pending_clipboard_paste =
+                    Some((req_id, Instant::now() + Duration::from_secs(3)));
                 self.egui_ctx
                     .request_repaint_after(Duration::from_millis(80));
             }
@@ -9406,7 +9500,21 @@ impl LauncherAppState {
         }
     }
 
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(not(target_os = "android"))]
+    pub fn paste_lan_join_room_code_from_desktop(&mut self) {
+        match crate::dialogs::read_desktop_clipboard_text() {
+            Ok(text) => self.apply_pasted_lan_join_room_code(&text),
+            Err(err) => {
+                let msg = if self.settings.language == Language::Vi {
+                    format!("Không thể đọc khay nhớ tạm: {err}")
+                } else {
+                    format!("Failed to read clipboard: {err}")
+                };
+                self.push_toast(ToastKind::Error, msg);
+            }
+        }
+    }
+
     pub fn apply_pasted_lan_join_room_code(&mut self, raw: &str) {
         let normalized = normalize_room_code_input(raw);
         if normalized.is_empty() {
@@ -9492,48 +9600,39 @@ impl LauncherAppState {
         let announce_on_lan = self.lan_modal.virtual_join_announce_lan;
         self.lan_modal.virtual_join_code_input = room_code.clone();
         let _ = self.db.set_kv("lan_last_join_room_code", Some(&room_code));
+        self.android_keep_alive_user_stopped = false;
+        let session = self.lan_coordinator.begin_virtual_client_session();
         self.lan_modal.virtual_client_status =
             VirtualPortClientStatus::Connecting { preferred_port };
         self.sync_android_keep_alive_service();
 
         let coord = self.lan_coordinator.clone();
-        let lang = self.settings.language;
-        let tx = self.ui_tx.clone();
-        let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
-            if let Err(e) = coord
-                .start_virtual_client(&room_code, preferred_port, announce_on_lan)
-                .await
-            {
-                if !matches!(e, thk_core::ThkError::Cancelled) {
-                    let err_msg = e.to_string();
-                    let _ = tx.send(AppAsyncEvent::Lan(
-                        LanTunnelEvent::VirtualClientStatusChanged(VirtualPortClientStatus::Error(
-                            err_msg.clone(),
-                        )),
-                    ));
-                    let _ = tx.send(AppAsyncEvent::Toast {
-                        kind: ToastKind::Error,
-                        text: format!(
-                            "{}: {err_msg}",
-                            tr_lang(lang, "Không thể vào phòng", "Failed to join room")
-                        ),
-                    });
-                    ctx.request_repaint();
-                }
-            }
+            let _ = coord
+                .start_virtual_client_with_session(
+                    session,
+                    &room_code,
+                    preferred_port,
+                    announce_on_lan,
+                )
+                .await;
         });
     }
 
     pub fn toggle_lan_scanner(&mut self) {
         if self.lan_coordinator.is_scanning() {
             self.lan_coordinator.stop_scan();
+            self.lan_modal.scanner_active = false;
         } else {
             self.sync_lan_auto_host_template();
             if let Err(e) = self.lan_coordinator.start_lan_scan(&self.rt, false) {
                 self.push_toast(ToastKind::Error, e.to_string());
+                return;
             }
+            self.android_keep_alive_user_stopped = false;
+            self.lan_modal.scanner_active = true;
         }
+        self.sync_android_keep_alive_service();
     }
 
     pub fn auto_fix_crash_mod(&mut self, profile_id: &str, mod_id: &str) {
@@ -9847,6 +9946,8 @@ impl LauncherAppState {
         });
         self.instance_supervisor.running_keys().is_empty()
             && !any_server_running
+            && !self.has_active_online_room()
+            && !self.lan_modal.scanner_active
             && self.active_tasks.is_empty()
             && !self.mod_sync.is_transferring()
             && !self.git_pack_modal.as_ref().is_some_and(|m| m.installing)
@@ -10637,24 +10738,63 @@ impl LauncherAppState {
                     format_android_apk_install_toast(&install_ev, self.settings.language);
                 self.push_toast(kind, msg);
             }
+            #[cfg(target_os = "android")]
+            if thk_core::poll_android_keep_alive_stopped() {
+                self.android_keep_alive_user_stopped = true;
+                if self.has_active_online_room()
+                    || !self.instance_supervisor.running_keys().is_empty()
+                {
+                    let msg = self
+                        .i18n
+                        .tr(
+                            "Đã tắt chạy ngầm giữ mạng từ thanh thông báo — phòng Online có thể bị ngắt khi khóa màn hình.",
+                            "Background keep-alive stopped from notification — active Online Room may disconnect if screen locks.",
+                        )
+                        .to_string();
+                    self.push_toast(ToastKind::Info, msg);
+                }
+            }
         }
 
         #[cfg(target_os = "android")]
-        if self.pending_clipboard_paste_until.is_some()
-            || now.duration_since(self.last_android_poll) == Duration::ZERO
-        {
+        if let Some((expected_req_id, deadline)) = self.pending_clipboard_paste.clone() {
             if let Some(clip_ev) = thk_core::poll_android_clipboard_read_event() {
-                if clip_ev.target == "lan_join_code" {
-                    self.pending_clipboard_paste_until = None;
-                    self.apply_pasted_lan_join_room_code(&clip_ev.text);
+                if clip_ev.target == "lan_join_code" && clip_ev.request_id == expected_req_id {
+                    self.pending_clipboard_paste = None;
+                    let can_apply = self.show_lan_modal
+                        && !matches!(
+                            self.lan_modal.virtual_client_status,
+                            VirtualPortClientStatus::Connecting { .. }
+                                | VirtualPortClientStatus::Running(_)
+                        );
+                    if can_apply {
+                        if clip_ev.focus_unavailable {
+                            let msg = self
+                                .i18n
+                                .tr(
+                                    "Ứng dụng vừa chuyển cửa sổ nên chưa đọc được khay nhớ tạm — hãy bấm Dán lại.",
+                                    "Window focus was not ready to read clipboard — tap Paste again.",
+                                )
+                                .to_string();
+                            self.push_toast(ToastKind::Info, msg);
+                        } else {
+                            self.apply_pasted_lan_join_room_code(&clip_ev.text);
+                        }
+                    }
                 }
-            } else if let Some(deadline) = self.pending_clipboard_paste_until {
-                if now < deadline {
-                    self.egui_ctx
-                        .request_repaint_after(Duration::from_millis(80));
-                } else {
-                    self.pending_clipboard_paste_until = None;
-                }
+            } else if now < deadline {
+                self.egui_ctx
+                    .request_repaint_after(Duration::from_millis(80));
+            } else {
+                self.pending_clipboard_paste = None;
+                let msg = self
+                    .i18n
+                    .tr(
+                        "Không nhận được phản hồi từ khay nhớ tạm, hãy thử bấm Dán lại.",
+                        "Clipboard did not respond in time, please tap Paste again.",
+                    )
+                    .to_string();
+                self.push_toast(ToastKind::Info, msg);
             }
         }
 
@@ -11323,7 +11463,16 @@ impl LauncherAppState {
                                 }
 
                                 if let Some(qp) = prelaunch_server {
-                                    if let (Some(prof), Some(acct)) = (
+                                    if self.is_stale_quick_play_room_endpoint(&qp) {
+                                        let msg = self
+                                            .i18n
+                                            .tr(
+                                                "Phòng Online đã ngắt kết nối trong lúc đồng bộ Git Modpack — hãy kết nối lại phòng trước khi vào game.",
+                                                "Online Room disconnected during Git Modpack sync — reconnect before launching.",
+                                            )
+                                            .to_string();
+                                        self.push_toast(ToastKind::Error, msg);
+                                    } else if let (Some(prof), Some(acct)) = (
                                         self.home
                                             .profiles
                                             .iter()
@@ -12169,7 +12318,25 @@ impl LauncherAppState {
                                 }
 
                                 if let Some(qp) = prelaunch_server {
-                                    if let (Some(prof), Some(acct)) = (
+                                    if self.is_stale_quick_play_room_endpoint(&qp) {
+                                        let msg = self
+                                            .i18n
+                                            .tr(
+                                                "Phòng Online đã ngắt kết nối trong lúc đồng bộ mod — hãy kết nối lại phòng trước khi vào game.",
+                                                "Online Room disconnected during mod sync — reconnect before launching.",
+                                            )
+                                            .to_string();
+                                        self.push_toast(ToastKind::Error, msg);
+                                    } else if self
+                                        .load_profile_git_binding(&profile_id)
+                                        .is_some_and(|b| b.auto_sync_before_launch)
+                                        && self.git_pack_syncing_id.is_none()
+                                    {
+                                        self.start_git_pack_sync_for_profile_inner(
+                                            profile_id.clone(),
+                                            Some(qp),
+                                        );
+                                    } else if let (Some(prof), Some(acct)) = (
                                         self.home
                                             .profiles
                                             .iter()
@@ -12459,6 +12626,18 @@ impl LauncherAppState {
                 if state == ServerRuntimeState::Online
                     && prev_state != Some(ServerRuntimeState::Online)
                 {
+                    if self.servers.selected_server_id.as_deref() == Some(server_id.as_str()) {
+                        if let Some(srv) = self.selected_server().cloned() {
+                            let fresh_props =
+                                read_server_properties(&srv.server_dir).unwrap_or_default();
+                            if !fresh_props.is_empty() {
+                                self.servers.saved_properties_map = fresh_props.clone();
+                                if self.servers.properties_map.is_empty() {
+                                    self.servers.properties_map = fresh_props;
+                                }
+                            }
+                        }
+                    }
                     let cfg = self.ensure_server_virtual_room_config(&server_id);
                     if cfg.auto_open_on_start {
                         self.start_server_virtual_host_by_id(&server_id);
@@ -12493,10 +12672,12 @@ impl LauncherAppState {
             ServerSupervisorEvent::TunnelChanged { .. }
             | ServerSupervisorEvent::DirectHostChanged { .. } => {}
             ServerSupervisorEvent::VirtualHostChanged { server_id, status } => {
-                let was_running = matches!(
-                    self.servers.server_virtual_hosts.get(&server_id),
-                    Some(VirtualPortHostStatus::Running(_))
-                );
+                let prev = self.servers.server_virtual_hosts.get(&server_id).cloned();
+                let was_running = matches!(prev, Some(VirtualPortHostStatus::Running(_)));
+                let prev_err = match prev {
+                    Some(VirtualPortHostStatus::Error(ref e)) => Some(e.as_str()),
+                    _ => None,
+                };
                 if !was_running && matches!(status, VirtualPortHostStatus::Running(_)) {
                     let msg = self
                         .i18n
@@ -12506,6 +12687,14 @@ impl LauncherAppState {
                         )
                         .to_string();
                     self.push_toast(ToastKind::Success, msg);
+                } else if let VirtualPortHostStatus::Error(ref err_msg) = status {
+                    if prev_err != Some(err_msg.as_str()) {
+                        let msg = format!(
+                            "{}: {err_msg}",
+                            self.i18n.tr("Lỗi Phòng Online", "Online Room Error")
+                        );
+                        self.push_toast(ToastKind::Error, msg);
+                    }
                 }
                 self.servers.server_virtual_hosts.insert(server_id, status);
                 self.sync_android_keep_alive_service();
@@ -12528,9 +12717,16 @@ impl LauncherAppState {
         match ev {
             LanTunnelEvent::ScannerStateChanged { active } => {
                 self.lan_modal.scanner_active = active;
+                self.sync_android_keep_alive_service();
             }
             LanTunnelEvent::LocalWorldDetected(ann) => {
-                self.lan_modal.manual_port_input = ann.port.to_string();
+                let host_busy = matches!(
+                    self.lan_modal.virtual_host_status,
+                    VirtualPortHostStatus::Starting { .. } | VirtualPortHostStatus::Running(_)
+                );
+                if !host_busy {
+                    self.lan_modal.manual_port_input = ann.port.to_string();
+                }
                 let msg = if self.settings.language == Language::Vi {
                     format!(
                         "Phát hiện thế giới LAN '{}' trên cổng {}!",
@@ -12555,6 +12751,10 @@ impl LauncherAppState {
                     self.lan_modal.virtual_host_status,
                     VirtualPortHostStatus::Running(_)
                 );
+                let prev_err = match self.lan_modal.virtual_host_status {
+                    VirtualPortHostStatus::Error(ref e) => Some(e.clone()),
+                    _ => None,
+                };
                 if !was_running && matches!(st, VirtualPortHostStatus::Running(_)) {
                     let msg = self
                         .i18n
@@ -12564,6 +12764,15 @@ impl LauncherAppState {
                         )
                         .to_string();
                     self.push_toast(ToastKind::Success, msg);
+                } else if let VirtualPortHostStatus::Error(ref err_msg) = st {
+                    if prev_err.as_deref() != Some(err_msg.as_str()) {
+                        let msg = format!(
+                            "{}: {err_msg}",
+                            self.i18n
+                                .tr("Không thể tạo Mã Phòng", "Failed to create Room Code")
+                        );
+                        self.push_toast(ToastKind::Error, msg);
+                    }
                 }
                 self.lan_modal.virtual_host_status = st;
                 self.sync_android_keep_alive_service();
@@ -12573,6 +12782,10 @@ impl LauncherAppState {
                     self.lan_modal.virtual_client_status,
                     VirtualPortClientStatus::Running(_)
                 );
+                let prev_err = match self.lan_modal.virtual_client_status {
+                    VirtualPortClientStatus::Error(ref e) => Some(e.clone()),
+                    _ => None,
+                };
                 if !was_running {
                     if let VirtualPortClientStatus::Running(ref info) = st {
                         let msg = if self.settings.language == Language::Vi {
@@ -12581,6 +12794,16 @@ impl LauncherAppState {
                             format!("Room connected at {}", info.local_endpoint)
                         };
                         self.push_toast(ToastKind::Success, msg);
+                    }
+                }
+                if let VirtualPortClientStatus::Error(ref err_msg) = st {
+                    if prev_err.as_deref() != Some(err_msg.as_str()) {
+                        let prefix = if was_running {
+                            self.i18n.tr("Phòng Online", "Online Room")
+                        } else {
+                            self.i18n.tr("Không thể vào phòng", "Failed to join room")
+                        };
+                        self.push_toast(ToastKind::Error, format!("{prefix}: {err_msg}"));
                     }
                 }
                 self.lan_modal.virtual_client_status = st;

@@ -36,6 +36,7 @@ public final class ThkKeepAliveService extends Service {
     public static final String EXTRA_SHOW_OVERLAY = "show_overlay";
     public static final String EXTRA_APP_FOREGROUND = "app_foreground";
     public static final String EXTRA_STATUS_TEXT = "status_text";
+    public static final String EXTRA_USER_INITIATED = "user_initiated";
 
     private static final String CHANNEL_ID = "thk_keep_alive_channel";
     private static final int NOTIFICATION_ID = 7104;
@@ -77,6 +78,13 @@ public final class ThkKeepAliveService extends Service {
         if (intent != null) {
             String action = intent.getAction();
             if (ACTION_STOP.equals(action)) {
+                boolean userInitiated = intent.getBooleanExtra(EXTRA_USER_INITIATED, false);
+                if (userInitiated) {
+                    try {
+                        ThkNativeBridge.nativeReportKeepAliveStopped(getFilesDir().getAbsolutePath());
+                    } catch (Throwable ignored) {
+                    }
+                }
                 removeOverlayOrb();
                 releaseLocks();
                 serviceRunning = false;
@@ -229,7 +237,9 @@ public final class ThkKeepAliveService extends Service {
         Intent gameActionIntent = new Intent(this, ThkKeepAliveService.class).setAction(ACTION_RESUME_GAME);
         PendingIntent gamePending = PendingIntent.getService(this, 102, gameActionIntent, piFlags);
 
-        Intent stopActionIntent = new Intent(this, ThkKeepAliveService.class).setAction(ACTION_STOP);
+        Intent stopActionIntent = new Intent(this, ThkKeepAliveService.class)
+            .setAction(ACTION_STOP)
+            .putExtra(EXTRA_USER_INITIATED, true);
         PendingIntent stopPending = PendingIntent.getService(this, 103, stopActionIntent, piFlags);
 
         Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O

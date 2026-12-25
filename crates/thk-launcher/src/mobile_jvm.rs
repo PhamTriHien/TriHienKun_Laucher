@@ -663,6 +663,7 @@ pub fn build_mobile_launch_spec(inp: MobileSpecInputs<'_>) -> ThkResult<MobileLa
         format!("-Dglfwstub.windowHeight={win_h}"),
         "-Dglfwstub.initEgl=false".to_string(),
         format!("-Dext.net.resolvPath={}", resolv_conf.display()),
+        "-Djava.net.preferIPv4Stack=true".to_string(),
         "-Dlog4j2.formatMsgNoLookups=true".to_string(),
         "-Dnet.minecraft.clientmodname=TriHienKun".to_string(),
         "-Dfml.earlyprogresswindow=false".to_string(),

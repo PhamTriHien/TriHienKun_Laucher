@@ -26,6 +26,7 @@ public final class GameJvmService extends Service {
     public static final int MSG_START_JVM = 1;
     public static final int MSG_UPDATE_SURFACE = 2;
     public static final int MSG_STOP_JVM = 3;
+    public static final int MSG_SYNC_CLIPBOARD = 4;
 
     private Messenger messenger;
 
@@ -138,6 +139,11 @@ public final class GameJvmService extends Service {
                 case MSG_STOP_JVM: {
                     stopSelf();
                     ThkNativeBridge.nativeStopGameJvm();
+                    break;
+                }
+                case MSG_SYNC_CLIPBOARD: {
+                    String clipText = data != null ? data.getString("text", "") : "";
+                    org.lwjgl.glfw.CallbackBridge.setSyncedClipboardText(clipText);
                     break;
                 }
                 default:

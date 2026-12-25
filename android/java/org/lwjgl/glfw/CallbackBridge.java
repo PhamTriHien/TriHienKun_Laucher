@@ -1,7 +1,6 @@
 package org.lwjgl.glfw;
 
 import android.content.ClipData;
-import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
@@ -26,6 +25,7 @@ public final class CallbackBridge {
     public static volatile float mouseY;
 
     private static volatile Context appContext;
+    private static volatile String syncedClipboardText = "";
 
     public static final ByteBuffer sGamepadButtonBuffer;
     public static final FloatBuffer sGamepadAxisBuffer;
@@ -54,40 +54,60 @@ public final class CallbackBridge {
         }
     }
 
+    public static void setSyncedClipboardText(String text) {
+        syncedClipboardText = text != null ? text : "";
+    }
+
     public static String accessAndroidClipboard(int type, String copy) {
         Context ctx = appContext;
+        if (type == CLIPBOARD_COPY) {
+            syncedClipboardText = copy != null ? copy : "";
+            if (ctx != null && copy != null) {
+                try {
+                    ClipboardManager cm =
+                        (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("Minecraft", copy));
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            return null;
+        }
+        if (type == CLIPBOARD_PASTE) {
+            if (ctx != null) {
+                try {
+                    ClipboardManager cm =
+                        (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null && cm.hasPrimaryClip()) {
+                        ClipData clip = cm.getPrimaryClip();
+                        if (clip != null && clip.getItemCount() > 0) {
+                            CharSequence text = clip.getItemAt(0).coerceToText(ctx);
+                            if (text != null && text.length() > 0) {
+                                String resolved = text.toString();
+                                syncedClipboardText = resolved;
+                                return resolved;
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            String cached = syncedClipboardText;
+            return cached != null ? cached : "";
+        }
         if (ctx == null) {
             return "";
         }
         try {
-            ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
-            switch (type) {
-                case CLIPBOARD_COPY:
-                    if (cm != null && copy != null) {
-                        cm.setPrimaryClip(ClipData.newPlainText("Minecraft", copy));
-                    }
-                    return null;
-                case CLIPBOARD_PASTE:
-                    if (cm != null
-                        && cm.hasPrimaryClip()
-                        && cm.getPrimaryClipDescription() != null
-                        && cm.getPrimaryClipDescription().hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN)
-                        && cm.getPrimaryClip() != null
-                        && cm.getPrimaryClip().getItemCount() > 0) {
-                        CharSequence text = cm.getPrimaryClip().getItemAt(0).getText();
-                        return text != null ? text.toString() : "";
-                    }
-                    return "";
-                case CLIPBOARD_OPEN:
-                    if (copy != null && (copy.startsWith("http://") || copy.startsWith("https://"))) {
-                        Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(copy));
-                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                        ctx.startActivity(intent);
-                    }
-                    return null;
-                default:
-                    return null;
+            if (type == CLIPBOARD_OPEN) {
+                if (copy != null && (copy.startsWith("http://") || copy.startsWith("https://"))) {
+                    Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(copy));
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(intent);
+                }
             }
+            return null;
         } catch (Throwable ignored) {
             return "";
         }

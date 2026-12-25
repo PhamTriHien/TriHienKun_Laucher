@@ -16,14 +16,14 @@ pub use error::{ThkError, ThkResult};
 pub use i18n::I18n;
 pub use paths::{
     android_bridge_dir, android_bridge_open_url, android_bridge_request_clipboard,
-    android_bridge_send_cmd, android_bridge_set_clipboard, android_bridge_set_orientation,
-    clear_directory_contents, compute_dir_size_bytes, copy_profile_tree_selective,
-    delete_sandboxed_secret, load_sandboxed_secret, platform_data_root,
-    poll_android_apk_install_event, poll_android_clipboard_read_event, poll_android_focus_request,
-    read_android_permission_status, scan_recovery_artifacts, set_platform_data_root,
-    store_sandboxed_secret, AndroidApkInstallEvent, AndroidClipboardReadEvent,
-    AndroidPermissionStatus, AppPaths, RecoveryArtifact, RecoveryArtifactKind, SafePath,
-    APP_DATA_FOLDER, APP_DISPLAY_NAME, APP_ID,
+    android_bridge_send_cmd, android_bridge_set_clipboard, android_bridge_set_game_surface_front,
+    android_bridge_set_orientation, clear_directory_contents, compute_dir_size_bytes,
+    copy_profile_tree_selective, delete_sandboxed_secret, load_sandboxed_secret,
+    platform_data_root, poll_android_apk_install_event, poll_android_clipboard_read_event,
+    poll_android_focus_request, poll_android_keep_alive_stopped, read_android_permission_status,
+    scan_recovery_artifacts, set_platform_data_root, store_sandboxed_secret,
+    AndroidApkInstallEvent, AndroidClipboardReadEvent, AndroidPermissionStatus, AppPaths,
+    RecoveryArtifact, RecoveryArtifactKind, SafePath, APP_DATA_FOLDER, APP_DISPLAY_NAME, APP_ID,
 };
 
 #[cfg(test)]

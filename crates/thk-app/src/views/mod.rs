@@ -425,16 +425,23 @@ fn render_left_nav_rail(app: &mut LauncherAppState, ui: &mut egui::Ui, insets: S
                         ];
 
                         for (tool_id, icon_kind, accent, label) in tools {
+                            let lan_live = tool_id == 2
+                                && (app.has_active_online_room() || app.lan_modal.scanner_active);
                             let is_open = match tool_id {
                                 1 => app.show_java_modal,
-                                2 => app.show_lan_modal,
+                                2 => app.show_lan_modal || lan_live,
                                 _ => app.show_settings_modal,
+                            };
+                            let eff_accent = if lan_live && !app.show_lan_modal {
+                                ACCENT_EMERALD
+                            } else {
+                                accent
                             };
                             let (_, resp) = gaming_card_3d(
                                 ui,
                                 ("nav_tool_card", tool_id),
                                 is_open,
-                                accent,
+                                eff_accent,
                                 Margin::symmetric(10, 5),
                                 |ui| {
                                     ui.set_width(ui.available_width());
@@ -800,12 +807,17 @@ fn render_portrait_top_bar(app: &mut LauncherAppState, ui: &mut egui::Ui, insets
                     }
 
                     let lan_lbl = app.i18n.t("nav.lan").to_string();
+                    let lan_live = app.has_active_online_room() || app.lan_modal.scanner_active;
                     if portrait_header_tool_btn(
                         ui,
                         "pt_tool_lan",
                         Icon3dKind::LanRadar,
-                        app.show_lan_modal,
-                        ACCENT_CYAN,
+                        app.show_lan_modal || lan_live,
+                        if lan_live && !app.show_lan_modal {
+                            ACCENT_EMERALD
+                        } else {
+                            ACCENT_CYAN
+                        },
                         &lan_lbl,
                         ultra_compact,
                     ) {
@@ -1244,11 +1256,17 @@ fn render_bottom_status_bar(
         .as_ref()
         .filter(|m| m.installing && m.minimized)
         .map(|m| m.profile_name.clone());
+    let active_room_badge = if !app.show_lan_modal {
+        app.active_online_room_badge_text()
+    } else {
+        None
+    };
     if app.active_progress.is_none()
         && app.busy_message.is_none()
         && minimized_mp_title.is_none()
         && minimized_disk_title.is_none()
         && minimized_git_title.is_none()
+        && active_room_badge.is_none()
     {
         return false;
     }
@@ -1313,6 +1331,13 @@ fn render_bottom_status_bar(
                         .size(12.4)
                         .strong(),
                     );
+                }
+
+                if let Some(ref room_lbl) = active_room_badge {
+                    if secondary_icon_button(ui, VectorIcon::Globe, room_lbl).clicked() {
+                        app.click_sfx();
+                        app.open_lan_share_modal();
+                    }
                 }
 
                 if can_cancel
@@ -2074,6 +2099,8 @@ pub(crate) fn render_virtual_client_active_ui(
     ui: &mut egui::Ui,
     i18n: &thk_core::I18n,
     info: &VirtualPortClientInfo,
+    requested_announce_lan: bool,
+    target_profile_name: Option<&str>,
 ) -> Option<VirtualClientUiAction> {
     let mut action: Option<VirtualClientUiAction> = None;
 
@@ -2093,14 +2120,32 @@ pub(crate) fn render_virtual_client_active_ui(
                 i18n.tr("Đang hiện trong Chơi mạng", "Visible in Multiplayer"),
                 ACCENT_BLUE,
             );
+        } else if requested_announce_lan {
+            badge(
+                ui,
+                i18n.tr(
+                    "Không tự hiện LAN (4G/5G) — dùng Vào Game Ngay",
+                    "LAN broadcast unavailable — use Play Now",
+                ),
+                ACCENT_AMBER,
+            );
         }
     });
 
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(i18n.tr("Địa chỉ vào game:", "Game Address:")).strong());
         badge(ui, &info.local_endpoint, ACCENT_EMERALD);
-        if primary_icon_button(ui, VectorIcon::Play, i18n.tr("Vào Game Ngay", "Play Now")).clicked()
-        {
+        let play_resp =
+            primary_icon_button(ui, VectorIcon::Play, i18n.tr("Vào Game Ngay", "Play Now"));
+        let play_resp = if let Some(prof_name) = target_profile_name {
+            play_resp.on_hover_text(format!(
+                "{}: {prof_name}",
+                i18n.tr("Khởi chạy Profile", "Launch Profile")
+            ))
+        } else {
+            play_resp
+        };
+        if play_resp.clicked() {
             action = Some(VirtualClientUiAction::PlayNow(info.local_endpoint.clone()));
         }
         if secondary_icon_button(

@@ -34,7 +34,8 @@ pub use jars::{
 pub use manager::{
     build_server_jvm_and_target_args, resolve_effective_server_bind_ip,
     resolve_effective_server_port, sanitize_console_command, strip_console_ansi_and_noise,
-    LocalServerSupervisor, ServerResourceStats, ServerRuntimeState, ServerSupervisorEvent,
+    LocalServerSupervisor, PendingServerRoomSession, ServerResourceStats, ServerRuntimeState,
+    ServerSupervisorEvent,
 };
 pub use telemetry::{
     extract_player_join_or_leave, fallback_tps_probe_command, is_automated_tps_probe_noise,
@@ -619,5 +620,66 @@ mod tests {
         assert!(!stats_file.exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn server_bind_ip_strips_ipv6_brackets_and_shutdown_cancels_in_flight_virtual_host() {
+        use std::net::{IpAddr, Ipv6Addr};
+        use thk_core::models::{ManagedServer, ServerEngine};
+        use thk_core::{AppPaths, DownloadManager};
+
+        let root = std::env::temp_dir().join(format!("thk-srv-vroom-{}", Uuid::new_v4()));
+        let paths = AppPaths::from_root(root.clone()).unwrap();
+        let server_dir = paths.servers_dir.join("ipv6-srv");
+        std::fs::create_dir_all(&server_dir).unwrap();
+        std::fs::write(server_dir.join("server.properties"), "server-ip=[::1]\n").unwrap();
+
+        let srv = ManagedServer {
+            id: "ipv6-srv".into(),
+            name: "IPv6 Bind".into(),
+            engine: ServerEngine::Vanilla,
+            game_version: "1.21.4".into(),
+            server_dir,
+            is_custom_dir: false,
+            port: 25565,
+            ram_min_mb: 1024,
+            ram_max_mb: 2048,
+            java_path: None,
+            jvm_flags: String::new(),
+            jar_file: "server.jar".into(),
+            created_at: 0,
+        };
+        assert_eq!(
+            resolve_effective_server_bind_ip(&srv),
+            Some(IpAddr::V6(Ipv6Addr::LOCALHOST))
+        );
+
+        let (sup, _rx) = LocalServerSupervisor::new(paths, DownloadManager::new().unwrap());
+        let s1 = sup.begin_server_virtual_host_session(&srv.id);
+        let s2 = sup.begin_server_virtual_host_session(&srv.id);
+        assert!(
+            s1.cancel.is_cancelled(),
+            "newer session must cancel older token"
+        );
+        assert!(
+            !s2.cancel.is_cancelled(),
+            "newer session token must remain active"
+        );
+
+        let res1 = sup
+            .start_server_virtual_host_with_session(&srv.id, s1, 25565, "Srv".into(), None, None)
+            .await;
+        assert!(matches!(res1, Err(thk_core::ThkError::Cancelled)));
+        assert!(
+            !s2.cancel.is_cancelled(),
+            "stale session failure must not remove newer session token"
+        );
+
+        sup.shutdown_all().await;
+        assert!(
+            s2.cancel.is_cancelled(),
+            "shutdown_all must cancel in-flight virtual_host_cancels"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

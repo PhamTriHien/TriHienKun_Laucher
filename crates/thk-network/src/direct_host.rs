@@ -392,13 +392,24 @@ pub async fn probe_connected_network_snapshot() -> ConnectedNetworkSnapshot {
     snap
 }
 
+pub(crate) fn strip_lan_tags_iteratively(raw: &str) -> String {
+    let mut current = raw.to_string();
+    loop {
+        let next = current
+            .replace("[/MOTD]", "")
+            .replace("[MOTD]", "")
+            .replace("[/AD]", "")
+            .replace("[AD]", "");
+        if next == current {
+            return next;
+        }
+        current = next;
+    }
+}
+
 pub fn format_lan_announcement(motd: &str, port: u16) -> String {
     let stripped = strip_section_codes(motd);
-    let sanitized: String = stripped
-        .replace("[/MOTD]", "")
-        .replace("[MOTD]", "")
-        .replace("[/AD]", "")
-        .replace("[AD]", "")
+    let sanitized: String = strip_lan_tags_iteratively(&stripped)
         .chars()
         .filter(|c| !c.is_control())
         .take(120)
@@ -935,19 +946,26 @@ fn spawn_tcp_bridge_worker(
     });
 }
 
-pub(crate) fn send_lan_multicast_frame(payload: &[u8], interfaces: &[Ipv4Addr]) {
-    send_lan_multicast_frame_with_ttl(payload, interfaces, 4);
+pub(crate) fn send_lan_multicast_frame(payload: &[u8], interfaces: &[Ipv4Addr]) -> usize {
+    send_lan_multicast_frame_with_ttl(payload, interfaces, 4)
 }
 
-pub(crate) fn send_lan_multicast_frame_with_ttl(payload: &[u8], interfaces: &[Ipv4Addr], ttl: u32) {
+pub(crate) fn send_lan_multicast_frame_with_ttl(
+    payload: &[u8],
+    interfaces: &[Ipv4Addr],
+    ttl: u32,
+) -> usize {
     let dest = SocketAddrV4::new(MC_LAN_MULTICAST_GROUP, MC_LAN_MULTICAST_PORT);
+    let mut sent = 0usize;
     if interfaces.is_empty() {
         if let Ok(sock) = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
             let _ = sock.set_multicast_ttl_v4(ttl);
             let _ = sock.set_multicast_loop_v4(true);
-            let _ = sock.send_to(payload, dest);
+            if sock.send_to(payload, dest).is_ok() {
+                sent += 1;
+            }
         }
-        return;
+        return sent;
     }
 
     for &iface_ip in interfaces {
@@ -960,10 +978,13 @@ pub(crate) fn send_lan_multicast_frame_with_ttl(payload: &[u8], interfaces: &[Ip
                 .is_ok()
             {
                 let std_sock: StdUdpSocket = sock.into();
-                let _ = std_sock.send_to(payload, dest);
+                if std_sock.send_to(payload, dest).is_ok() {
+                    sent += 1;
+                }
             }
         }
     }
+    sent
 }
 
 pub async fn start_direct_port_host(
@@ -1149,16 +1170,20 @@ pub async fn start_direct_port_host(
 
     if config.announce_on_lan {
         let cancel_bcast = cancel.clone();
-        let payload = format_lan_announcement(&config.motd, config.host_port).into_bytes();
-        let bcast_ifaces = multicast_ifaces.clone();
+        let payload =
+            Arc::new(format_lan_announcement(&config.motd, config.host_port).into_bytes());
+        let bcast_ifaces = Arc::new(multicast_ifaces.clone());
         tokio::spawn(async move {
-            send_lan_multicast_frame(&payload, &bcast_ifaces);
             loop {
+                let p = Arc::clone(&payload);
+                let ifs = Arc::clone(&bcast_ifaces);
+                let _ = tokio::task::spawn_blocking(move || {
+                    send_lan_multicast_frame(&p, &ifs);
+                })
+                .await;
                 tokio::select! {
                     _ = cancel_bcast.cancelled() => break,
-                    _ = tokio::time::sleep(LAN_BROADCAST_INTERVAL) => {
-                        send_lan_multicast_frame(&payload, &bcast_ifaces);
-                    }
+                    _ = tokio::time::sleep(LAN_BROADCAST_INTERVAL) => {}
                 }
             }
         });

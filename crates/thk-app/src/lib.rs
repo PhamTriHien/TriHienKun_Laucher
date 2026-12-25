@@ -42,7 +42,7 @@ impl TriHienKunApp {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         theme::install_unicode_fonts(&cc.egui_ctx);
 
-        let state = LauncherAppState::initialize(
+        let mut state = LauncherAppState::initialize(
             rt_handle,
             cc.egui_ctx.clone(),
             paths,
@@ -57,6 +57,7 @@ impl TriHienKunApp {
         theme::apply_font_scale(&cc.egui_ctx, state.settings.font_scale);
 
         let tray = TrayController::try_new(state.settings.language, cc.egui_ctx.clone());
+        state.has_system_tray = tray.is_some();
         Ok(Self {
             state,
             tray,
@@ -103,8 +104,13 @@ impl eframe::App for TriHienKunApp {
                         tray::restore_and_focus_viewport(ctx);
                     }
                     TrayAction::QuitApp => {
-                        self.state.allow_immediate_quit = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        if self.state.has_active_online_room() {
+                            tray::restore_and_focus_viewport(ctx);
+                            self.state.show_close_confirm_modal = true;
+                        } else {
+                            self.state.allow_immediate_quit = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
                         ctx.request_repaint();
                     }
                 }
@@ -113,6 +119,7 @@ impl eframe::App for TriHienKunApp {
 
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if close_requested && !self.state.allow_immediate_quit {
+            let room_active = self.state.has_active_online_room();
             match (self.state.settings.close_behavior, self.tray.is_some()) {
                 (CloseBehavior::MinimizeToTray, true) => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -120,6 +127,10 @@ impl eframe::App for TriHienKunApp {
                     self.state.trim_launcher_memory(frame.wgpu_render_state());
                 }
                 (CloseBehavior::Ask, true) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.state.show_close_confirm_modal = true;
+                }
+                _ if room_active => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                     self.state.show_close_confirm_modal = true;
                 }

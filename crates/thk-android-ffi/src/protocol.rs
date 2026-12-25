@@ -63,6 +63,7 @@ pub struct BridgeCommandJson {
     pub spec_path: String,
     pub apk_path: String,
     pub target: String,
+    pub request_id: String,
     pub window_width: i32,
     pub window_height: i32,
 }
@@ -78,7 +79,9 @@ pub struct ApkInstallEventJson {
 #[serde(default)]
 pub struct ClipboardReadEventJson {
     pub target: String,
+    pub request_id: String,
     pub text: String,
+    pub focus_unavailable: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -388,7 +391,13 @@ pub fn write_apk_install_event_atomic(files_dir: &Path, status: &str, detail: &s
     );
 }
 
-pub fn write_clipboard_read_event_atomic(files_dir: &Path, target: &str, text: &str) {
+pub fn write_clipboard_read_event_atomic(
+    files_dir: &Path,
+    target: &str,
+    request_id: &str,
+    text: &str,
+    focus_unavailable: bool,
+) {
     const MAX_CLIPBOARD_BYTES: usize = 65_536;
     let mut end = text.len().min(MAX_CLIPBOARD_BYTES);
     while end > 0 && !text.is_char_boundary(end) {
@@ -396,7 +405,9 @@ pub fn write_clipboard_read_event_atomic(files_dir: &Path, target: &str, text: &
     }
     let payload = ClipboardReadEventJson {
         target: target.trim().to_string(),
+        request_id: request_id.trim().to_string(),
         text: text[..end].to_string(),
+        focus_unavailable,
     };
     let Ok(bytes) = serde_json::to_vec(&payload) else {
         return;
@@ -407,6 +418,16 @@ pub fn write_clipboard_read_event_atomic(files_dir: &Path, target: &str, text: &
         "clipboard_read_event.tmp",
         "clipboard_read_event.json",
         &bytes,
+    );
+}
+
+pub fn write_keep_alive_stopped_flag_atomic(files_dir: &Path) {
+    let bridge_dir = files_dir.join(".thk_bridge");
+    let _ = write_atomic_bytes(
+        &bridge_dir,
+        "keep_alive_stopped.tmp",
+        "keep_alive_stopped.flag",
+        b"1",
     );
 }
 
@@ -747,30 +768,40 @@ mod tests {
 
     #[test]
     fn clipboard_read_command_and_event_roundtrip() {
-        let cmd: BridgeCommandJson =
-            serde_json::from_str(r#"{"op":"read_clipboard","target":"lan_join_code"}"#).unwrap();
+        let cmd: BridgeCommandJson = serde_json::from_str(
+            r#"{"op":"read_clipboard","target":"lan_join_code","request_id":"req-42"}"#,
+        )
+        .unwrap();
         assert_eq!(cmd.op, "read_clipboard");
         assert_eq!(cmd.target, "lan_join_code");
+        assert_eq!(cmd.request_id, "req-42");
 
         let dir = unique_temp_dir("clipboard-read");
-        write_clipboard_read_event_atomic(&dir, "lan_join_code", "thk1_sample");
+        write_clipboard_read_event_atomic(&dir, "lan_join_code", "req-42", "thk1_sample", false);
         let raw = fs::read_to_string(dir.join(".thk_bridge/clipboard_read_event.json")).unwrap();
         let parsed: ClipboardReadEventJson = serde_json::from_str(&raw).unwrap();
         assert_eq!(
             parsed,
             ClipboardReadEventJson {
                 target: "lan_join_code".into(),
+                request_id: "req-42".into(),
                 text: "thk1_sample".into(),
+                focus_unavailable: false,
             }
         );
 
         let long_utf8 = "é".repeat(40_000);
-        write_clipboard_read_event_atomic(&dir, "lan_join_code", &long_utf8);
+        write_clipboard_read_event_atomic(&dir, "lan_join_code", "req-43", &long_utf8, true);
         let raw_long =
             fs::read_to_string(dir.join(".thk_bridge/clipboard_read_event.json")).unwrap();
         let parsed_long: ClipboardReadEventJson = serde_json::from_str(&raw_long).unwrap();
         assert!(parsed_long.text.len() <= 65_536);
         assert!(parsed_long.text.is_char_boundary(parsed_long.text.len()));
+        assert_eq!(parsed_long.request_id, "req-43");
+        assert!(parsed_long.focus_unavailable);
+
+        write_keep_alive_stopped_flag_atomic(&dir);
+        assert!(dir.join(".thk_bridge/keep_alive_stopped.flag").is_file());
         let _ = fs::remove_dir_all(&dir);
     }
 }

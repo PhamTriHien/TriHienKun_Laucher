@@ -19,9 +19,7 @@ use std::collections::{BTreeMap, HashSet};
 use thk_core::models::{ContentKind, Language, ManagedServer, ProviderSource};
 use thk_core::I18n;
 use thk_network::VirtualPortHostStatus;
-use thk_server::{
-    resolve_effective_server_port, CpuHardwareInfo, ServerResourceStats, ServerRuntimeState,
-};
+use thk_server::{CpuHardwareInfo, ServerResourceStats, ServerRuntimeState};
 
 const MC_SERVER_AUTOCOMPLETE_CMDS: &[&str] = &[
     "help",
@@ -4161,7 +4159,19 @@ fn render_tab_network(
         .unwrap_or_default();
 
     maybe_vertical_scroll(ui, "srv_network_tab_scroll", !unified_scroll, false, |ui| {
-        let effective_port = resolve_effective_server_port(srv);
+        let effective_port = app
+            .server_supervisor
+            .running_server_endpoint(&srv.id)
+            .map(|(_, port)| port)
+            .or_else(|| {
+                app.servers
+                    .saved_properties_map
+                    .get("server-port")
+                    .or_else(|| app.servers.saved_properties_map.get("server.port"))
+                    .and_then(|v| v.trim().parse::<u16>().ok())
+                    .filter(|&p| p > 0)
+            })
+            .unwrap_or(srv.port.max(1));
         let local_addr = format!("127.0.0.1:{effective_port}");
         let lan_addr = app
             .servers
@@ -4271,15 +4281,22 @@ fn render_tab_network(
                     }
                 });
 
-                let online_mode = !app
+                let saved_online_mode = !app
+                    .servers
+                    .saved_properties_map
+                    .get("online-mode")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
+                let draft_online_mode = !app
                     .servers
                     .properties_map
                     .get("online-mode")
                     .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
+                let unsaved_online_mode = !app.servers.properties_map.is_empty()
+                    && draft_online_mode != saved_online_mode;
                 let mut ask_open_props = false;
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    if online_mode {
+                    if saved_online_mode {
                         badge(
                             ui,
                             app.i18n.tr(
@@ -4297,6 +4314,16 @@ fn render_tab_network(
                             app.i18n
                                 .tr("Tài khoản Offline: Cho phép", "Offline Accounts: Allowed"),
                             ACCENT_EMERALD,
+                        );
+                    }
+                    if unsaved_online_mode {
+                        badge(
+                            ui,
+                            app.i18n.tr(
+                                "Có thay đổi chưa lưu trong Cấu hình",
+                                "Unsaved change in Properties",
+                            ),
+                            ACCENT_AMBER,
                         );
                     }
                 });
@@ -4465,7 +4492,7 @@ fn render_tab_network(
         }
         if ask_regenerate_room_code {
             app.click_sfx();
-            app.regenerate_selected_server_room_code();
+            app.servers.confirm_regen_room_server_id = Some(srv.id.clone());
         }
         if let Some(txt) = copy_target {
             app.copy_text_with_toast(ui.ctx(), txt);

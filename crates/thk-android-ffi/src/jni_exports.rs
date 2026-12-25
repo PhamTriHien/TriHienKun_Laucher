@@ -239,14 +239,37 @@ pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_native
     _cls: jclass,
     files_dir: jstring,
     target: jstring,
+    request_id: jstring,
     text: jstring,
+    focus_unavailable: jboolean,
 ) {
     run_jni_void(env, || {
         let dir = jstring_to_string(env, files_dir);
         let target_str = jstring_to_string(env, target);
+        let req_id_str = jstring_to_string(env, request_id);
         let text_str = jstring_to_string(env, text);
         if !dir.trim().is_empty() && !target_str.trim().is_empty() {
-            write_clipboard_read_event_atomic(Path::new(dir.trim()), &target_str, &text_str);
+            write_clipboard_read_event_atomic(
+                Path::new(dir.trim()),
+                &target_str,
+                &req_id_str,
+                &text_str,
+                focus_unavailable,
+            );
+        }
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_nativeReportKeepAliveStopped(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    files_dir: jstring,
+) {
+    run_jni_void(env, || {
+        let dir = jstring_to_string(env, files_dir);
+        if !dir.trim().is_empty() {
+            crate::protocol::write_keep_alive_stopped_flag_atomic(Path::new(dir.trim()));
         }
     });
 }

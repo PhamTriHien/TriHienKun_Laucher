@@ -1,18 +1,22 @@
 use crate::direct_host::{
-    start_direct_port_host, DirectHostConfig, DirectHostStatus, DirectPortHostHandle,
+    detect_local_network_snapshot, start_direct_port_host, DirectHostConfig, DirectHostStatus,
+    DirectPortHostHandle,
 };
 use crate::ping::strip_section_codes;
 use crate::virtual_port::{
-    start_virtual_port_client_with_cancel, start_virtual_port_host_with_cancel,
+    start_virtual_port_client_with_port_hook, start_virtual_port_host_with_cancel,
     VirtualPortClientHandle, VirtualPortClientStatus, VirtualPortHostHandle, VirtualPortHostStatus,
 };
 use bore_cli::client::Client as BoreClient;
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket};
+use std::collections::{HashMap, HashSet};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket as StdUdpSocket,
+};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thk_core::{ThkError, ThkResult};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
@@ -118,14 +122,28 @@ pub fn is_local_interface_ipv4(ip: Ipv4Addr) -> bool {
     StdUdpSocket::bind(SocketAddrV4::new(ip, 0)).is_ok()
 }
 
-async fn is_local_tcp_port_reachable(port: u16) -> bool {
-    timeout(
-        Duration::from_millis(450),
-        TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
-    )
-    .await
-    .map(|r| r.is_ok())
-    .unwrap_or(false)
+async fn is_local_tcp_port_reachable(sender_ip: Ipv4Addr, port: u16) -> bool {
+    let mut addrs = Vec::with_capacity(3);
+    addrs.push(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)));
+    if !sender_ip.is_loopback() && !sender_ip.is_unspecified() {
+        addrs.push(SocketAddr::V4(SocketAddrV4::new(sender_ip, port)));
+    }
+    addrs.push(SocketAddr::V6(SocketAddrV6::new(
+        Ipv6Addr::LOCALHOST,
+        port,
+        0,
+        0,
+    )));
+    for addr in addrs {
+        if timeout(Duration::from_millis(450), TcpStream::connect(addr))
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Clone)]
@@ -336,6 +354,15 @@ fn spawn_gen_event_forwarder<T: Send + 'static>(
     });
 }
 
+const LAN_WORLD_SEEN_TTL: Duration = Duration::from_secs(30);
+const AUTO_HOST_RETRY_BACKOFF: Duration = Duration::from_secs(15);
+
+#[derive(Clone)]
+pub struct PendingLanSession {
+    pub generation: u64,
+    pub cancel: CancellationToken,
+}
+
 #[derive(Clone)]
 pub struct LanShareCoordinator {
     scan_cancel: Arc<RwLock<Option<CancellationToken>>>,
@@ -343,17 +370,20 @@ pub struct LanShareCoordinator {
     active_tunnel: Arc<RwLock<Option<BoreTunnelHandle>>>,
     active_direct_host: Arc<RwLock<Option<DirectPortHostHandle>>>,
     active_virtual_host: Arc<RwLock<Option<VirtualPortHostHandle>>>,
-    virtual_host_cancel: Arc<RwLock<Option<CancellationToken>>>,
+    virtual_host_cancel: Arc<RwLock<Option<(u64, CancellationToken)>>>,
     active_virtual_client: Arc<RwLock<Option<VirtualPortClientHandle>>>,
-    virtual_client_cancel: Arc<RwLock<Option<CancellationToken>>>,
+    virtual_client_cancel: Arc<RwLock<Option<(u64, CancellationToken)>>>,
     auto_direct_host_template: Arc<RwLock<Option<DirectHostConfig>>>,
     auto_open_virtual_host: Arc<AtomicBool>,
     auto_open_bore_flag: Arc<AtomicBool>,
     bore_relay_config: Arc<RwLock<(Option<String>, Option<String>)>>,
     self_hosted_lan_port: Arc<RwLock<Option<u16>>>,
-    self_virtual_client_port: Arc<RwLock<Option<u16>>>,
+    self_virtual_client_ports: Arc<RwLock<HashMap<u64, u16>>>,
     last_detected: Arc<RwLock<Option<LanWorldAnnouncement>>>,
     last_announced_port: Arc<RwLock<Option<u16>>>,
+    seen_lan_ports: Arc<RwLock<HashMap<u16, Instant>>>,
+    suppressed_auto_ports: Arc<RwLock<HashSet<u16>>>,
+    auto_host_failed_at: Arc<RwLock<HashMap<u16, Instant>>>,
     tunnel_generation: Arc<AtomicU64>,
     direct_host_generation: Arc<AtomicU64>,
     virtual_host_generation: Arc<AtomicU64>,
@@ -378,9 +408,12 @@ impl LanShareCoordinator {
             auto_open_bore_flag: Arc::new(AtomicBool::new(false)),
             bore_relay_config: Arc::new(RwLock::new((None, None))),
             self_hosted_lan_port: Arc::new(RwLock::new(None)),
-            self_virtual_client_port: Arc::new(RwLock::new(None)),
+            self_virtual_client_ports: Arc::new(RwLock::new(HashMap::new())),
             last_detected: Arc::new(RwLock::new(None)),
             last_announced_port: Arc::new(RwLock::new(None)),
+            seen_lan_ports: Arc::new(RwLock::new(HashMap::new())),
+            suppressed_auto_ports: Arc::new(RwLock::new(HashSet::new())),
+            auto_host_failed_at: Arc::new(RwLock::new(HashMap::new())),
             tunnel_generation: Arc::new(AtomicU64::new(0)),
             direct_host_generation: Arc::new(AtomicU64::new(0)),
             virtual_host_generation: Arc::new(AtomicU64::new(0)),
@@ -448,8 +481,19 @@ impl LanShareCoordinator {
     }
 
     pub fn set_auto_open_flags(&self, auto_virtual_host: bool, auto_bore: bool) {
-        self.auto_open_virtual_host
-            .store(auto_virtual_host, Ordering::SeqCst);
+        let prev = self
+            .auto_open_virtual_host
+            .swap(auto_virtual_host, Ordering::SeqCst);
+        if auto_virtual_host && !prev {
+            self.suppressed_auto_ports
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.auto_host_failed_at
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
         self.auto_open_bore_flag.store(auto_bore, Ordering::SeqCst);
     }
 
@@ -516,12 +560,14 @@ impl LanShareCoordinator {
         let res = start_direct_port_host(config, Some(inner_tx)).await;
         match res {
             Ok(handle) => {
+                let mut active = self
+                    .active_direct_host
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
                 if self.direct_host_generation.load(Ordering::SeqCst) == session_gen {
-                    *self
-                        .active_direct_host
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
+                    *active = Some(handle.clone());
                 } else {
+                    drop(active);
                     handle.stop();
                 }
                 Ok(handle)
@@ -538,13 +584,46 @@ impl LanShareCoordinator {
         }
     }
 
+    fn is_virtual_host_busy(&self) -> bool {
+        if self
+            .virtual_host_cancel
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return true;
+        }
+        matches!(
+            self.virtual_host_status(),
+            VirtualPortHostStatus::Starting { .. } | VirtualPortHostStatus::Running(_)
+        )
+    }
+
+    fn is_own_virtual_client_port(&self, port: u16) -> bool {
+        self.self_virtual_client_ports
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|&p| p == port)
+    }
+
     pub fn stop_virtual_host(&self) {
         self.virtual_host_generation.fetch_add(1, Ordering::SeqCst);
-        *self
-            .last_announced_port
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        let cancelled_pending = if let Some(tok) = self
+        let stopped_port = match self.virtual_host_status() {
+            VirtualPortHostStatus::Starting { local_port } => Some(local_port),
+            VirtualPortHostStatus::Running(info) => Some(info.local_port),
+            _ => *self
+                .last_announced_port
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
+        };
+        if let Some(port) = stopped_port {
+            self.suppressed_auto_ports
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(port);
+        }
+        let cancelled_pending = if let Some((_, tok)) = self
             .virtual_host_cancel
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -575,13 +654,19 @@ impl LanShareCoordinator {
         }
     }
 
-    pub async fn start_virtual_host(
-        &self,
-        local_port: u16,
-        motd: String,
-    ) -> ThkResult<VirtualPortHostHandle> {
+    /// Synchronously allocates a generation and registers a cancellation token on the caller thread
+    /// before spawning `start_virtual_host_with_session`, preventing start/cancel races.
+    pub fn begin_virtual_host_session(&self) -> PendingLanSession {
+        self.suppressed_auto_ports
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.begin_virtual_host_session_inner()
+    }
+
+    fn begin_virtual_host_session_inner(&self) -> PendingLanSession {
         let session_gen = self.virtual_host_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        if let Some(old_tok) = self
+        if let Some((_, old_tok)) = self
             .virtual_host_cancel
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -597,12 +682,59 @@ impl LanShareCoordinator {
         {
             old.stop();
         }
-
         let cancel = CancellationToken::new();
         *self
             .virtual_host_cancel
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
+            .unwrap_or_else(|e| e.into_inner()) = Some((session_gen, cancel.clone()));
+        PendingLanSession {
+            generation: session_gen,
+            cancel,
+        }
+    }
+
+    pub async fn start_virtual_host(
+        &self,
+        local_port: u16,
+        motd: String,
+    ) -> ThkResult<VirtualPortHostHandle> {
+        let session = self.begin_virtual_host_session();
+        self.start_virtual_host_with_session(session, local_port, motd)
+            .await
+    }
+
+    pub async fn start_virtual_host_with_session(
+        &self,
+        session: PendingLanSession,
+        local_port: u16,
+        motd: String,
+    ) -> ThkResult<VirtualPortHostHandle> {
+        let session_gen = session.generation;
+        if self.virtual_host_generation.load(Ordering::SeqCst) != session_gen
+            || session.cancel.is_cancelled()
+        {
+            return Err(ThkError::Cancelled);
+        }
+        if self.is_own_virtual_client_port(local_port) {
+            let msg = "Không thể chia sẻ chính cổng ảo đang kết nối tới phòng khác.".to_string();
+            {
+                let mut tok_guard = self
+                    .virtual_host_cancel
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if tok_guard.as_ref().is_some_and(|(g, _)| *g == session_gen) {
+                    *tok_guard = None;
+                }
+            }
+            if self.virtual_host_generation.load(Ordering::SeqCst) == session_gen {
+                let _ = self
+                    .events_tx
+                    .send(LanTunnelEvent::VirtualHostStatusChanged(
+                        VirtualPortHostStatus::Error(msg.clone()),
+                    ));
+            }
+            return Err(ThkError::InvalidInput(msg));
+        }
 
         let (inner_tx, inner_rx) = mpsc::unbounded_channel::<LanTunnelEvent>();
         spawn_gen_event_forwarder(
@@ -619,42 +751,57 @@ impl LanShareCoordinator {
             motd,
             None,
             None,
-            cancel,
+            session.cancel,
             Some(inner_tx),
         )
         .await
         {
             Ok(h) => h,
             Err(err) => {
-                if self.virtual_host_generation.load(Ordering::SeqCst) == session_gen {
-                    *self
+                {
+                    let mut tok_guard = self
                         .virtual_host_cancel
                         .write()
-                        .unwrap_or_else(|e| e.into_inner()) = None;
+                        .unwrap_or_else(|e| e.into_inner());
+                    if tok_guard.as_ref().is_some_and(|(g, _)| *g == session_gen) {
+                        *tok_guard = None;
+                    }
+                }
+                if self.virtual_host_generation.load(Ordering::SeqCst) == session_gen {
                     return Err(err);
                 }
                 return Err(ThkError::Cancelled);
             }
         };
-        if self.virtual_host_generation.load(Ordering::SeqCst) == session_gen {
-            *self
+        {
+            let mut active = self
                 .active_virtual_host
                 .write()
-                .unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
-        } else {
-            handle.stop();
+                .unwrap_or_else(|e| e.into_inner());
+            if self.virtual_host_generation.load(Ordering::SeqCst) == session_gen {
+                *self
+                    .last_announced_port
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(local_port);
+                *active = Some(handle.clone());
+                let mut tok_guard = self
+                    .virtual_host_cancel
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if tok_guard.as_ref().is_some_and(|(g, _)| *g == session_gen) {
+                    *tok_guard = None;
+                }
+                return Ok(handle);
+            }
         }
-        Ok(handle)
+        handle.stop();
+        Err(ThkError::Cancelled)
     }
 
     pub fn stop_virtual_client(&self) {
         self.virtual_client_generation
             .fetch_add(1, Ordering::SeqCst);
-        *self
-            .self_virtual_client_port
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        let cancelled_pending = if let Some(tok) = self
+        let cancelled_pending = if let Some((_, tok)) = self
             .virtual_client_cancel
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -685,17 +832,14 @@ impl LanShareCoordinator {
         }
     }
 
-    pub async fn start_virtual_client(
-        &self,
-        room_code: &str,
-        preferred_port: u16,
-        announce_on_lan: bool,
-    ) -> ThkResult<VirtualPortClientHandle> {
+    /// Synchronously allocates a generation and registers a cancellation token on the caller thread
+    /// before spawning `start_virtual_client_with_session`, preventing start/cancel races.
+    pub fn begin_virtual_client_session(&self) -> PendingLanSession {
         let session_gen = self
             .virtual_client_generation
             .fetch_add(1, Ordering::SeqCst)
             + 1;
-        if let Some(old_tok) = self
+        if let Some((_, old_tok)) = self
             .virtual_client_cancel
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -711,78 +855,111 @@ impl LanShareCoordinator {
         {
             old.stop();
         }
-        *self
-            .self_virtual_client_port
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-
         let cancel = CancellationToken::new();
         *self
             .virtual_client_cancel
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
+            .unwrap_or_else(|e| e.into_inner()) = Some((session_gen, cancel.clone()));
+        PendingLanSession {
+            generation: session_gen,
+            cancel,
+        }
+    }
+
+    pub async fn start_virtual_client(
+        &self,
+        room_code: &str,
+        preferred_port: u16,
+        announce_on_lan: bool,
+    ) -> ThkResult<VirtualPortClientHandle> {
+        let session = self.begin_virtual_client_session();
+        self.start_virtual_client_with_session(session, room_code, preferred_port, announce_on_lan)
+            .await
+    }
+
+    pub async fn start_virtual_client_with_session(
+        &self,
+        session: PendingLanSession,
+        room_code: &str,
+        preferred_port: u16,
+        announce_on_lan: bool,
+    ) -> ThkResult<VirtualPortClientHandle> {
+        let session_gen = session.generation;
+        if self.virtual_client_generation.load(Ordering::SeqCst) != session_gen
+            || session.cancel.is_cancelled()
+        {
+            return Err(ThkError::Cancelled);
+        }
 
         let (inner_tx, inner_rx) = mpsc::unbounded_channel::<LanTunnelEvent>();
-        let client_port_ref = Arc::clone(&self.self_virtual_client_port);
         spawn_gen_event_forwarder(
             Arc::clone(&self.virtual_client_generation),
             session_gen,
             inner_rx,
-            move |ev| {
-                if let LanTunnelEvent::VirtualClientStatusChanged(st) = ev {
-                    match st {
-                        VirtualPortClientStatus::Running(info) => {
-                            *client_port_ref.write().unwrap_or_else(|e| e.into_inner()) =
-                                info.announcing_lan.then_some(info.bound_port);
-                        }
-                        VirtualPortClientStatus::Stopped | VirtualPortClientStatus::Error(_) => {
-                            *client_port_ref.write().unwrap_or_else(|e| e.into_inner()) = None;
-                        }
-                        _ => {}
-                    }
-                }
-            },
+            |_| {},
             |ev| ev,
             self.events_tx.clone(),
         );
 
-        let handle = match start_virtual_port_client_with_cancel(
+        let ports_ref = Arc::clone(&self.self_virtual_client_ports);
+        let on_port_lifecycle: Arc<dyn Fn(Option<u16>) + Send + Sync> = Arc::new(move |port_opt| {
+            let mut guard = ports_ref.write().unwrap_or_else(|e| e.into_inner());
+            match port_opt {
+                Some(port) => {
+                    guard.insert(session_gen, port);
+                }
+                None => {
+                    guard.remove(&session_gen);
+                }
+            }
+        });
+
+        let handle = match start_virtual_port_client_with_port_hook(
             room_code,
             preferred_port,
             announce_on_lan,
-            cancel,
+            session.cancel,
             Some(inner_tx),
+            on_port_lifecycle,
         )
         .await
         {
             Ok(h) => h,
             Err(err) => {
-                if self.virtual_client_generation.load(Ordering::SeqCst) == session_gen {
-                    *self
+                {
+                    let mut tok_guard = self
                         .virtual_client_cancel
                         .write()
-                        .unwrap_or_else(|e| e.into_inner()) = None;
+                        .unwrap_or_else(|e| e.into_inner());
+                    if tok_guard.as_ref().is_some_and(|(g, _)| *g == session_gen) {
+                        *tok_guard = None;
+                    }
+                }
+                if self.virtual_client_generation.load(Ordering::SeqCst) == session_gen {
                     return Err(err);
                 }
                 return Err(ThkError::Cancelled);
             }
         };
-        if self.virtual_client_generation.load(Ordering::SeqCst) == session_gen {
-            if let VirtualPortClientStatus::Running(info) = handle.current_status() {
-                *self
-                    .self_virtual_client_port
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner()) =
-                    info.announcing_lan.then_some(info.bound_port);
-            }
-            *self
+        {
+            let mut active = self
                 .active_virtual_client
                 .write()
-                .unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
-        } else {
-            handle.stop();
+                .unwrap_or_else(|e| e.into_inner());
+            if self.virtual_client_generation.load(Ordering::SeqCst) == session_gen {
+                *active = Some(handle.clone());
+                let mut tok_guard = self
+                    .virtual_client_cancel
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if tok_guard.as_ref().is_some_and(|(g, _)| *g == session_gen) {
+                    *tok_guard = None;
+                }
+                return Ok(handle);
+            }
         }
-        Ok(handle)
+        handle.stop();
+        Err(ThkError::Cancelled)
     }
 
     pub fn stop_tunnel(&self) {
@@ -873,15 +1050,18 @@ impl LanShareCoordinator {
                 return Err(err);
             }
         };
-        if self.tunnel_generation.load(Ordering::SeqCst) == session_gen {
-            *self
+        {
+            let mut active = self
                 .active_tunnel
                 .write()
-                .unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
-        } else {
-            handle.stop();
+                .unwrap_or_else(|e| e.into_inner());
+            if self.tunnel_generation.load(Ordering::SeqCst) == session_gen {
+                *active = Some(handle.clone());
+                return Ok(handle);
+            }
         }
-        Ok(handle)
+        handle.stop();
+        Err(ThkError::Cancelled)
     }
 
     pub fn start_lan_scan(
@@ -889,24 +1069,40 @@ impl LanShareCoordinator {
         runtime: &tokio::runtime::Handle,
         auto_open_tunnel: bool,
     ) -> ThkResult<()> {
-        if self.is_scanning() {
-            return Ok(());
-        }
-        self.auto_open_bore_flag
-            .store(auto_open_tunnel, Ordering::SeqCst);
+        let (sock, scan_gen, cancel) = {
+            let mut cancel_guard = self.scan_cancel.write().unwrap_or_else(|e| e.into_inner());
+            if cancel_guard.is_some() {
+                return Ok(());
+            }
+            self.auto_open_bore_flag
+                .store(auto_open_tunnel, Ordering::SeqCst);
 
-        let std_sock = bind_multicast_lan_socket()?;
-        let sock = {
-            let _guard = runtime.enter();
-            UdpSocket::from_std(std_sock)?
+            let std_sock = bind_multicast_lan_socket()?;
+            let sock = {
+                let _guard = runtime.enter();
+                UdpSocket::from_std(std_sock)?
+            };
+            let scan_gen = self.scan_generation.fetch_add(1, Ordering::SeqCst) + 1;
+            let cancel = CancellationToken::new();
+            *cancel_guard = Some(cancel.clone());
+            (sock, scan_gen, cancel)
         };
-        let scan_gen = self.scan_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let cancel = CancellationToken::new();
-        *self.scan_cancel.write().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
         *self
             .last_announced_port
             .write()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        self.seen_lan_ports
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.suppressed_auto_ports
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.auto_host_failed_at
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
 
         let _ = self
             .events_tx
@@ -951,32 +1147,34 @@ impl LanShareCoordinator {
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
                     == Some(ann.port);
-                let is_self_virtual_client_broadcast = *coord
-                    .self_virtual_client_port
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    == Some(ann.port);
-                if is_self_hosted_broadcast || is_self_virtual_client_broadcast {
+                if is_self_hosted_broadcast || coord.is_own_virtual_client_port(ann.port) {
                     continue;
                 }
 
-                let already_tracked = *coord
-                    .last_announced_port
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    == Some(ann.port);
-                if already_tracked {
+                let now = Instant::now();
+                let already_seen = {
+                    let mut seen = coord
+                        .seen_lan_ports
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    seen.retain(|_, ts| now.saturating_duration_since(*ts) < LAN_WORLD_SEEN_TTL);
+                    let was_present = seen.contains_key(&ann.port);
+                    seen.insert(ann.port, now);
+                    was_present
+                };
+                if already_seen {
                     continue;
                 }
 
-                if !is_local_tcp_port_reachable(ann.port).await {
+                if !is_local_tcp_port_reachable(src_ip, ann.port).await {
+                    coord
+                        .seen_lan_ports
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&ann.port);
                     continue;
                 }
 
-                *coord
-                    .last_announced_port
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(ann.port);
                 *coord
                     .last_detected
                     .write()
@@ -995,31 +1193,51 @@ impl LanShareCoordinator {
                     if cfg.motd.trim().is_empty() {
                         cfg.motd = ann.motd.clone();
                     }
-                    if let Err(err) = coord.start_direct_host(cfg).await {
-                        let _ = coord
-                            .events_tx
-                            .send(LanTunnelEvent::DirectHostStatusChanged(
-                                DirectHostStatus::Error(err.to_string()),
-                            ));
-                    }
+                    let coord_dh = coord.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = coord_dh.start_direct_host(cfg).await {
+                            let _ =
+                                coord_dh
+                                    .events_tx
+                                    .send(LanTunnelEvent::DirectHostStatusChanged(
+                                        DirectHostStatus::Error(err.to_string()),
+                                    ));
+                        }
+                    });
                 }
 
                 if coord.auto_open_virtual_host.load(Ordering::SeqCst) {
-                    let coord_vh = coord.clone();
-                    let ann_port = ann.port;
-                    let ann_motd = ann.motd.clone();
-                    tokio::spawn(async move {
-                        if let Err(err) = coord_vh.start_virtual_host(ann_port, ann_motd).await {
-                            let mut last = coord_vh
-                                .last_announced_port
-                                .write()
-                                .unwrap_or_else(|e| e.into_inner());
-                            if *last == Some(ann_port) {
-                                *last = None;
+                    let suppressed = coord
+                        .suppressed_auto_ports
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(&ann.port);
+                    let in_backoff = coord
+                        .auto_host_failed_at
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&ann.port)
+                        .is_some_and(|ts| ts.elapsed() < AUTO_HOST_RETRY_BACKOFF);
+                    if !suppressed && !in_backoff && !coord.is_virtual_host_busy() {
+                        let coord_vh = coord.clone();
+                        let session = coord_vh.begin_virtual_host_session_inner();
+                        let ann_port = ann.port;
+                        let ann_motd = ann.motd.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = coord_vh
+                                .start_virtual_host_with_session(session, ann_port, ann_motd)
+                                .await
+                            {
+                                if !matches!(err, ThkError::Cancelled) {
+                                    coord_vh
+                                        .auto_host_failed_at
+                                        .write()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(ann_port, Instant::now());
+                                }
                             }
-                            let _ = err;
-                        }
-                    });
+                        });
+                    }
                 }
 
                 if coord.auto_open_bore_flag.load(Ordering::SeqCst) {
@@ -1028,18 +1246,13 @@ impl LanShareCoordinator {
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
-                    if let Err(err) = coord
-                        .start_manual_tunnel(ann.port, srv.as_deref(), sec.as_deref())
-                        .await
-                    {
-                        *coord
-                            .last_announced_port
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner()) = None;
-                        let _ = coord.events_tx.send(LanTunnelEvent::TunnelStatusChanged(
-                            TunnelStatus::Error(err.to_string()),
-                        ));
-                    }
+                    let coord_bore = coord.clone();
+                    let ann_port = ann.port;
+                    tokio::spawn(async move {
+                        let _ = coord_bore
+                            .start_manual_tunnel(ann_port, srv.as_deref(), sec.as_deref())
+                            .await;
+                    });
                 }
             }
 
@@ -1067,7 +1280,24 @@ pub(crate) fn bind_multicast_lan_socket() -> ThkResult<StdUdpSocket> {
         ))
     })?;
     sock.set_nonblocking(true)?;
-    sock.join_multicast_v4(&MC_LAN_MULTICAST_GROUP, &Ipv4Addr::UNSPECIFIED)
-        .map_err(|e| ThkError::Process(format!("Failed joining multicast 224.0.2.60: {e}")))?;
+
+    let mut joined_any = sock
+        .join_multicast_v4(&MC_LAN_MULTICAST_GROUP, &Ipv4Addr::UNSPECIFIED)
+        .is_ok();
+    let snap = detect_local_network_snapshot();
+    for iface in snap.interfaces {
+        if !iface.is_virtual_hypervisor
+            && sock
+                .join_multicast_v4(&MC_LAN_MULTICAST_GROUP, &iface.ipv4)
+                .is_ok()
+        {
+            joined_any = true;
+        }
+    }
+    if !joined_any {
+        return Err(ThkError::Process(
+            "Mạng hiện tại không hỗ trợ quét LAN Multicast (ví dụ 4G/5G không bật Wi-Fi) — hãy nhập cổng thủ công hoặc kết nối Wi-Fi/Hotspot.".into(),
+        ));
+    }
     Ok(sock.into())
 }

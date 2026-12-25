@@ -13,7 +13,7 @@ use thk_core::models::{DownloadProgress, ManagedServer};
 use thk_core::{AppPaths, DownloadManager, SafePath, ThkError, ThkResult};
 use thk_java::{ensure_mojang_java, ensure_optimal_java, probe_java_binary, RequiredJavaSpec};
 use thk_network::{
-    start_bore_tunnel, start_direct_port_host, start_virtual_port_host_with_cancel,
+    start_bore_tunnel, start_direct_port_host, start_virtual_port_host_with_probe_budget,
     BoreTunnelHandle, DirectHostConfig, DirectHostStatus, DirectPortHostHandle, LanTunnelEvent,
     TunnelStatus, VirtualPortHostHandle, VirtualPortHostStatus,
 };
@@ -93,6 +93,13 @@ pub enum ServerSupervisorEvent {
     },
 }
 
+#[derive(Clone)]
+pub struct PendingServerRoomSession {
+    pub generation: u64,
+    pub cancel: CancellationToken,
+    previous_handle: Option<VirtualPortHostHandle>,
+}
+
 struct RunningServerHandle {
     state: Arc<RwLock<ServerRuntimeState>>,
     stats: Arc<RwLock<ServerResourceStats>>,
@@ -101,6 +108,8 @@ struct RunningServerHandle {
     silent_probe_until_ms: Arc<AtomicU64>,
     force_kill: CancellationToken,
     exited_notify: Arc<Notify>,
+    bound_port: u16,
+    bound_ip: Option<IpAddr>,
 }
 
 pub fn sanitize_console_command(raw: &str) -> String {
@@ -185,24 +194,24 @@ pub fn resolve_effective_server_bind_ip(server: &ManagedServer) -> Option<IpAddr
                 .get("server-ip")
                 .map(|v| v.trim())
                 .filter(|v| !v.is_empty())
+                .map(|v| {
+                    v.strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(v)
+                })
                 .and_then(|v| v.parse::<IpAddr>().ok())
                 .filter(|ip| !ip.is_unspecified())
         })
 }
 
 async fn is_local_port_open(bind_ip: Option<IpAddr>, port: u16) -> bool {
-    let mut addrs = Vec::with_capacity(3);
-    if let Some(ip) = bind_ip {
-        addrs.push(SocketAddr::new(ip, port));
-    }
-    let v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
-    if !addrs.contains(&v4) {
-        addrs.push(v4);
-    }
-    let v6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0));
-    if !addrs.contains(&v6) {
-        addrs.push(v6);
-    }
+    let addrs: Vec<SocketAddr> = match bind_ip {
+        Some(ip) if !ip.is_unspecified() => vec![SocketAddr::new(ip, port)],
+        _ => vec![
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0)),
+        ],
+    };
     for addr in addrs {
         let open = timeout(Duration::from_millis(250), TcpStream::connect(addr))
             .await
@@ -225,7 +234,7 @@ pub struct LocalServerSupervisor {
     direct_hosts: Arc<RwLock<HashMap<String, DirectPortHostHandle>>>,
     direct_host_generations: Arc<RwLock<HashMap<String, u64>>>,
     virtual_hosts: Arc<RwLock<HashMap<String, VirtualPortHostHandle>>>,
-    virtual_host_cancels: Arc<RwLock<HashMap<String, CancellationToken>>>,
+    virtual_host_cancels: Arc<RwLock<HashMap<String, (u64, CancellationToken)>>>,
     virtual_host_generations: Arc<RwLock<HashMap<String, u64>>>,
     prefer_optimal_java: Arc<AtomicBool>,
     events_tx: mpsc::UnboundedSender<ServerSupervisorEvent>,
@@ -277,6 +286,14 @@ impl LocalServerSupervisor {
             .unwrap_or_else(|e| e.into_inner())
             .get(server_id)
             .map(|h| h.stats.read().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    pub fn running_server_endpoint(&self, server_id: &str) -> Option<(Option<IpAddr>, u16)> {
+        self.running
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(server_id)
+            .map(|h| (h.bound_ip, h.bound_port))
     }
 
     pub fn console_logs(&self, server_id: &str) -> Vec<String> {
@@ -446,6 +463,8 @@ impl LocalServerSupervisor {
                     silent_probe_until_ms: Arc::clone(&silent_probe_until_ms),
                     force_kill: force_kill.clone(),
                     exited_notify: Arc::clone(&exited_notify),
+                    bound_port: effective_port,
+                    bound_ip: bind_ip,
                 },
             );
         }
@@ -593,7 +612,11 @@ impl LocalServerSupervisor {
                         }
                     }
 
-                    let local_ep = format!("127.0.0.1:{effective_port}");
+                    let local_ep = match bind_ip {
+                        Some(IpAddr::V6(v6)) => format!("[{v6}]:{effective_port}"),
+                        Some(IpAddr::V4(v4)) => format!("{v4}:{effective_port}"),
+                        None => format!("127.0.0.1:{effective_port}"),
+                    };
                     let local_ping_res =
                         thk_network::ping_minecraft_server(&local_ep, Duration::from_millis(1200))
                             .await;
@@ -960,14 +983,9 @@ impl LocalServerSupervisor {
             .unwrap_or(TunnelStatus::Idle)
     }
 
-    pub async fn start_server_virtual_host(
-        &self,
-        server_id: &str,
-        local_port: u16,
-        motd: String,
-        secret_key_b64: Option<&str>,
-        bind_ip: Option<IpAddr>,
-    ) -> ThkResult<VirtualPortHostHandle> {
+    /// Synchronously allocates a generation & registers a cancellation token on the caller thread
+    /// before spawning `start_server_virtual_host_with_session`, preventing start/cancel/rotation races.
+    pub fn begin_server_virtual_host_session(&self, server_id: &str) -> PendingServerRoomSession {
         let session_gen = {
             let mut gens = self
                 .virtual_host_generations
@@ -977,7 +995,7 @@ impl LocalServerSupervisor {
             *entry += 1;
             *entry
         };
-        if let Some(old_tok) = self
+        if let Some((_, old_tok)) = self
             .virtual_host_cancels
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -985,12 +1003,12 @@ impl LocalServerSupervisor {
         {
             old_tok.cancel();
         }
-        if let Some(old) = self
+        let previous_handle = self
             .virtual_hosts
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(server_id)
-        {
+            .remove(server_id);
+        if let Some(ref old) = previous_handle {
             old.stop();
         }
 
@@ -998,7 +1016,67 @@ impl LocalServerSupervisor {
         self.virtual_host_cancels
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(server_id.to_string(), cancel.clone());
+            .insert(server_id.to_string(), (session_gen, cancel.clone()));
+
+        PendingServerRoomSession {
+            generation: session_gen,
+            cancel,
+            previous_handle,
+        }
+    }
+
+    pub async fn start_server_virtual_host(
+        &self,
+        server_id: &str,
+        local_port: u16,
+        motd: String,
+        secret_key_b64: Option<&str>,
+        bind_ip: Option<IpAddr>,
+    ) -> ThkResult<VirtualPortHostHandle> {
+        let session = self.begin_server_virtual_host_session(server_id);
+        self.start_server_virtual_host_with_session(
+            server_id,
+            session,
+            local_port,
+            motd,
+            secret_key_b64,
+            bind_ip,
+        )
+        .await
+    }
+
+    pub async fn start_server_virtual_host_with_session(
+        &self,
+        server_id: &str,
+        session: PendingServerRoomSession,
+        local_port: u16,
+        motd: String,
+        secret_key_b64: Option<&str>,
+        bind_ip: Option<IpAddr>,
+    ) -> ThkResult<VirtualPortHostHandle> {
+        let session_gen = session.generation;
+        let is_still_current = || {
+            self.virtual_host_generations
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(server_id)
+                .copied()
+                .unwrap_or(0)
+                == session_gen
+        };
+        if !is_still_current() || session.cancel.is_cancelled() {
+            return Err(ThkError::Cancelled);
+        }
+
+        if let Some(prev) = session.previous_handle {
+            tokio::select! {
+                _ = session.cancel.cancelled() => return Err(ThkError::Cancelled),
+                _ = prev.stop_and_wait(Duration::from_secs(4)) => {}
+            }
+            if !is_still_current() || session.cancel.is_cancelled() {
+                return Err(ThkError::Cancelled);
+            }
+        }
 
         let (lan_tx, mut lan_rx) = mpsc::unbounded_channel::<LanTunnelEvent>();
         let srv_id = server_id.to_string();
@@ -1024,57 +1102,59 @@ impl LocalServerSupervisor {
             }
         });
 
-        let handle = match start_virtual_port_host_with_cancel(
+        let handle = match start_virtual_port_host_with_probe_budget(
             local_port,
             motd,
             secret_key_b64,
             bind_ip,
-            cancel,
+            Duration::from_secs(8),
+            session.cancel,
             Some(lan_tx),
         )
         .await
         {
             Ok(h) => h,
             Err(err) => {
-                let still_current = self
-                    .virtual_host_generations
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(server_id)
-                    .copied()
-                    .unwrap_or(0)
-                    == session_gen;
-                if still_current {
-                    self.virtual_host_cancels
+                {
+                    let mut cancels = self
+                        .virtual_host_cancels
                         .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(server_id);
+                        .unwrap_or_else(|e| e.into_inner());
+                    if cancels
+                        .get(server_id)
+                        .is_some_and(|(g, _)| *g == session_gen)
+                    {
+                        cancels.remove(server_id);
+                    }
+                }
+                if is_still_current() {
                     return Err(err);
                 }
                 return Err(ThkError::Cancelled);
             }
         };
-        let still_current = self
-            .virtual_host_generations
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(server_id)
-            .copied()
-            .unwrap_or(0)
-            == session_gen;
-        if still_current {
-            self.virtual_hosts
+        {
+            let mut hosts = self
+                .virtual_hosts
                 .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(server_id.to_string(), handle.clone());
-        } else {
-            self.virtual_host_cancels
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(server_id);
-            handle.stop();
+                .unwrap_or_else(|e| e.into_inner());
+            if is_still_current() {
+                hosts.insert(server_id.to_string(), handle.clone());
+                let mut cancels = self
+                    .virtual_host_cancels
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if cancels
+                    .get(server_id)
+                    .is_some_and(|(g, _)| *g == session_gen)
+                {
+                    cancels.remove(server_id);
+                }
+                return Ok(handle);
+            }
         }
-        Ok(handle)
+        handle.stop();
+        Err(ThkError::Cancelled)
     }
 
     pub fn stop_server_virtual_host(&self, server_id: &str) {
@@ -1086,7 +1166,7 @@ impl LocalServerSupervisor {
             let entry = gens.entry(server_id.to_string()).or_insert(0);
             *entry += 1;
         }
-        let cancelled_pending = if let Some(tok) = self
+        let cancelled_pending = if let Some((_, tok)) = self
             .virtual_host_cancels
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -1271,6 +1351,24 @@ impl LocalServerSupervisor {
             handle.stop();
         }
 
+        {
+            let mut gens = self
+                .virtual_host_generations
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            for g in gens.values_mut() {
+                *g = g.saturating_add(1);
+            }
+        }
+        let mut cancel_guard = self
+            .virtual_host_cancels
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        for (_, (_, tok)) in cancel_guard.drain() {
+            tok.cancel();
+        }
+        drop(cancel_guard);
+
         let mut virtual_guard = self
             .virtual_hosts
             .write()
@@ -1447,9 +1545,8 @@ fn spawn_server_output_reader<R>(
                 guard.push_back(line.clone());
             }
 
-            let is_ready_log = (line.contains("Done (")
-                && (line.contains("For help") || line.contains(")!")))
-                || line.contains("Listening on /");
+            let is_ready_log =
+                line.contains("Done (") && (line.contains("For help") || line.contains(")!"));
             if is_ready_log {
                 let transitioned = {
                     let mut st = state.write().unwrap_or_else(|e| e.into_inner());

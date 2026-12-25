@@ -27,7 +27,8 @@ pub use ftp_mod_sync::{
 pub use lan_tunnel::{
     is_local_interface_ipv4, normalize_bore_server_input, parse_lan_announcement,
     start_bore_tunnel, BoreTunnelHandle, LanShareCoordinator, LanTunnelEvent, LanWorldAnnouncement,
-    TunnelStatus, DEFAULT_BORE_SERVER, MC_LAN_MULTICAST_GROUP, MC_LAN_MULTICAST_PORT,
+    PendingLanSession, TunnelStatus, DEFAULT_BORE_SERVER, MC_LAN_MULTICAST_GROUP,
+    MC_LAN_MULTICAST_PORT,
 };
 pub use ping::{
     decode_varint_slice, detect_primary_lan_ipv4, encode_varint, parse_chat_component_to_spans,
@@ -38,9 +39,10 @@ pub use virtual_port::{
     decode_room_ticket, derive_permanent_room_code, encode_room_ticket,
     generate_virtual_room_secret_key, normalize_room_code_input, parse_virtual_room_secret_key,
     start_virtual_port_client, start_virtual_port_client_with_cancel, start_virtual_port_host,
-    start_virtual_port_host_with_cancel, start_virtual_port_host_with_key, VirtualPortClientHandle,
-    VirtualPortClientInfo, VirtualPortClientStatus, VirtualPortHostHandle, VirtualPortHostInfo,
-    VirtualPortHostStatus, VirtualRoomTicket, VIRTUAL_PORT_ALPN,
+    start_virtual_port_host_with_cancel, start_virtual_port_host_with_key,
+    start_virtual_port_host_with_probe_budget, VirtualPortClientHandle, VirtualPortClientInfo,
+    VirtualPortClientStatus, VirtualPortHostHandle, VirtualPortHostInfo, VirtualPortHostStatus,
+    VirtualRoomTicket, VIRTUAL_PORT_ALPN,
 };
 
 #[cfg(test)]
@@ -319,5 +321,25 @@ mod tests {
         assert!(normalize_bore_server_input(Some("my-relay.example.com:9999")).is_err());
         assert!(normalize_bore_server_input(Some("[2604:a880::1]:9999")).is_err());
         assert!(normalize_bore_server_input(Some("bad host.com")).is_err());
+    }
+
+    #[tokio::test]
+    async fn sync_session_cancel_before_start_prevents_resurrection() {
+        let (coord, _rx) = LanShareCoordinator::new();
+        let host_session = coord.begin_virtual_host_session();
+        coord.stop_virtual_host();
+        let host_res = coord
+            .start_virtual_host_with_session(host_session, 25565, "World".into())
+            .await;
+        assert!(matches!(host_res, Err(thk_core::ThkError::Cancelled)));
+
+        let client_session = coord.begin_virtual_client_session();
+        coord.stop_virtual_client();
+        let secret = generate_virtual_room_secret_key();
+        let code = derive_permanent_room_code(&secret).unwrap();
+        let client_res = coord
+            .start_virtual_client_with_session(client_session, &code, 0, false)
+            .await;
+        assert!(matches!(client_res, Err(thk_core::ThkError::Cancelled)));
     }
 }

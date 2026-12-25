@@ -484,4 +484,82 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn quick_play_detection_handles_snapshots_releases_legacy_and_ipv6() {
+        let make_vj = |id: &str, game_args: Option<Vec<serde_json::Value>>| {
+            crate::vanilla::VanillaVersionJson {
+                id: id.to_string(),
+                main_class: "net.minecraft.client.main.Main".into(),
+                java_version: None,
+                asset_index: None,
+                assets: None,
+                downloads: None,
+                libraries: Vec::new(),
+                minecraft_arguments: None,
+                arguments: game_args.map(|game| crate::vanilla::MojangArguments {
+                    game,
+                    jvm: Vec::new(),
+                }),
+            }
+        };
+
+        assert!(crate::supervisor::supports_quick_play(&make_vj(
+            "23w14a", None
+        )));
+        assert!(crate::supervisor::supports_quick_play(&make_vj(
+            "24w40a", None
+        )));
+        assert!(crate::supervisor::supports_quick_play(&make_vj(
+            "25w04a", None
+        )));
+        assert!(crate::supervisor::supports_quick_play(&make_vj(
+            "1.20.4", None
+        )));
+        assert!(crate::supervisor::supports_quick_play(&make_vj(
+            "26.1", None
+        )));
+        assert!(!crate::supervisor::supports_quick_play(&make_vj(
+            "23w13a", None
+        )));
+        assert!(!crate::supervisor::supports_quick_play(&make_vj(
+            "1.19.4", None
+        )));
+        assert!(!crate::supervisor::supports_quick_play(&make_vj(
+            "rd-132211",
+            None
+        )));
+        assert!(!crate::supervisor::supports_quick_play(&make_vj(
+            "inf-20100618",
+            None
+        )));
+        assert!(crate::supervisor::supports_quick_play(&make_vj(
+            "custom-modded",
+            Some(vec![serde_json::json!({
+                "rules": [{"action": "allow", "features": {"is_quick_play_multiplayer": true}}],
+                "value": ["--quickPlayMultiplayer", "${quickPlayMultiplayer}"]
+            })])
+        )));
+
+        assert_eq!(
+            crate::supervisor::split_legacy_server_addr("127.0.0.1:25570"),
+            ("127.0.0.1", "25570")
+        );
+        assert_eq!(
+            crate::supervisor::split_legacy_server_addr("example.com:"),
+            ("example.com", "25565")
+        );
+        assert_eq!(
+            crate::supervisor::split_legacy_server_addr("[::1]:25577"),
+            ("::1", "25577")
+        );
+        assert_eq!(
+            crate::supervisor::split_legacy_server_addr("[::1]"),
+            ("::1", "25565")
+        );
+        assert_eq!(
+            crate::supervisor::split_legacy_server_addr("2001:db8::1"),
+            ("2001:db8::1", "25565")
+        );
+    }
 }

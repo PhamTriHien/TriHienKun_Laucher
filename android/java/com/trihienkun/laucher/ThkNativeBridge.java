@@ -76,8 +76,12 @@ public final class ThkNativeBridge {
     public static native void nativeReportClipboardText(
         String filesDir,
         String target,
-        String text
+        String requestId,
+        String text,
+        boolean focusUnavailable
     );
+
+    public static native void nativeReportKeepAliveStopped(String filesDir);
 
     public static native void nativeStartGameJvm(
         Context appContext,

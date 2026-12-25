@@ -172,7 +172,7 @@ pub fn render_mobile_game_screen(app: &mut LauncherAppState, ui: &mut egui::Ui) 
     let ctx = ui.ctx().clone();
     let active_session = app.instance_supervisor.active_mobile_session();
     let session_handle = active_session.as_ref().map(|(_, s)| s.clone());
-    let game_running = !app.instance_supervisor.running_keys().is_empty();
+    let game_running = session_handle.is_some();
 
     let central_frame = if game_running {
         Frame::NONE
@@ -1864,13 +1864,9 @@ pub fn render_mobile_floating_menu(app: &mut LauncherAppState, ctx: &egui::Conte
                                         .clicked()
                                     {
                                         app.click_sfx();
-                                        let session = app
-                                            .instance_supervisor
-                                            .active_mobile_session()
-                                            .map(|(_, s)| s);
-                                        app.mobile_game.reset_transient_inputs(session.as_ref());
-                                        app.mobile_game.hub_visible_over_game =
+                                        let next_hub_visible =
                                             !app.mobile_game.hub_visible_over_game;
+                                        app.set_mobile_hub_visible(next_hub_visible);
                                         app.mobile_game.floating_menu_expanded = false;
                                     }
 
@@ -2079,6 +2075,16 @@ impl LauncherAppState {
         }
     }
 
+    pub fn set_mobile_hub_visible(&mut self, hub_visible: bool) {
+        let session = self
+            .instance_supervisor
+            .active_mobile_session()
+            .map(|(_, s)| s);
+        self.mobile_game.reset_transient_inputs(session.as_ref());
+        self.mobile_game.hub_visible_over_game = hub_visible;
+        crate::dialogs::sync_mobile_game_surface_front(!hub_visible);
+    }
+
     pub fn open_mobile_game_screen(&mut self, edit_immediately: bool) {
         self.mobile_game.screen_open = true;
         self.mobile_game.hub_visible_over_game = false;
@@ -2087,11 +2093,12 @@ impl LauncherAppState {
             self.mobile_game.controls_hidden = false;
             self.mobile_game.selected_btn_idx = Some(0);
         }
+        crate::dialogs::sync_mobile_game_surface_front(true);
     }
 
     pub fn is_mobile_game_viewport_transparent(&self) -> bool {
         self.mobile_game.screen_open
             && !self.mobile_game.hub_visible_over_game
-            && !self.instance_supervisor.running_keys().is_empty()
+            && self.instance_supervisor.active_mobile_session().is_some()
     }
 }

@@ -1501,3 +1501,34 @@ fn pasted_room_code_normalizes_clears_error_and_ignores_empty_clipboard() {
         );
     });
 }
+
+#[test]
+fn auto_update_waits_for_active_online_room_and_unicode_paste_normalizes() {
+    with_test_state(|app, _root| {
+        assert!(app.is_idle_for_auto_update());
+        assert!(!app.has_active_online_room());
+        assert!(app.active_online_room_badge_text().is_none());
+
+        app.lan_modal.virtual_client_status =
+            thk_network::VirtualPortClientStatus::Connecting { preferred_port: 0 };
+        assert!(app.has_active_online_room());
+        assert!(!app.is_idle_for_auto_update());
+        assert!(app.active_online_room_badge_text().is_some());
+
+        app.lan_modal.virtual_client_status = thk_network::VirtualPortClientStatus::Idle;
+        app.lan_modal.scanner_active = true;
+        assert!(!app.is_idle_for_auto_update());
+        app.lan_modal.scanner_active = false;
+        assert!(app.is_idle_for_auto_update());
+
+        let secret = thk_network::generate_virtual_room_secret_key();
+        let expected = thk_network::derive_permanent_room_code(&secret).expect("valid room code");
+        let with_zwsp = format!(
+            "\u{FEFF}{}\u{200B}{}\u{00A0}",
+            &expected[..8],
+            &expected[8..]
+        );
+        app.apply_pasted_lan_join_room_code(&with_zwsp);
+        assert_eq!(app.lan_modal.virtual_join_code_input, expected);
+    });
+}

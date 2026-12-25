@@ -72,6 +72,9 @@ pub fn render_all_modals(app: &mut LauncherAppState, ctx: &egui::Context) {
     if app.show_close_confirm_modal {
         render_close_confirm_modal(app, ctx);
     }
+    if app.servers.confirm_regen_room_server_id.is_some() {
+        render_server_regen_room_confirm_modal(app, ctx);
+    }
     crate::views::modpacks::render_modpack_modals(app, ctx);
 }
 
@@ -1669,6 +1672,31 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                 app.click_sfx();
                                 app.lan_modal.virtual_mode = next_mode;
                             }
+                            if app.lan_modal.virtual_mode == VirtualPortUiMode::Host
+                                && (v_client_running || v_client_connecting)
+                            {
+                                ui.add_space(4.0);
+                                badge(
+                                    ui,
+                                    app.i18n.tr(
+                                        "Tab Vào Phòng đang hoạt động",
+                                        "Join Room tab is active",
+                                    ),
+                                    ACCENT_EMERALD,
+                                );
+                            } else if app.lan_modal.virtual_mode == VirtualPortUiMode::Join
+                                && (v_host_running || v_host_starting)
+                            {
+                                ui.add_space(4.0);
+                                badge(
+                                    ui,
+                                    app.i18n.tr(
+                                        "Tab Tạo Phòng đang mở phòng",
+                                        "Host Room tab is active",
+                                    ),
+                                    ACCENT_EMERALD,
+                                );
+                            }
                             ui.add_space(6.0);
 
                             match app.lan_modal.virtual_mode {
@@ -1766,6 +1794,8 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                                     app.lan_modal.virtual_host_status =
                                                         VirtualPortHostStatus::Idle;
                                                 }
+                                                let port_enter = port_resp.lost_focus()
+                                                    && ui.input(|i| i.key_pressed(Key::Enter));
                                                 let btn_icon = if is_error {
                                                     VectorIcon::Refresh
                                                 } else {
@@ -1784,6 +1814,7 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                                 };
                                                 if primary_icon_button(ui, btn_icon, btn_lbl)
                                                     .clicked()
+                                                    || port_enter
                                                 {
                                                     ask_toggle_v_host = true;
                                                 }
@@ -1842,6 +1873,7 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                                 st_clone,
                                                 VirtualPortClientStatus::Error(_)
                                             );
+                                            let mut submit_join_on_enter = false;
                                             ui.horizontal_wrapped(|ui| {
                                                 let code_lbl = ui.label(
                                                     RichText::new(
@@ -1866,11 +1898,21 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                                         .desired_width(code_w),
                                                     )
                                                     .labelled_by(code_lbl.id);
-                                                if is_error && code_resp.changed() {
-                                                    app.lan_modal.virtual_client_status =
-                                                        VirtualPortClientStatus::Idle;
+                                                if code_resp.changed() {
+                                                    #[cfg(target_os = "android")]
+                                                    {
+                                                        app.pending_clipboard_paste = None;
+                                                    }
+                                                    if is_error {
+                                                        app.lan_modal.virtual_client_status =
+                                                            VirtualPortClientStatus::Idle;
+                                                    }
                                                 }
-                                                #[cfg(target_os = "android")]
+                                                if code_resp.lost_focus()
+                                                    && ui.input(|i| i.key_pressed(Key::Enter))
+                                                {
+                                                    submit_join_on_enter = true;
+                                                }
                                                 if secondary_icon_button(
                                                     ui,
                                                     VectorIcon::Copy,
@@ -1879,7 +1921,10 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                                 .clicked()
                                                 {
                                                     app.click_sfx();
+                                                    #[cfg(target_os = "android")]
                                                     app.request_paste_lan_join_room_code();
+                                                    #[cfg(not(target_os = "android"))]
+                                                    app.paste_lan_join_room_code_from_desktop();
                                                 }
                                                 if !app.lan_modal.virtual_join_code_input.is_empty()
                                                     && secondary_icon_button(
@@ -1916,6 +1961,11 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                                     app.lan_modal.virtual_client_status =
                                                         VirtualPortClientStatus::Idle;
                                                 }
+                                                if join_port_resp.lost_focus()
+                                                    && ui.input(|i| i.key_pressed(Key::Enter))
+                                                {
+                                                    submit_join_on_enter = true;
+                                                }
                                                 crate::views::wrapped_checkbox(
                                                     ui,
                                                     &mut app.lan_modal.virtual_join_announce_lan,
@@ -1937,6 +1987,7 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                                 app.i18n.tr("Vào Phòng Ngay", "Connect Room")
                                             };
                                             if primary_icon_button(ui, btn_icon, btn_lbl).clicked()
+                                                || submit_join_on_enter
                                             {
                                                 ask_toggle_v_client = true;
                                             }
@@ -1960,8 +2011,15 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                             });
                                         }
                                         VirtualPortClientStatus::Running(info) => {
+                                            let target_prof = app
+                                                .selected_profile()
+                                                .map(|p| p.name.clone());
                                             if let Some(action) = render_virtual_client_active_ui(
-                                                ui, &app.i18n, info,
+                                                ui,
+                                                &app.i18n,
+                                                info,
+                                                app.lan_modal.virtual_join_announce_lan,
+                                                target_prof.as_deref(),
                                             ) {
                                                 match action {
                                                     VirtualClientUiAction::CopyAddress(ep) => {
@@ -2015,9 +2073,11 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                 });
         });
     if let Some(ep) = launch_room_ep {
-        open = false;
         app.click_sfx();
-        app.launch_selected_profile(Some(ep));
+        app.lan_modal.last_quick_play_room_endpoint = Some(ep.clone());
+        if app.launch_selected_profile(Some(ep)) {
+            open = false;
+        }
     }
     app.show_lan_modal &= open;
 }
@@ -2472,12 +2532,16 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                         "Keep network & active sessions alive when screen turns off",
                                     )
                                     .to_string();
-                                changed |= crate::views::wrapped_checkbox(
+                                let keep_toggled = crate::views::wrapped_checkbox(
                                     ui,
                                     &mut app.settings.mobile_keep_alive,
                                     RichText::new(keep_lbl).strong(),
                                 )
                                 .changed();
+                                if keep_toggled {
+                                    app.android_keep_alive_user_stopped = false;
+                                    changed = true;
+                                }
 
                                 let overlay_lbl = app
                                     .i18n
@@ -3216,6 +3280,7 @@ fn render_close_confirm_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
     let safe_rect = crate::views::safe_content_rect(ctx);
     let modal_w = 420.0_f32.min((safe_rect.width() - 24.0).max(140.0));
     let max_modal_h = (safe_rect.height() - 36.0).max(120.0);
+    let room_active = app.has_active_online_room();
     egui::Modal::new(egui::Id::unique("thk_close_confirm_modal")).show(ctx, |ui| {
         ui.set_width(modal_w);
         ScrollArea::vertical()
@@ -3231,23 +3296,37 @@ fn render_close_confirm_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                 );
                 ui.add_space(4.0);
                 ui.label(app.i18n.t("settings.close_ask_desc"));
+                if room_active {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(app.i18n.tr(
+                            "Cảnh báo: Đang có Phòng Online hoạt động. Thoát hoàn toàn sẽ ngắt kết nối cổng phòng và đá người chơi ra khỏi phiên hiện tại — hãy thu xuống khay hệ thống để giữ phòng chạy nền.",
+                            "Warning: An Online Room is currently active. Quitting completely will terminate the room tunnel and disconnect players — minimize to tray to keep it running.",
+                        ))
+                        .color(ACCENT_AMBER)
+                        .strong(),
+                    );
+                }
                 ui.add_space(8.0);
-                crate::views::wrapped_checkbox(
-                    ui,
-                    &mut app.remember_close_choice,
-                    app.i18n.t("settings.remember_choice"),
-                );
-                ui.add_space(10.0);
+                if app.has_system_tray && !room_active {
+                    crate::views::wrapped_checkbox(
+                        ui,
+                        &mut app.remember_close_choice,
+                        app.i18n.t("settings.remember_choice"),
+                    );
+                    ui.add_space(10.0);
+                }
 
                 ui.horizontal_wrapped(|ui| {
-                    if primary_icon_button(
-                        ui,
-                        VectorIcon::Download,
-                        app.i18n.t("settings.close_tray"),
-                    )
-                    .clicked()
+                    if app.has_system_tray
+                        && primary_icon_button(
+                            ui,
+                            VectorIcon::Download,
+                            app.i18n.t("settings.close_tray"),
+                        )
+                        .clicked()
                     {
-                        if app.remember_close_choice {
+                        if app.remember_close_choice && !room_active {
                             app.settings.close_behavior = CloseBehavior::MinimizeToTray;
                             app.persist_settings();
                         }
@@ -3259,7 +3338,7 @@ fn render_close_confirm_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                     if danger_icon_button(ui, VectorIcon::Stop, app.i18n.t("settings.close_quit"))
                         .clicked()
                     {
-                        if app.remember_close_choice {
+                        if app.remember_close_choice && !room_active {
                             app.settings.close_behavior = CloseBehavior::Quit;
                             app.persist_settings();
                         }
@@ -3274,6 +3353,76 @@ fn render_close_confirm_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                 });
             });
     });
+}
+
+fn render_server_regen_room_confirm_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
+    let Some(ref target_srv_id) = app.servers.confirm_regen_room_server_id else {
+        return;
+    };
+    let srv_name = app
+        .servers
+        .servers
+        .iter()
+        .find(|s| &s.id == target_srv_id)
+        .map(|s| s.name.clone())
+        .unwrap_or_default();
+    let safe_rect = crate::views::safe_content_rect(ctx);
+    let modal_w = 420.0_f32.min((safe_rect.width() - 24.0).max(140.0));
+    let max_modal_h = (safe_rect.height() - 36.0).max(120.0);
+    let mut confirm = false;
+    let mut cancel = false;
+
+    egui::Modal::new(egui::Id::unique("thk_confirm_regen_room_modal")).show(ctx, |ui| {
+        ui.set_width(modal_w);
+        ScrollArea::vertical()
+            .id_salt("confirm_regen_room_scroll")
+            .max_height(max_modal_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_max_width(modal_w);
+                ui.heading(
+                    RichText::new(app.i18n.tr(
+                        "Xác nhận đổi Mã Phòng cố định?",
+                        "Rotate Permanent Room Code?",
+                    ))
+                    .size(17.0)
+                    .strong(),
+                );
+                ui.add_space(6.0);
+                ui.label(if app.settings.language == Language::Vi {
+                    format!(
+                        "Máy chủ '{srv_name}' sẽ được cấp Mã Phòng cố định hoàn toàn mới. Mã cũ sẽ ngừng hoạt động vĩnh viễn và bạn bè cần dán mã mới để kết nối."
+                    )
+                } else {
+                    format!(
+                        "Server '{srv_name}' will receive a brand-new permanent Room Code. The old code will stop working permanently and friends will need the new code."
+                    )
+                });
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    if danger_icon_button(
+                        ui,
+                        VectorIcon::Refresh,
+                        app.i18n.tr("Xác nhận đổi mã", "Confirm Rotate"),
+                    )
+                    .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if secondary_button(ui, app.i18n.t("common.cancel")).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+    });
+
+    if confirm {
+        app.servers.confirm_regen_room_server_id = None;
+        app.click_sfx();
+        app.regenerate_selected_server_room_code();
+    } else if cancel {
+        app.servers.confirm_regen_room_server_id = None;
+    }
 }
 
 fn render_server_eula_confirm_modal(app: &mut LauncherAppState, ctx: &egui::Context) {

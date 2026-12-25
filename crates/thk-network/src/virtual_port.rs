@@ -1,6 +1,6 @@
 use crate::direct_host::{
     detect_local_network_snapshot, format_lan_announcement, is_tcp_addr_reachable,
-    send_lan_multicast_frame_with_ttl,
+    send_lan_multicast_frame_with_ttl, strip_lan_tags_iteratively,
 };
 use crate::lan_tunnel::{is_local_interface_ipv4, LanTunnelEvent};
 use crate::ping::strip_section_codes;
@@ -10,27 +10,29 @@ use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use iroh::endpoint::{presets, Connection, ConnectionError, RecvStream, SendStream};
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, Watcher};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use thk_core::{ThkError, ThkResult};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 pub const VIRTUAL_PORT_ALPN: &[u8] = b"thk-mc-vport/1";
 const ROOM_TICKET_PREFIX: &str = "thk1_";
 const ROOM_TICKET_VERSION: u8 = 1;
+const MAX_ENCODED_TICKET_CHARS: usize = 32 * 1024;
 const MAX_DECOMPRESSED_TICKET_BYTES: u64 = 16 * 1024;
 const STREAM_OPEN_MAGIC: u8 = 0x01;
 const LAN_BROADCAST_INTERVAL: Duration = Duration::from_millis(1500);
+const HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VirtualRoomTicket {
@@ -61,11 +63,25 @@ pub enum VirtualPortHostStatus {
 pub struct VirtualPortHostHandle {
     cancel: CancellationToken,
     status: Arc<RwLock<VirtualPortHostStatus>>,
+    stopped: Arc<AtomicBool>,
+    stopped_notify: Arc<Notify>,
 }
 
 impl VirtualPortHostHandle {
     pub fn stop(&self) {
         self.cancel.cancel();
+    }
+
+    pub async fn stop_and_wait(&self, wait_timeout: Duration) {
+        self.cancel.cancel();
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let notified = self.stopped_notify.notified();
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let _ = timeout(wait_timeout, notified).await;
     }
 
     pub fn current_status(&self) -> VirtualPortHostStatus {
@@ -99,11 +115,25 @@ pub enum VirtualPortClientStatus {
 pub struct VirtualPortClientHandle {
     cancel: CancellationToken,
     status: Arc<RwLock<VirtualPortClientStatus>>,
+    stopped: Arc<AtomicBool>,
+    stopped_notify: Arc<Notify>,
 }
 
 impl VirtualPortClientHandle {
     pub fn stop(&self) {
         self.cancel.cancel();
+    }
+
+    pub async fn stop_and_wait(&self, wait_timeout: Duration) {
+        self.cancel.cancel();
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let notified = self.stopped_notify.notified();
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let _ = timeout(wait_timeout, notified).await;
     }
 
     pub fn current_status(&self) -> VirtualPortClientStatus {
@@ -114,13 +144,17 @@ impl VirtualPortClientHandle {
     }
 }
 
+fn is_ignorable_room_code_char(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
+        )
+}
+
 fn sanitize_room_motd(raw: &str) -> String {
     let stripped = strip_section_codes(raw);
-    let cleaned: String = stripped
-        .replace("[/MOTD]", "")
-        .replace("[MOTD]", "")
-        .replace("[/AD]", "")
-        .replace("[AD]", "")
+    let cleaned: String = strip_lan_tags_iteratively(&stripped)
         .chars()
         .filter(|c| !c.is_control())
         .take(80)
@@ -155,21 +189,21 @@ pub fn encode_room_ticket(addr: &EndpointAddr, motd: &str) -> ThkResult<String> 
 }
 
 pub fn normalize_room_code_input(raw: &str) -> String {
-    let mut trimmed = raw.trim();
+    let mut trimmed = raw.trim_matches(is_ignorable_room_code_char);
     loop {
         if trimmed.len() >= 2
             && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
                 || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
                 || (trimmed.starts_with('`') && trimmed.ends_with('`')))
         {
-            trimmed = trimmed[1..trimmed.len() - 1].trim();
+            trimmed = trimmed[1..trimmed.len() - 1].trim_matches(is_ignorable_room_code_char);
         } else {
             break;
         }
     }
     let compact: String = trimmed
         .chars()
-        .filter(|c| !c.is_ascii_whitespace())
+        .filter(|c| !is_ignorable_room_code_char(*c))
         .collect();
     if compact
         .get(..ROOM_TICKET_PREFIX.len())
@@ -190,6 +224,11 @@ pub fn decode_room_ticket(raw: &str) -> ThkResult<VirtualRoomTicket> {
     if trimmed.is_empty() {
         return Err(ThkError::InvalidInput(
             "Mã phòng không được để trống.".into(),
+        ));
+    }
+    if trimmed.len() > MAX_ENCODED_TICKET_CHARS {
+        return Err(ThkError::InvalidInput(
+            "Mã phòng vượt quá kích thước cho phép.".into(),
         ));
     }
 
@@ -360,33 +399,66 @@ async fn bridge_tcp_and_quic(
     let _ = tcp.set_nodelay(true);
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
     let half_abort = cancel.child_token();
+    let had_error = Arc::new(AtomicBool::new(false));
+    let to_tcp_done = Arc::new(Notify::new());
+    let to_quic_done = Arc::new(Notify::new());
 
     let abort_a = half_abort.clone();
+    let err_a = Arc::clone(&had_error);
+    let done_a = Arc::clone(&to_tcp_done);
+    let peer_done_a = Arc::clone(&to_quic_done);
     let to_tcp = async move {
-        let res = tokio::select! {
-            _ = abort_a.cancelled() => Ok(0),
-            r = tokio::io::copy(&mut quic_recv, &mut tcp_write) => r,
+        let res = {
+            let mut copy_fut = std::pin::pin!(tokio::io::copy(&mut quic_recv, &mut tcp_write));
+            tokio::select! {
+                _ = abort_a.cancelled() => Ok(0),
+                r = &mut copy_fut => r,
+                _ = async {
+                    peer_done_a.notified().await;
+                    tokio::time::sleep(HALF_CLOSE_DRAIN_TIMEOUT).await;
+                } => {
+                    abort_a.cancel();
+                    Ok(0)
+                }
+            }
         };
         let _ = tcp_write.shutdown().await;
         if res.is_err() {
-            let _ = quic_recv.stop(0u32.into());
+            err_a.store(true, Ordering::SeqCst);
+            let _ = quic_recv.stop(1u32.into());
             abort_a.cancel();
         }
+        done_a.notify_waiters();
         res
     };
 
     let abort_b = half_abort.clone();
+    let err_b = Arc::clone(&had_error);
+    let done_b = Arc::clone(&to_quic_done);
+    let peer_done_b = Arc::clone(&to_tcp_done);
     let to_quic = async move {
-        let res = tokio::select! {
-            _ = abort_b.cancelled() => Ok(0),
-            r = tokio::io::copy(&mut tcp_read, &mut quic_send) => r,
+        let res = {
+            let mut copy_fut = std::pin::pin!(tokio::io::copy(&mut tcp_read, &mut quic_send));
+            tokio::select! {
+                _ = abort_b.cancelled() => Ok(0),
+                r = &mut copy_fut => r,
+                _ = async {
+                    peer_done_b.notified().await;
+                    tokio::time::sleep(HALF_CLOSE_DRAIN_TIMEOUT).await;
+                } => {
+                    abort_b.cancel();
+                    Ok(0)
+                }
+            }
         };
-        if res.is_err() {
-            let _ = quic_send.reset(0u32.into());
+        if res.is_err() || err_b.load(Ordering::SeqCst) {
+            err_b.store(true, Ordering::SeqCst);
+            let _ = quic_send.reset(1u32.into());
             abort_b.cancel();
         } else {
             let _ = quic_send.finish();
         }
+        done_b.notify_waiters();
         res
     };
 
@@ -422,6 +494,35 @@ async fn find_reachable_local_target(
         }
     }
     None
+}
+
+async fn find_reachable_local_target_with_retry(
+    bind_ip: Option<IpAddr>,
+    port: u16,
+    probe_timeout: Duration,
+    retry_budget: Duration,
+    cancel: &CancellationToken,
+) -> Result<Option<SocketAddr>, ThkError> {
+    let deadline = Instant::now() + retry_budget;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(ThkError::Cancelled);
+        }
+        let probed = tokio::select! {
+            _ = cancel.cancelled() => return Err(ThkError::Cancelled),
+            res = find_reachable_local_target(bind_ip, port, probe_timeout) => res,
+        };
+        if probed.is_some() {
+            return Ok(probed);
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(ThkError::Cancelled),
+            _ = tokio::time::sleep(Duration::from_millis(350)) => {}
+        }
+    }
 }
 
 async fn connect_local_target(primary: SocketAddr, candidates: &[SocketAddr]) -> Option<TcpStream> {
@@ -549,11 +650,43 @@ pub async fn start_virtual_port_host_with_cancel(
     cancel: CancellationToken,
     events_tx: Option<mpsc::UnboundedSender<LanTunnelEvent>>,
 ) -> ThkResult<VirtualPortHostHandle> {
+    start_virtual_port_host_with_probe_budget(
+        local_port,
+        motd,
+        secret_key_b64,
+        bind_ip,
+        Duration::ZERO,
+        cancel,
+        events_tx,
+    )
+    .await
+}
+
+/// Opens a virtual port host allowing up to `probe_retry_budget` for the local server port to finish binding.
+pub async fn start_virtual_port_host_with_probe_budget(
+    local_port: u16,
+    motd: String,
+    secret_key_b64: Option<&str>,
+    bind_ip: Option<IpAddr>,
+    probe_retry_budget: Duration,
+    cancel: CancellationToken,
+    events_tx: Option<mpsc::UnboundedSender<LanTunnelEvent>>,
+) -> ThkResult<VirtualPortHostHandle> {
     let secret = match secret_key_b64 {
         Some(raw) => Some(SecretKey::from_bytes(&parse_virtual_room_secret_key(raw)?)),
         None => None,
     };
-    start_virtual_port_host_inner(local_port, motd, secret, bind_ip, false, cancel, events_tx).await
+    start_virtual_port_host_inner_with_budget(
+        local_port,
+        motd,
+        secret,
+        bind_ip,
+        false,
+        probe_retry_budget,
+        cancel,
+        events_tx,
+    )
+    .await
 }
 
 pub(crate) async fn start_virtual_port_host_inner(
@@ -562,6 +695,30 @@ pub(crate) async fn start_virtual_port_host_inner(
     secret_key: Option<SecretKey>,
     bind_ip: Option<IpAddr>,
     offline_local_only: bool,
+    cancel: CancellationToken,
+    events_tx: Option<mpsc::UnboundedSender<LanTunnelEvent>>,
+) -> ThkResult<VirtualPortHostHandle> {
+    start_virtual_port_host_inner_with_budget(
+        local_port,
+        motd,
+        secret_key,
+        bind_ip,
+        offline_local_only,
+        Duration::ZERO,
+        cancel,
+        events_tx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_virtual_port_host_inner_with_budget(
+    local_port: u16,
+    motd: String,
+    secret_key: Option<SecretKey>,
+    bind_ip: Option<IpAddr>,
+    offline_local_only: bool,
+    probe_retry_budget: Duration,
     cancel: CancellationToken,
     events_tx: Option<mpsc::UnboundedSender<LanTunnelEvent>>,
 ) -> ThkResult<VirtualPortHostHandle> {
@@ -580,31 +737,52 @@ pub(crate) async fn start_virtual_port_host_inner(
         return Err(ThkError::InvalidInput(msg));
     }
 
+    emit_host_status(
+        &events_tx,
+        &status,
+        VirtualPortHostStatus::Starting { local_port },
+    );
+
     let target_candidates = Arc::new(resolve_local_target_addrs(bind_ip, local_port));
-    let Some(primary_target) =
-        find_reachable_local_target(bind_ip, local_port, Duration::from_millis(650)).await
-    else {
-        let msg = format!(
-            "Chưa có thế giới hoặc máy chủ nào đang mở tại cổng {local_port} (hãy khởi động Server hoặc bật Open to LAN trước)."
-        );
-        emit_host_status(
-            &events_tx,
-            &status,
-            VirtualPortHostStatus::Error(msg.clone()),
-        );
-        return Err(ThkError::Process(msg));
+    let primary_target = match find_reachable_local_target_with_retry(
+        bind_ip,
+        local_port,
+        Duration::from_millis(650),
+        probe_retry_budget,
+        &cancel,
+    )
+    .await
+    {
+        Ok(Some(addr)) => addr,
+        Ok(None) => {
+            let msg = format!(
+                "Chưa có thế giới hoặc máy chủ nào đang mở tại cổng {local_port} (hãy khởi động Server hoặc bật Open to LAN trước)."
+            );
+            emit_host_status(
+                &events_tx,
+                &status,
+                VirtualPortHostStatus::Error(msg.clone()),
+            );
+            return Err(ThkError::Process(msg));
+        }
+        Err(ThkError::Cancelled) => {
+            emit_host_status(&events_tx, &status, VirtualPortHostStatus::Stopped);
+            return Err(ThkError::Cancelled);
+        }
+        Err(err) => {
+            emit_host_status(
+                &events_tx,
+                &status,
+                VirtualPortHostStatus::Error(err.to_string()),
+            );
+            return Err(err);
+        }
     };
 
     if cancel.is_cancelled() {
         emit_host_status(&events_tx, &status, VirtualPortHostStatus::Stopped);
         return Err(ThkError::Cancelled);
     }
-
-    emit_host_status(
-        &events_tx,
-        &status,
-        VirtualPortHostStatus::Starting { local_port },
-    );
 
     let is_persistent = secret_key.is_some();
     let endpoint = tokio::select! {
@@ -625,7 +803,8 @@ pub(crate) async fn start_virtual_port_host_inner(
         }
     };
 
-    let relay_connected = if offline_local_only {
+    let mut relay_watcher = (!offline_local_only).then(|| endpoint.home_relay_status());
+    let online_ok = if offline_local_only {
         false
     } else {
         tokio::select! {
@@ -637,6 +816,17 @@ pub(crate) async fn start_virtual_port_host_inner(
             res = timeout(Duration::from_secs(7), endpoint.online()) => res.is_ok(),
         }
     };
+    let (relay_connected, initial_relay_url): (bool, Option<RelayUrl>) =
+        if let Some(ref mut watcher) = relay_watcher {
+            let relays = watcher.get();
+            let active_url = relays
+                .iter()
+                .find(|r| r.is_connected())
+                .map(|r| r.url().clone());
+            (active_url.is_some() || online_ok, active_url)
+        } else {
+            (false, None)
+        };
 
     let ticket_addr = if is_persistent && !offline_local_only {
         EndpointAddr::from(endpoint.id())
@@ -670,31 +860,42 @@ pub(crate) async fn start_virtual_port_host_inner(
     };
     emit_host_status(&events_tx, &status, VirtualPortHostStatus::Running(info));
 
-    if !offline_local_only {
+    if let Some(mut watcher) = relay_watcher.take() {
         let cancel_relay = cancel.clone();
         let ep_relay = endpoint.clone();
         let st_relay = Arc::clone(&status);
         let tx_relay = events_tx.clone();
         let motd_relay = motd.clone();
         tokio::spawn(async move {
-            let mut watcher = ep_relay.home_relay_status();
+            let mut last_relay_url = initial_relay_url;
+            let mut first_pass = true;
             loop {
-                let relays = tokio::select! {
-                    _ = cancel_relay.cancelled() => break,
-                    upd = watcher.updated() => match upd {
-                        Ok(r) => r,
-                        Err(_) => break,
+                let relays = if first_pass {
+                    first_pass = false;
+                    watcher.get()
+                } else {
+                    tokio::select! {
+                        _ = cancel_relay.cancelled() => break,
+                        upd = watcher.updated() => match upd {
+                            Ok(r) => r,
+                            Err(_) => break,
+                        }
                     }
                 };
-                let connected = relays.into_iter().any(|r| r.is_connected());
+                let active_url = relays
+                    .iter()
+                    .find(|r| r.is_connected())
+                    .map(|r| r.url().clone());
+                let connected = active_url.is_some();
+                let relay_url_changed = connected && active_url != last_relay_url;
                 let mut updated_status = None;
                 {
                     let mut guard = st_relay.write().unwrap_or_else(|e| e.into_inner());
                     if let VirtualPortHostStatus::Running(ref mut info) = *guard {
                         let prev_connected = info.relay_connected;
-                        if prev_connected != connected {
+                        if prev_connected != connected || relay_url_changed {
                             info.relay_connected = connected;
-                            if !is_persistent && connected && !prev_connected {
+                            if !is_persistent && connected {
                                 if let Ok(refreshed) =
                                     encode_room_ticket(&ep_relay.addr(), &motd_relay)
                                 {
@@ -705,6 +906,7 @@ pub(crate) async fn start_virtual_port_host_inner(
                         }
                     }
                 }
+                last_relay_url = active_url;
                 if let (Some(st), Some(tx)) = (updated_status, tx_relay.as_ref()) {
                     let _ = tx.send(LanTunnelEvent::VirtualHostStatusChanged(st));
                 }
@@ -716,8 +918,13 @@ pub(crate) async fn start_virtual_port_host_inner(
     let cancel_task = cancel.clone();
     let status_task = Arc::clone(&status);
     let tx_task = events_tx.clone();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped_notify = Arc::new(Notify::new());
+    let stopped_task = Arc::clone(&stopped);
+    let stopped_notify_task = Arc::clone(&stopped_notify);
 
     tokio::spawn(async move {
+        let _cancel_guard = cancel_task.clone().drop_guard();
         loop {
             let incoming_opt = tokio::select! {
                 _ = cancel_task.cancelled() => break,
@@ -772,9 +979,11 @@ pub(crate) async fn start_virtual_port_host_inner(
                             return;
                         }
 
-                        let Some(tcp_stream) =
-                            connect_local_target(primary_target, &candidates_s).await
-                        else {
+                        let tcp_opt = tokio::select! {
+                            _ = stream_cancel.cancelled() => None,
+                            res = connect_local_target(primary_target, &candidates_s) => res,
+                        };
+                        let Some(tcp_stream) = tcp_opt else {
                             let _ = send.reset(1u32.into());
                             let _ = recv.stop(1u32.into());
                             return;
@@ -793,11 +1002,19 @@ pub(crate) async fn start_virtual_port_host_inner(
             });
         }
 
+        cancel_task.cancel();
         endpoint.close().await;
         emit_host_status(&tx_task, &status_task, VirtualPortHostStatus::Stopped);
+        stopped_task.store(true, Ordering::SeqCst);
+        stopped_notify_task.notify_waiters();
     });
 
-    Ok(VirtualPortHostHandle { cancel, status })
+    Ok(VirtualPortHostHandle {
+        cancel,
+        status,
+        stopped,
+        stopped_notify,
+    })
 }
 
 async fn bind_local_virtual_listener(
@@ -819,63 +1036,202 @@ async fn bind_local_virtual_listener(
         .map_err(|e| ThkError::Process(format!("Không thể mở cổng ảo trên máy này: {e}")))
 }
 
-async fn try_open_stream_on_conn(conn: &Connection) -> Result<(SendStream, RecvStream), String> {
-    let (mut send, recv) = timeout(Duration::from_secs(5), conn.open_bi())
-        .await
-        .map_err(|_| "Quá thời gian mở luồng tới phòng ảo.".to_string())?
-        .map_err(|e| format!("Không thể mở luồng dữ liệu tới phòng ảo: {e}"))?;
-    timeout(Duration::from_secs(5), send.write_all(&[STREAM_OPEN_MAGIC]))
-        .await
-        .map_err(|_| "Quá thời gian gửi tín hiệu mở luồng.".to_string())?
-        .map_err(|e| format!("Không thể gửi tín hiệu mở luồng: {e}"))?;
+async fn try_open_stream_on_conn(
+    conn: &Connection,
+    cancel: &CancellationToken,
+) -> Result<(SendStream, RecvStream), String> {
+    let (mut send, recv) = tokio::select! {
+        _ = cancel.cancelled() => return Err("Đã hủy kết nối phòng ảo.".to_string()),
+        res = timeout(Duration::from_secs(5), conn.open_bi()) => res
+            .map_err(|_| "Quá thời gian mở luồng tới phòng ảo.".to_string())?
+            .map_err(|e| format!("Không thể mở luồng dữ liệu tới phòng ảo: {e}"))?,
+    };
+    tokio::select! {
+        _ = cancel.cancelled() => {
+            let _ = send.reset(1u32.into());
+            return Err("Đã hủy kết nối phòng ảo.".to_string());
+        }
+        res = timeout(Duration::from_secs(5), send.write_all(&[STREAM_OPEN_MAGIC])) => res
+            .map_err(|_| "Quá thời gian gửi tín hiệu mở luồng.".to_string())?
+            .map_err(|e| format!("Không thể gửi tín hiệu mở luồng: {e}"))?,
+    }
     Ok((send, recv))
 }
 
-async fn open_bridged_client_stream(
+async fn connect_virtual_room_with_retry(
     endpoint: &Endpoint,
     target: &EndpointAddr,
-    cached_conn: &Mutex<Option<Connection>>,
-) -> Result<(SendStream, RecvStream), String> {
-    let existing = { cached_conn.lock().await.clone() };
-    if let Some(conn) = existing {
-        if conn.close_reason().is_none() {
-            if let Ok(pair) = try_open_stream_on_conn(&conn).await {
-                return Ok(pair);
+    is_id_only_ticket: bool,
+    budget: Duration,
+    cancel: &CancellationToken,
+) -> Result<Connection, ThkError> {
+    let started = Instant::now();
+    let mut attempt = 0u8;
+    loop {
+        let Some(remaining) = budget.checked_sub(started.elapsed()) else {
+            return Err(ThkError::Process(
+                "Quá thời gian kết nối tới phòng (chủ phòng có thể đã đóng hoặc mạng chặn hoàn toàn)."
+                    .to_string(),
+            ));
+        };
+        let connect_res = tokio::select! {
+            _ = cancel.cancelled() => return Err(ThkError::Cancelled),
+            res = timeout(remaining, endpoint.connect(target.clone(), VIRTUAL_PORT_ALPN)) => res,
+        };
+        match connect_res {
+            Ok(Ok(conn)) => return Ok(conn),
+            Ok(Err(e)) => {
+                let elapsed = started.elapsed();
+                if is_id_only_ticket
+                    && attempt == 0
+                    && elapsed.saturating_add(Duration::from_millis(2500)) < budget
+                {
+                    attempt += 1;
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(ThkError::Cancelled),
+                        _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+                    }
+                    continue;
+                }
+                return Err(ThkError::Process(format!(
+                    "Không thể kết nối tới phòng của bạn bè: {e}"
+                )));
+            }
+            Err(_) => {
+                return Err(ThkError::Process(
+                    "Quá thời gian kết nối tới phòng (chủ phòng có thể đã đóng hoặc mạng chặn hoàn toàn)."
+                        .to_string(),
+                ));
             }
         }
     }
-
-    let mut guard = cached_conn.lock().await;
-    if let Some(conn) = guard.clone() {
-        if conn.close_reason().is_none() {
-            drop(guard);
-            if let Ok(pair) = try_open_stream_on_conn(&conn).await {
-                return Ok(pair);
-            }
-            guard = cached_conn.lock().await;
-        }
-    }
-
-    let new_conn = timeout(
-        Duration::from_secs(10),
-        endpoint.connect(target.clone(), VIRTUAL_PORT_ALPN),
-    )
-    .await
-    .map_err(|_| "Quá thời gian kết nối tới phòng ảo.".to_string())?
-    .map_err(|e| format!("Không thể kết nối tới phòng ảo: {e}"))?;
-
-    *guard = Some(new_conn.clone());
-    drop(guard);
-    try_open_stream_on_conn(&new_conn).await
 }
 
-async fn is_peer_local_machine(peer_ip: IpAddr, cached_local_v4: &HashSet<Ipv4Addr>) -> bool {
+#[derive(Clone)]
+struct ClientConnHub {
+    endpoint: Endpoint,
+    target: EndpointAddr,
+    is_id_only_ticket: bool,
+    cached_conn: Arc<Mutex<Option<Connection>>>,
+    dial_lock: Arc<Mutex<()>>,
+    conn_notify: Arc<Notify>,
+    host_closed: Arc<AtomicBool>,
+}
+
+impl ClientConnHub {
+    async fn ensure_connected_or_dial(
+        &self,
+        failed_stable_id: Option<usize>,
+        cancel: &CancellationToken,
+    ) -> Result<Connection, String> {
+        if cancel.is_cancelled() {
+            return Err("Đã hủy kết nối phòng ảo.".to_string());
+        }
+        if self.host_closed.load(Ordering::SeqCst) {
+            return Err("Chủ phòng đã đóng phòng.".to_string());
+        }
+
+        let _dial_guard = tokio::select! {
+            _ = cancel.cancelled() => return Err("Đã hủy kết nối phòng ảo.".to_string()),
+            g = self.dial_lock.lock() => g,
+        };
+
+        if cancel.is_cancelled() {
+            return Err("Đã hủy kết nối phòng ảo.".to_string());
+        }
+        if self.host_closed.load(Ordering::SeqCst) {
+            return Err("Chủ phòng đã đóng phòng.".to_string());
+        }
+
+        let current = { self.cached_conn.lock().await.clone() };
+        if let Some(conn) = current {
+            if matches!(
+                conn.close_reason(),
+                Some(ConnectionError::ApplicationClosed(_))
+            ) {
+                self.host_closed.store(true, Ordering::SeqCst);
+                return Err("Chủ phòng đã đóng phòng.".to_string());
+            }
+            if conn.close_reason().is_none() && Some(conn.stable_id()) != failed_stable_id {
+                return Ok(conn);
+            }
+        }
+
+        let new_conn = connect_virtual_room_with_retry(
+            &self.endpoint,
+            &self.target,
+            self.is_id_only_ticket,
+            Duration::from_secs(10),
+            cancel,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let prev = {
+            let mut guard = self.cached_conn.lock().await;
+            guard.replace(new_conn.clone())
+        };
+        if let Some(old_conn) = prev {
+            if old_conn.stable_id() != new_conn.stable_id() {
+                old_conn.close(0u32.into(), b"replaced by reconnect");
+            }
+        }
+        self.conn_notify.notify_waiters();
+        Ok(new_conn)
+    }
+}
+
+async fn open_bridged_client_stream(
+    hub: &ClientConnHub,
+    cancel: &CancellationToken,
+) -> Result<(SendStream, RecvStream), String> {
+    if cancel.is_cancelled() {
+        return Err("Đã hủy kết nối phòng ảo.".to_string());
+    }
+    if hub.host_closed.load(Ordering::SeqCst) {
+        return Err("Chủ phòng đã đóng phòng.".to_string());
+    }
+
+    let mut failed_stable_id = None;
+    let existing = { hub.cached_conn.lock().await.clone() };
+    if let Some(conn) = existing {
+        if matches!(
+            conn.close_reason(),
+            Some(ConnectionError::ApplicationClosed(_))
+        ) {
+            hub.host_closed.store(true, Ordering::SeqCst);
+            return Err("Chủ phòng đã đóng phòng.".to_string());
+        }
+        if conn.close_reason().is_none() {
+            if let Ok(pair) = try_open_stream_on_conn(&conn, cancel).await {
+                return Ok(pair);
+            }
+            failed_stable_id = Some(conn.stable_id());
+        } else {
+            failed_stable_id = Some(conn.stable_id());
+        }
+    }
+
+    let new_conn = hub
+        .ensure_connected_or_dial(failed_stable_id, cancel)
+        .await?;
+    try_open_stream_on_conn(&new_conn, cancel).await
+}
+
+async fn is_peer_local_machine(
+    peer_ip: IpAddr,
+    cached_local_v4: &RwLock<HashSet<Ipv4Addr>>,
+) -> bool {
     if peer_ip.is_loopback() {
         return true;
     }
     match peer_ip {
         IpAddr::V4(v4) => {
-            if cached_local_v4.contains(&v4) {
+            if cached_local_v4
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&v4)
+            {
                 return true;
             }
             tokio::task::spawn_blocking(move || is_local_interface_ipv4(v4))
@@ -883,6 +1239,20 @@ async fn is_peer_local_machine(peer_ip: IpAddr, cached_local_v4: &HashSet<Ipv4Ad
                 .unwrap_or(false)
         }
         IpAddr::V6(_) => false,
+    }
+}
+
+type PortLifecycleHook = Arc<dyn Fn(Option<u16>) + Send + Sync>;
+
+struct BoundPortDropGuard {
+    hook: Option<PortLifecycleHook>,
+}
+
+impl Drop for BoundPortDropGuard {
+    fn drop(&mut self) {
+        if let Some(ref hook) = self.hook {
+            hook(None);
+        }
     }
 }
 
@@ -909,17 +1279,39 @@ pub async fn start_virtual_port_client_with_cancel(
     cancel: CancellationToken,
     events_tx: Option<mpsc::UnboundedSender<LanTunnelEvent>>,
 ) -> ThkResult<VirtualPortClientHandle> {
-    start_virtual_port_client_inner(
+    start_virtual_port_client_inner_with_hook(
         room_code,
         preferred_port,
         announce_on_lan,
         false,
         cancel,
         events_tx,
+        None,
     )
     .await
 }
 
+pub(crate) async fn start_virtual_port_client_with_port_hook(
+    room_code: &str,
+    preferred_port: u16,
+    announce_on_lan: bool,
+    cancel: CancellationToken,
+    events_tx: Option<mpsc::UnboundedSender<LanTunnelEvent>>,
+    on_port_lifecycle: PortLifecycleHook,
+) -> ThkResult<VirtualPortClientHandle> {
+    start_virtual_port_client_inner_with_hook(
+        room_code,
+        preferred_port,
+        announce_on_lan,
+        false,
+        cancel,
+        events_tx,
+        Some(on_port_lifecycle),
+    )
+    .await
+}
+
+#[cfg(test)]
 pub(crate) async fn start_virtual_port_client_inner(
     room_code: &str,
     preferred_port: u16,
@@ -927,6 +1319,27 @@ pub(crate) async fn start_virtual_port_client_inner(
     offline_local_only: bool,
     cancel: CancellationToken,
     events_tx: Option<mpsc::UnboundedSender<LanTunnelEvent>>,
+) -> ThkResult<VirtualPortClientHandle> {
+    start_virtual_port_client_inner_with_hook(
+        room_code,
+        preferred_port,
+        announce_on_lan,
+        offline_local_only,
+        cancel,
+        events_tx,
+        None,
+    )
+    .await
+}
+
+async fn start_virtual_port_client_inner_with_hook(
+    room_code: &str,
+    preferred_port: u16,
+    announce_on_lan: bool,
+    offline_local_only: bool,
+    cancel: CancellationToken,
+    events_tx: Option<mpsc::UnboundedSender<LanTunnelEvent>>,
+    on_port_lifecycle: Option<PortLifecycleHook>,
 ) -> ThkResult<VirtualPortClientHandle> {
     let status = Arc::new(RwLock::new(VirtualPortClientStatus::Idle));
     if cancel.is_cancelled() {
@@ -972,63 +1385,29 @@ pub(crate) async fn start_virtual_port_client_inner(
     let is_id_only_ticket = !offline_local_only
         && ticket.addr.relay_urls().next().is_none()
         && ticket.addr.ip_addrs().next().is_none();
-    let connect_budget = Duration::from_secs(12);
-    let connect_started = Instant::now();
-    let mut attempt = 0u8;
-    let initial_conn = loop {
-        let Some(remaining) = connect_budget.checked_sub(connect_started.elapsed()) else {
-            let msg = "Quá thời gian kết nối tới phòng (chủ phòng có thể đã đóng hoặc mạng chặn hoàn toàn).".to_string();
+    let initial_conn = match connect_virtual_room_with_retry(
+        &endpoint,
+        &ticket.addr,
+        is_id_only_ticket,
+        Duration::from_secs(12),
+        &cancel,
+    )
+    .await
+    {
+        Ok(conn) => conn,
+        Err(ThkError::Cancelled) => {
+            endpoint.close().await;
+            emit_client_status(&events_tx, &status, VirtualPortClientStatus::Stopped);
+            return Err(ThkError::Cancelled);
+        }
+        Err(err) => {
             endpoint.close().await;
             emit_client_status(
                 &events_tx,
                 &status,
-                VirtualPortClientStatus::Error(msg.clone()),
+                VirtualPortClientStatus::Error(err.to_string()),
             );
-            return Err(ThkError::Process(msg));
-        };
-        let connect_res = tokio::select! {
-            _ = cancel.cancelled() => {
-                endpoint.close().await;
-                emit_client_status(&events_tx, &status, VirtualPortClientStatus::Stopped);
-                return Err(ThkError::Cancelled);
-            }
-            res = timeout(remaining, endpoint.connect(ticket.addr.clone(), VIRTUAL_PORT_ALPN)) => res,
-        };
-        match connect_res {
-            Ok(Ok(conn)) => break conn,
-            Ok(Err(e)) => {
-                let elapsed = connect_started.elapsed();
-                if is_id_only_ticket && attempt == 0 && elapsed < Duration::from_secs(8) {
-                    attempt += 1;
-                    tokio::select! {
-                        _ = cancel.cancelled() => {
-                            endpoint.close().await;
-                            emit_client_status(&events_tx, &status, VirtualPortClientStatus::Stopped);
-                            return Err(ThkError::Cancelled);
-                        }
-                        _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
-                    }
-                    continue;
-                }
-                let msg = format!("Không thể kết nối tới phòng của bạn bè: {e}");
-                endpoint.close().await;
-                emit_client_status(
-                    &events_tx,
-                    &status,
-                    VirtualPortClientStatus::Error(msg.clone()),
-                );
-                return Err(ThkError::Process(msg));
-            }
-            Err(_) => {
-                let msg = "Quá thời gian kết nối tới phòng (chủ phòng có thể đã đóng hoặc mạng chặn hoàn toàn).".to_string();
-                endpoint.close().await;
-                emit_client_status(
-                    &events_tx,
-                    &status,
-                    VirtualPortClientStatus::Error(msg.clone()),
-                );
-                return Err(ThkError::Process(msg));
-            }
+            return Err(err);
         }
     };
 
@@ -1068,7 +1447,24 @@ pub(crate) async fn start_virtual_port_client_inner(
     };
     let local_endpoint = format!("127.0.0.1:{bound_port}");
 
-    let cached_conn = Arc::new(Mutex::new(Some(initial_conn)));
+    // Register bound_port synchronously BEFORE spawning multicast or emitting Running so
+    // LanShareCoordinator cannot mistake our own LAN broadcast for an external world.
+    if let Some(ref hook) = on_port_lifecycle {
+        hook(Some(bound_port));
+    }
+    let port_guard = BoundPortDropGuard {
+        hook: on_port_lifecycle,
+    };
+
+    let conn_hub = ClientConnHub {
+        endpoint: endpoint.clone(),
+        target: ticket.addr.clone(),
+        is_id_only_ticket,
+        cached_conn: Arc::new(Mutex::new(Some(initial_conn))),
+        dial_lock: Arc::new(Mutex::new(())),
+        conn_notify: Arc::new(Notify::new()),
+        host_closed: Arc::new(AtomicBool::new(false)),
+    };
     let terminal_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let info = VirtualPortClientInfo {
         bound_port,
@@ -1080,64 +1476,107 @@ pub(crate) async fn start_virtual_port_client_inner(
     };
     emit_client_status(&events_tx, &status, VirtualPortClientStatus::Running(info));
 
-    let local_ips: Arc<HashSet<Ipv4Addr>> = if announce_on_lan {
-        let snap = tokio::task::spawn_blocking(detect_local_network_snapshot)
-            .await
-            .unwrap_or_default();
+    let local_ips: Arc<RwLock<HashSet<Ipv4Addr>>> = Arc::new(RwLock::new({
         let mut set = HashSet::new();
         set.insert(Ipv4Addr::LOCALHOST);
-        let mut bcast_ifaces = Vec::new();
-        for iface in snap.interfaces {
-            set.insert(iface.ipv4);
-            if !iface.is_virtual_hypervisor {
-                bcast_ifaces.push(iface.ipv4);
-            }
-        }
-        if bcast_ifaces.is_empty() {
-            bcast_ifaces.push(Ipv4Addr::LOCALHOST);
-        }
+        set
+    }));
 
+    let bcast_handle: Option<tokio::task::JoinHandle<()>> = if announce_on_lan {
         let cancel_bcast = cancel.clone();
         let payload = Arc::new(format_lan_announcement(&ticket.motd, bound_port).into_bytes());
-        let bcast_ifaces = Arc::new(bcast_ifaces);
-        tokio::spawn(async move {
+        let local_ips_bcast = Arc::clone(&local_ips);
+        let st_bcast = Arc::clone(&status);
+        let tx_bcast = events_tx.clone();
+        Some(tokio::spawn(async move {
+            let mut tick = 0u64;
+            let mut cached_ifaces: Vec<Ipv4Addr> = Vec::new();
             loop {
+                if cancel_bcast.is_cancelled() {
+                    break;
+                }
+                let need_refresh = tick == 0 || tick.is_multiple_of(6);
                 let p = Arc::clone(&payload);
-                let ifs = Arc::clone(&bcast_ifaces);
-                let _ = tokio::task::spawn_blocking(move || {
-                    send_lan_multicast_frame_with_ttl(&p, &ifs, 0);
+                let prev_ifaces = cached_ifaces.clone();
+                let (sent, refreshed) = tokio::task::spawn_blocking(move || {
+                    let (ifaces, discovered_local_ips) = if need_refresh {
+                        let snap = detect_local_network_snapshot();
+                        let mut ips = HashSet::new();
+                        ips.insert(Ipv4Addr::LOCALHOST);
+                        let mut bcast = Vec::new();
+                        for iface in snap.interfaces {
+                            ips.insert(iface.ipv4);
+                            if !iface.is_virtual_hypervisor {
+                                bcast.push(iface.ipv4);
+                            }
+                        }
+                        if bcast.is_empty() {
+                            bcast.push(Ipv4Addr::UNSPECIFIED);
+                        }
+                        (bcast, Some(ips))
+                    } else {
+                        (prev_ifaces, None)
+                    };
+                    let mut sent_count = send_lan_multicast_frame_with_ttl(&p, &ifaces, 0);
+                    if sent_count == 0 && ifaces.as_slice() != [Ipv4Addr::UNSPECIFIED] {
+                        sent_count = send_lan_multicast_frame_with_ttl(&p, &[], 0);
+                    }
+                    (sent_count, (ifaces, discovered_local_ips))
                 })
-                .await;
+                .await
+                .unwrap_or_else(|_| (0, (Vec::new(), None)));
+
+                cached_ifaces = refreshed.0;
+                if let Some(new_ips) = refreshed.1 {
+                    *local_ips_bcast.write().unwrap_or_else(|e| e.into_inner()) = new_ips;
+                }
+
+                let delivered = sent > 0;
+                let mut status_update = None;
+                {
+                    let mut guard = st_bcast.write().unwrap_or_else(|e| e.into_inner());
+                    if let VirtualPortClientStatus::Running(ref mut info) = *guard {
+                        if info.announcing_lan != delivered {
+                            info.announcing_lan = delivered;
+                            status_update = Some(guard.clone());
+                        }
+                    }
+                }
+                if let (Some(st), Some(tx)) = (status_update, tx_bcast.as_ref()) {
+                    let _ = tx.send(LanTunnelEvent::VirtualClientStatusChanged(st));
+                }
+
+                tick = tick.saturating_add(1);
                 tokio::select! {
                     _ = cancel_bcast.cancelled() => break,
                     _ = tokio::time::sleep(LAN_BROADCAST_INTERVAL) => {}
                 }
             }
-        });
-        Arc::new(set)
+        }))
     } else {
-        let mut set = HashSet::new();
-        set.insert(Ipv4Addr::LOCALHOST);
-        Arc::new(set)
+        None
     };
 
     {
         let cancel_mon = cancel.clone();
-        let conn_mon = Arc::clone(&cached_conn);
-        let ep_mon = endpoint.clone();
-        let target_mon = ticket.addr.clone();
+        let hub_mon = conn_hub.clone();
         let err_mon = Arc::clone(&terminal_error);
         let st_mon = Arc::clone(&status);
         let tx_mon = events_tx.clone();
         tokio::spawn(async move {
             loop {
-                let active_conn = { conn_mon.lock().await.clone() };
+                let notified = hub_mon.conn_notify.notified();
+                let active_conn = { hub_mon.cached_conn.lock().await.clone() };
                 let Some(conn) = active_conn else {
-                    break;
+                    tokio::select! {
+                        _ = cancel_mon.cancelled() => break,
+                        _ = notified => continue,
+                    }
                 };
                 let closed_id = conn.stable_id();
                 let reason = tokio::select! {
                     _ = cancel_mon.cancelled() => break,
+                    _ = notified => continue,
                     r = conn.closed() => r,
                 };
                 if cancel_mon.is_cancelled() {
@@ -1145,7 +1584,7 @@ pub(crate) async fn start_virtual_port_client_inner(
                 }
                 let newer_open =
                     {
-                        conn_mon.lock().await.as_ref().is_some_and(|c| {
+                        hub_mon.cached_conn.lock().await.as_ref().is_some_and(|c| {
                             c.stable_id() != closed_id && c.close_reason().is_none()
                         })
                     };
@@ -1153,6 +1592,10 @@ pub(crate) async fn start_virtual_port_client_inner(
                     continue;
                 }
                 if matches!(reason, ConnectionError::ApplicationClosed(_)) {
+                    hub_mon.host_closed.store(true, Ordering::SeqCst);
+                    if cancel_mon.is_cancelled() {
+                        break;
+                    }
                     let msg = "Chủ phòng đã đóng phòng.".to_string();
                     *err_mon.lock().await = Some(msg.clone());
                     emit_client_status(&tx_mon, &st_mon, VirtualPortClientStatus::Error(msg));
@@ -1160,21 +1603,18 @@ pub(crate) async fn start_virtual_port_client_inner(
                     break;
                 }
 
-                let reconnect = tokio::select! {
-                    _ = cancel_mon.cancelled() => break,
-                    res = timeout(
-                        Duration::from_secs(10),
-                        ep_mon.connect(target_mon.clone(), VIRTUAL_PORT_ALPN),
-                    ) => res,
-                };
-                match reconnect {
-                    Ok(Ok(new_conn)) => {
-                        *conn_mon.lock().await = Some(new_conn);
-                    }
-                    _ => {
+                match hub_mon
+                    .ensure_connected_or_dial(Some(closed_id), &cancel_mon)
+                    .await
+                {
+                    Ok(_) => continue,
+                    Err(_) => {
                         if !cancel_mon.is_cancelled() {
-                            let msg =
-                                "Mất kết nối tới chủ phòng (hãy nhấn Kết nối lại).".to_string();
+                            let msg = if hub_mon.host_closed.load(Ordering::SeqCst) {
+                                "Chủ phòng đã đóng phòng.".to_string()
+                            } else {
+                                "Mất kết nối tới chủ phòng (hãy nhấn Kết nối lại).".to_string()
+                            };
                             *err_mon.lock().await = Some(msg.clone());
                             emit_client_status(
                                 &tx_mon,
@@ -1194,10 +1634,14 @@ pub(crate) async fn start_virtual_port_client_inner(
     let cancel_task = cancel.clone();
     let status_task = Arc::clone(&status);
     let tx_task = events_tx.clone();
-    let target_addr = ticket.addr;
     let err_task = Arc::clone(&terminal_error);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped_notify = Arc::new(Notify::new());
+    let stopped_task = Arc::clone(&stopped);
+    let stopped_notify_task = Arc::clone(&stopped_notify);
 
     tokio::spawn(async move {
+        let _port_guard = port_guard;
         loop {
             let accepted = tokio::select! {
                 _ = cancel_task.cancelled() => break,
@@ -1218,23 +1662,20 @@ pub(crate) async fn start_virtual_port_client_inner(
                 drop(tcp_stream);
                 continue;
             }
-            let ep_ref = endpoint.clone();
-            let addr_ref = target_addr.clone();
-            let conn_ref = Arc::clone(&cached_conn);
+            let hub_s = conn_hub.clone();
             let stream_cancel = cancel_task.clone();
             let counter_s = Arc::clone(&active_streams);
             let st_s = Arc::clone(&status_task);
             let tx_s = tx_task.clone();
 
             tokio::spawn(async move {
-                let (send, recv) =
-                    match open_bridged_client_stream(&ep_ref, &addr_ref, &conn_ref).await {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            tracing::warn!("Virtual port client stream open failed: {err}");
-                            return;
-                        }
-                    };
+                let (send, recv) = match open_bridged_client_stream(&hub_s, &stream_cancel).await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        tracing::warn!("Virtual port client stream open failed: {err}");
+                        return;
+                    }
+                };
                 let _guard = ActiveStreamGuard::enter(
                     counter_s,
                     ClientStreamSink {
@@ -1246,16 +1687,28 @@ pub(crate) async fn start_virtual_port_client_inner(
             });
         }
 
-        if let Some(conn) = cached_conn.lock().await.take() {
+        // Release TCP listener immediately before draining QUIC so reconnecting to the same port never collides.
+        drop(listener);
+        if let Some(handle) = bcast_handle {
+            let _ = timeout(Duration::from_secs(2), handle).await;
+        }
+        if let Some(conn) = conn_hub.cached_conn.lock().await.take() {
             conn.close(0u32.into(), b"virtual port closed");
         }
         endpoint.close().await;
         if err_task.lock().await.is_none() {
             emit_client_status(&tx_task, &status_task, VirtualPortClientStatus::Stopped);
         }
+        stopped_task.store(true, Ordering::SeqCst);
+        stopped_notify_task.notify_waiters();
     });
 
-    Ok(VirtualPortClientHandle { cancel, status })
+    Ok(VirtualPortClientHandle {
+        cancel,
+        status,
+        stopped,
+        stopped_notify,
+    })
 }
 
 #[cfg(test)]
@@ -1704,6 +2157,99 @@ mod tests {
                 rebound.is_ok(),
                 "preferred port must remain free after cancelled startup"
             );
+        });
+    }
+
+    #[test]
+    fn nested_lan_tags_and_unicode_whitespace_are_sanitized_completely() {
+        let secret = SecretKey::generate();
+        let id = secret.public();
+        let addr = EndpointAddr::from(id);
+        let injected_motd = "[A[A[AD]D]D]25565[/A[/A[/AD]D]D] World";
+        let ticket = encode_room_ticket(&addr, injected_motd).expect("encode ticket");
+        let decoded = decode_room_ticket(&ticket).expect("decode ticket");
+        assert!(
+            !decoded.motd.contains("[AD]") && !decoded.motd.contains("[/AD]"),
+            "decoded motd must not retain nested AD tags: {}",
+            decoded.motd
+        );
+        let frame = format_lan_announcement(&decoded.motd, 49152);
+        let parsed = crate::lan_tunnel::parse_lan_announcement(&frame, Ipv4Addr::LOCALHOST)
+            .expect("valid formatted LAN frame");
+        assert_eq!(
+            parsed.port, 49152,
+            "nested tag injection must never hijack announced port"
+        );
+
+        let unicode_noisy = format!(
+            "\u{FEFF}\u{00A0}THK1_{}\u{200B}{}\u{2060}\n",
+            &ticket[5..12],
+            &ticket[12..]
+        );
+        assert_eq!(normalize_room_code_input(&unicode_noisy), ticket);
+        assert_eq!(decode_room_ticket(&unicode_noisy).unwrap().addr.id, id);
+    }
+
+    #[test]
+    fn guest_stop_releases_preferred_port_immediately_and_stop_and_wait_completes() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mock_server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let target_port = mock_server.local_addr().unwrap().port();
+            let host = start_virtual_port_host_inner(
+                target_port,
+                "FastStopHost".into(),
+                None,
+                None,
+                true,
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+            let room_code = match host.current_status() {
+                VirtualPortHostStatus::Running(info) => info.room_code,
+                other => panic!("unexpected host status: {other:?}"),
+            };
+
+            let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let preferred_port = probe.local_addr().unwrap().port();
+            drop(probe);
+
+            let client = start_virtual_port_client_inner(
+                &room_code,
+                preferred_port,
+                false,
+                true,
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+            let bound = match client.current_status() {
+                VirtualPortClientStatus::Running(info) => info.bound_port,
+                other => panic!("unexpected client status: {other:?}"),
+            };
+            assert_eq!(bound, preferred_port);
+
+            let t0 = Instant::now();
+            client.stop_and_wait(Duration::from_secs(3)).await;
+            assert!(
+                t0.elapsed() < Duration::from_secs(3),
+                "stop_and_wait should complete promptly"
+            );
+            let rebound = TcpListener::bind((Ipv4Addr::LOCALHOST, preferred_port)).await;
+            assert!(
+                rebound.is_ok(),
+                "preferred_port must be released immediately on stop"
+            );
+            drop(rebound);
+            host.stop_and_wait(Duration::from_secs(3)).await;
+            drop(mock_server);
         });
     }
 }

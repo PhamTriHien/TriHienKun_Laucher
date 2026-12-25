@@ -165,8 +165,29 @@ pub fn sync_clipboard_text(ctx: &egui::Context, text: &str) {
 }
 
 #[cfg(target_os = "android")]
-pub fn request_android_clipboard_read(target: &str) -> Result<(), String> {
-    thk_core::android_bridge_request_clipboard(target).map_err(|e| e.to_string())
+pub fn request_android_clipboard_read(target: &str, request_id: &str) -> Result<(), String> {
+    thk_core::android_bridge_request_clipboard(target, request_id).map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn read_desktop_clipboard_text() -> Result<String, String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    match clipboard.get_text() {
+        Ok(text) => Ok(text),
+        Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+pub fn sync_mobile_game_surface_front(front: bool) {
+    #[cfg(target_os = "android")]
+    {
+        let _ = thk_core::android_bridge_set_game_surface_front(front);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = front;
+    }
 }
 
 pub fn sync_mobile_orientation(mode: thk_core::models::MobileOrientationMode) {

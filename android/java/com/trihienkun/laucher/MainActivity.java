@@ -110,6 +110,9 @@ public final class MainActivity extends NativeActivity {
     private String pendingSpecPath;
     private String pendingSessionId;
     private InAppSwitchIconView inAppToggleOrb;
+    private volatile String latestMirroredClipboard = "";
+    private String pendingClipboardTarget;
+    private String pendingClipboardRequestId;
 
     private final ServiceConnection gameServiceConn = new ServiceConnection() {
         @Override
@@ -146,6 +149,9 @@ public final class MainActivity extends NativeActivity {
                 sendStartJvmMessage(m, specToStart, sessionToStart, surf, surfW, surfH);
             } else if (surf != null && surf.isValid()) {
                 sendSurfaceUpdateMessage(m, surf, surfW, surfH);
+            }
+            if (latestMirroredClipboard != null && !latestMirroredClipboard.isEmpty()) {
+                sendClipboardSyncMessage(m, latestMirroredClipboard);
             }
             syncHostAndNetworkToRust(false);
         }
@@ -410,8 +416,19 @@ public final class MainActivity extends NativeActivity {
         gameSurfaceView = null;
     }
 
-    private static void applySurfaceControlVisibility(SurfaceView sv, boolean visible) {
-        if (sv == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+    private void applySurfaceControlVisibility(SurfaceView sv, boolean visible) {
+        if (sv == null) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            int vis = visible ? View.VISIBLE : View.INVISIBLE;
+            try {
+                sv.setVisibility(vis);
+                if (gameSurfaceHost != null) {
+                    gameSurfaceHost.setVisibility(vis);
+                }
+            } catch (Throwable ignored) {
+            }
             return;
         }
         try {
@@ -429,6 +446,89 @@ public final class MainActivity extends NativeActivity {
     private void syncGameSurfaceVisibility() {
         boolean show = gameSessionActive && gameViewFront;
         applySurfaceControlVisibility(gameSurfaceView, show);
+    }
+
+    private static void sendClipboardSyncMessage(Messenger target, String text) {
+        if (target == null) {
+            return;
+        }
+        try {
+            Message msg = Message.obtain(null, GameJvmService.MSG_SYNC_CLIPBOARD);
+            Bundle b = new Bundle();
+            b.putString("text", text != null ? text : "");
+            msg.setData(b);
+            target.send(msg);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void syncClipboardToGameProcess(String text) {
+        latestMirroredClipboard = text != null ? text : "";
+        Messenger target;
+        synchronized (gameLock) {
+            target = gameServiceMessenger;
+        }
+        if (target != null) {
+            sendClipboardSyncMessage(target, latestMirroredClipboard);
+        }
+    }
+
+    private String readSystemClipboardText() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null && cm.hasPrimaryClip()) {
+                ClipData clip = cm.getPrimaryClip();
+                if (clip != null && clip.getItemCount() > 0) {
+                    CharSequence raw = clip.getItemAt(0).coerceToText(MainActivity.this);
+                    if (raw != null) {
+                        String text = raw.toString();
+                        if (text.length() > 65536) {
+                            text = text.substring(0, 65536);
+                        }
+                        return text;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
+    }
+
+    private void flushPendingClipboardRead(boolean allowFocusUnavailableFallback) {
+        String target = pendingClipboardTarget;
+        String reqId = pendingClipboardRequestId;
+        if (target == null || target.isEmpty()) {
+            return;
+        }
+        boolean needsFocus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q;
+        if (needsFocus && !hasWindowFocus()) {
+            if (!allowFocusUnavailableFallback) {
+                return;
+            }
+            pendingClipboardTarget = null;
+            pendingClipboardRequestId = null;
+            ThkNativeBridge.nativeReportClipboardText(
+                getFilesDir().getAbsolutePath(),
+                target,
+                reqId != null ? reqId : "",
+                "",
+                true
+            );
+            return;
+        }
+        pendingClipboardTarget = null;
+        pendingClipboardRequestId = null;
+        String text = readSystemClipboardText();
+        if (!text.isEmpty()) {
+            syncClipboardToGameProcess(text);
+        }
+        ThkNativeBridge.nativeReportClipboardText(
+            getFilesDir().getAbsolutePath(),
+            target,
+            reqId != null ? reqId : "",
+            text,
+            false
+        );
     }
 
     private static void sendStartJvmMessage(
@@ -689,6 +789,11 @@ public final class MainActivity extends NativeActivity {
             if (gameSessionActive) {
                 ensureInAppGameToggleOrb();
             }
+            flushPendingClipboardRead(false);
+            String focusedClip = readSystemClipboardText();
+            if (!focusedClip.isEmpty()) {
+                syncClipboardToGameProcess(focusedClip);
+            }
             syncHostAndNetworkToRust(false);
         }
     }
@@ -710,6 +815,16 @@ public final class MainActivity extends NativeActivity {
         ThkNativeBridge.nativeShutdownHost();
         stopMobileGameSession();
         removeGameSurfaceWindow();
+        try {
+            if (ThkKeepAliveService.isServiceRunning()) {
+                Intent stopKeepAlive = new Intent(this, ThkKeepAliveService.class)
+                    .setAction(ThkKeepAliveService.ACTION_STOP)
+                    .putExtra(ThkKeepAliveService.EXTRA_USER_INITIATED, false);
+                startService(stopKeepAlive);
+            }
+            stopService(new Intent(this, ThkKeepAliveService.class));
+        } catch (Throwable ignored) {
+        }
         releaseMulticastLock();
         releaseScreenWakeLock();
         super.onDestroy();
@@ -831,38 +946,47 @@ public final class MainActivity extends NativeActivity {
                 }
             } catch (Throwable ignored) {
             }
+            syncClipboardToGameProcess(text);
         });
     }
 
-    public void onBridgeReadClipboard(String target) {
+    public void onBridgeReadClipboard(String target, String requestId) {
         if (target == null || target.trim().isEmpty()) {
             return;
         }
         final String cleanTarget = target.trim();
+        final String cleanReqId = requestId != null ? requestId.trim() : "";
         runOnUiThread(() -> {
-            String text = "";
-            try {
-                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                if (cm != null && cm.hasPrimaryClip()) {
-                    ClipData clip = cm.getPrimaryClip();
-                    if (clip != null && clip.getItemCount() > 0) {
-                        CharSequence raw = clip.getItemAt(0).coerceToText(MainActivity.this);
-                        if (raw != null) {
-                            text = raw.toString();
-                            if (text.length() > 65536) {
-                                text = text.substring(0, 65536);
-                            }
-                        }
-                    }
-                }
-            } catch (Throwable ignored) {
-                text = "";
+            pendingClipboardTarget = cleanTarget;
+            pendingClipboardRequestId = cleanReqId;
+            boolean needsFocus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q;
+            if (!needsFocus || hasWindowFocus()) {
+                flushPendingClipboardRead(false);
+                return;
             }
-            ThkNativeBridge.nativeReportClipboardText(
-                getFilesDir().getAbsolutePath(),
-                cleanTarget,
-                text
-            );
+            View decor = getWindow() != null ? getWindow().getDecorView() : null;
+            if (decor != null) {
+                decor.postDelayed(() -> {
+                    if (cleanTarget.equals(pendingClipboardTarget)
+                        && cleanReqId.equals(pendingClipboardRequestId)) {
+                        flushPendingClipboardRead(true);
+                    }
+                }, 400L);
+            } else {
+                flushPendingClipboardRead(true);
+            }
+        });
+    }
+
+    public void onBridgeSetGameSurfaceFront(boolean front) {
+        runOnUiThread(() -> {
+            if (!gameSessionActive && front) {
+                return;
+            }
+            setGameSurfaceFront(front);
+            if (gameSessionActive) {
+                ensureInAppGameToggleOrb();
+            }
         });
     }
 

@@ -140,14 +140,36 @@ pub fn poll_android_apk_install_event() -> Option<AndroidApkInstallEvent> {
 #[serde(default)]
 pub struct AndroidClipboardReadEvent {
     pub target: String,
+    pub request_id: String,
     pub text: String,
+    pub focus_unavailable: bool,
 }
 
-pub fn android_bridge_request_clipboard(target: &str) -> ThkResult<()> {
+pub fn android_bridge_request_clipboard(target: &str, request_id: &str) -> ThkResult<()> {
     android_bridge_send_cmd(&serde_json::json!({
         "op": "read_clipboard",
         "target": target.trim(),
+        "request_id": request_id.trim(),
     }))
+}
+
+pub fn android_bridge_set_game_surface_front(front: bool) -> ThkResult<()> {
+    android_bridge_send_cmd(&serde_json::json!({
+        "op": "set_game_surface_front",
+        "enabled": front,
+    }))
+}
+
+pub fn poll_android_keep_alive_stopped() -> bool {
+    let Some(dir) = android_bridge_dir() else {
+        return false;
+    };
+    let path = dir.join("keep_alive_stopped.flag");
+    if !path.is_file() {
+        return false;
+    }
+    let _ = fs::remove_file(&path);
+    true
 }
 
 pub fn poll_android_clipboard_read_event() -> Option<AndroidClipboardReadEvent> {
