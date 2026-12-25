@@ -136,6 +136,31 @@ pub fn poll_android_apk_install_event() -> Option<AndroidApkInstallEvent> {
     serde_json::from_str::<AndroidApkInstallEvent>(&content).ok()
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AndroidClipboardReadEvent {
+    pub target: String,
+    pub text: String,
+}
+
+pub fn android_bridge_request_clipboard(target: &str) -> ThkResult<()> {
+    android_bridge_send_cmd(&serde_json::json!({
+        "op": "read_clipboard",
+        "target": target.trim(),
+    }))
+}
+
+pub fn poll_android_clipboard_read_event() -> Option<AndroidClipboardReadEvent> {
+    let dir = android_bridge_dir()?;
+    let path = dir.join("clipboard_read_event.json");
+    if !path.is_file() {
+        return None;
+    }
+    let content = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    serde_json::from_str::<AndroidClipboardReadEvent>(&content).ok()
+}
+
 pub fn android_bridge_send_cmd(cmd: &serde_json::Value) -> ThkResult<()> {
     let Some(dir) = android_bridge_dir() else {
         return Err(ThkError::InvalidInput(

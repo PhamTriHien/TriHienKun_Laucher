@@ -73,6 +73,12 @@ public final class ThkNativeBridge {
         String detail
     );
 
+    public static native void nativeReportClipboardText(
+        String filesDir,
+        String target,
+        String text
+    );
+
     public static native void nativeStartGameJvm(
         Context appContext,
         String filesDir,

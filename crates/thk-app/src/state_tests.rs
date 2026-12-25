@@ -1464,3 +1464,40 @@ fn invalid_room_code_preserves_saved_code_and_clears_error_on_clear() {
         );
     });
 }
+
+#[test]
+fn pasted_room_code_normalizes_clears_error_and_ignores_empty_clipboard() {
+    with_test_state(|app, _root| {
+        app.lan_modal.virtual_join_code_input = "thk1_keep_me".into();
+        app.lan_modal.virtual_client_status =
+            thk_network::VirtualPortClientStatus::Error("Previous error".into());
+
+        app.apply_pasted_lan_join_room_code("   \r\n  ");
+        assert_eq!(app.lan_modal.virtual_join_code_input, "thk1_keep_me");
+        assert!(matches!(
+            app.lan_modal.virtual_client_status,
+            thk_network::VirtualPortClientStatus::Error(_)
+        ));
+        assert_eq!(
+            app.toasts.back().map(|t| t.kind),
+            Some(crate::state::ToastKind::Info),
+            "empty clipboard must surface an info toast without clearing input"
+        );
+
+        let secret = thk_network::generate_virtual_room_secret_key();
+        let expected = thk_network::derive_permanent_room_code(&secret).expect("valid room code");
+        let noisy = format!("  `THK1_{}\r\n  {}`  ", &expected[5..12], &expected[12..]);
+        app.apply_pasted_lan_join_room_code(&noisy);
+
+        assert_eq!(app.lan_modal.virtual_join_code_input, expected);
+        assert_eq!(
+            app.lan_modal.virtual_client_status,
+            thk_network::VirtualPortClientStatus::Idle
+        );
+        assert_eq!(
+            app.toasts.back().map(|t| t.kind),
+            Some(crate::state::ToastKind::Success),
+            "valid pasted code must surface a success toast"
+        );
+    });
+}

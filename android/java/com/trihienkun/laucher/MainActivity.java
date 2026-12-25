@@ -834,6 +834,38 @@ public final class MainActivity extends NativeActivity {
         });
     }
 
+    public void onBridgeReadClipboard(String target) {
+        if (target == null || target.trim().isEmpty()) {
+            return;
+        }
+        final String cleanTarget = target.trim();
+        runOnUiThread(() -> {
+            String text = "";
+            try {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null && cm.hasPrimaryClip()) {
+                    ClipData clip = cm.getPrimaryClip();
+                    if (clip != null && clip.getItemCount() > 0) {
+                        CharSequence raw = clip.getItemAt(0).coerceToText(MainActivity.this);
+                        if (raw != null) {
+                            text = raw.toString();
+                            if (text.length() > 65536) {
+                                text = text.substring(0, 65536);
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+                text = "";
+            }
+            ThkNativeBridge.nativeReportClipboardText(
+                getFilesDir().getAbsolutePath(),
+                cleanTarget,
+                text
+            );
+        });
+    }
+
     public void onBridgePickDocument(String reqId, boolean multiple, String mimeType) {
         if (reqId == null || reqId.trim().isEmpty()) {
             return;

@@ -1430,6 +1430,8 @@ pub struct LauncherAppState {
     pub mobile_game: crate::views::mobile_game::MobileGameUiState,
     pub android_permissions: thk_core::AndroidPermissionStatus,
     pub last_android_poll: Instant,
+    #[cfg(target_os = "android")]
+    pub pending_clipboard_paste_until: Option<Instant>,
 }
 
 impl LauncherAppState {
@@ -1652,6 +1654,8 @@ impl LauncherAppState {
             mobile_game: crate::views::mobile_game::MobileGameUiState::default(),
             android_permissions: thk_core::read_android_permission_status(),
             last_android_poll: Instant::now(),
+            #[cfg(target_os = "android")]
+            pending_clipboard_paste_until: None,
         };
 
         app.server_supervisor.set_prefer_optimal_java(
@@ -9383,6 +9387,53 @@ impl LauncherAppState {
         let _ = self.db.set_kv("lan_last_join_room_code", None);
     }
 
+    #[cfg(target_os = "android")]
+    pub fn request_paste_lan_join_room_code(&mut self) {
+        match crate::dialogs::request_android_clipboard_read("lan_join_code") {
+            Ok(()) => {
+                self.pending_clipboard_paste_until = Some(Instant::now() + Duration::from_secs(3));
+                self.egui_ctx
+                    .request_repaint_after(Duration::from_millis(80));
+            }
+            Err(err) => {
+                let msg = if self.settings.language == Language::Vi {
+                    format!("Không thể đọc khay nhớ tạm: {err}")
+                } else {
+                    format!("Failed to read clipboard: {err}")
+                };
+                self.push_toast(ToastKind::Error, msg);
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub fn apply_pasted_lan_join_room_code(&mut self, raw: &str) {
+        let normalized = normalize_room_code_input(raw);
+        if normalized.is_empty() {
+            let msg = self
+                .i18n
+                .tr("Khay nhớ tạm đang trống.", "Clipboard is empty.")
+                .to_string();
+            self.push_toast(ToastKind::Info, msg);
+            return;
+        }
+        self.lan_modal.virtual_join_code_input = normalized;
+        if matches!(
+            self.lan_modal.virtual_client_status,
+            VirtualPortClientStatus::Error(_)
+        ) {
+            self.lan_modal.virtual_client_status = VirtualPortClientStatus::Idle;
+        }
+        let msg = self
+            .i18n
+            .tr(
+                "Đã dán Mã Phòng từ khay nhớ tạm.",
+                "Pasted Room Code from clipboard.",
+            )
+            .to_string();
+        self.push_toast(ToastKind::Success, msg);
+    }
+
     pub fn toggle_lan_virtual_client(&mut self) {
         let current = self.lan_coordinator.virtual_client_status();
         let ui_active = matches!(
@@ -10585,6 +10636,25 @@ impl LauncherAppState {
                 let (kind, msg) =
                     format_android_apk_install_toast(&install_ev, self.settings.language);
                 self.push_toast(kind, msg);
+            }
+        }
+
+        #[cfg(target_os = "android")]
+        if self.pending_clipboard_paste_until.is_some()
+            || now.duration_since(self.last_android_poll) == Duration::ZERO
+        {
+            if let Some(clip_ev) = thk_core::poll_android_clipboard_read_event() {
+                if clip_ev.target == "lan_join_code" {
+                    self.pending_clipboard_paste_until = None;
+                    self.apply_pasted_lan_join_room_code(&clip_ev.text);
+                }
+            } else if let Some(deadline) = self.pending_clipboard_paste_until {
+                if now < deadline {
+                    self.egui_ctx
+                        .request_repaint_after(Duration::from_millis(80));
+                } else {
+                    self.pending_clipboard_paste_until = None;
+                }
             }
         }
 

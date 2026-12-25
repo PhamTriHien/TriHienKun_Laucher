@@ -1870,6 +1870,17 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                                     app.lan_modal.virtual_client_status =
                                                         VirtualPortClientStatus::Idle;
                                                 }
+                                                #[cfg(target_os = "android")]
+                                                if secondary_icon_button(
+                                                    ui,
+                                                    VectorIcon::Copy,
+                                                    app.i18n.tr("Dán", "Paste"),
+                                                )
+                                                .clicked()
+                                                {
+                                                    app.click_sfx();
+                                                    app.request_paste_lan_join_room_code();
+                                                }
                                                 if !app.lan_modal.virtual_join_code_input.is_empty()
                                                     && secondary_icon_button(
                                                         ui,

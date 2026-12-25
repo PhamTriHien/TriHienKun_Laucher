@@ -164,6 +164,11 @@ pub fn sync_clipboard_text(ctx: &egui::Context, text: &str) {
     }
 }
 
+#[cfg(target_os = "android")]
+pub fn request_android_clipboard_read(target: &str) -> Result<(), String> {
+    thk_core::android_bridge_request_clipboard(target).map_err(|e| e.to_string())
+}
+
 pub fn sync_mobile_orientation(mode: thk_core::models::MobileOrientationMode) {
     #[cfg(target_os = "android")]
     {

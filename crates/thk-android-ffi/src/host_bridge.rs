@@ -35,6 +35,7 @@ struct HostJniCache {
     on_apply_orientation: jmethodID,
     on_open_url: jmethodID,
     on_set_clipboard: jmethodID,
+    on_read_clipboard: jmethodID,
     on_pick_document: jmethodID,
     on_request_permission: jmethodID,
     on_set_keep_alive: jmethodID,
@@ -130,6 +131,12 @@ pub(crate) unsafe fn init_host(
                 env,
                 activity_cls,
                 c"onBridgeSetClipboard",
+                c"(Ljava/lang/String;)V",
+            )?,
+            on_read_clipboard: get_method_id(
+                env,
+                activity_cls,
+                c"onBridgeReadClipboard",
                 c"(Ljava/lang/String;)V",
             )?,
             on_pick_document: get_method_id(
@@ -615,6 +622,12 @@ unsafe fn dispatch_bridge_command(env: *mut JNIEnv, cache: &HostJniCache, cmd: B
             let apk = cmd.apk_path.trim();
             if !apk.is_empty() {
                 call_single_string_method(env, cache.activity_ref, cache.on_install_apk, apk);
+            }
+        }
+        "read_clipboard" => {
+            let target = cmd.target.trim();
+            if !target.is_empty() {
+                call_single_string_method(env, cache.activity_ref, cache.on_read_clipboard, target);
             }
         }
         _ => {}
