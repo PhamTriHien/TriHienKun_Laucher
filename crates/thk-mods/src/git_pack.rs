@@ -1790,10 +1790,10 @@ mod tests {
             manifest_side_counts(&manifest, GitModpackTargetSide::Client);
         let (srv_mods, srv_files, _) =
             manifest_side_counts(&manifest, GitModpackTargetSide::Server);
-        assert_eq!(cli_mods, 707);
-        assert_eq!(srv_mods, 610);
-        assert!(cli_files > 707);
-        assert!(srv_files > 610);
+        assert_eq!(cli_mods, 722);
+        assert_eq!(srv_mods, 625);
+        assert!(cli_files > 722);
+        assert!(srv_files > 625);
         assert_eq!(manifest.archives.len(), 7);
     }
 }
