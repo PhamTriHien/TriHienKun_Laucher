@@ -219,10 +219,10 @@ impl OverlayLayout {
         buttons.push(OverlayButton {
             id: "bedrock_dpad".into(),
             label: "Di chuyển".into(),
-            x_norm: 0.13,
-            y_norm: 0.71,
-            width_dp: 150.0,
-            height_dp: 150.0,
+            x_norm: 0.11,
+            y_norm: 0.64,
+            width_dp: 140.0,
+            height_dp: 140.0,
             scale: 1.0,
             opacity: 0.80,
             toggle_mode: false,
@@ -236,8 +236,8 @@ impl OverlayLayout {
         buttons.push(OverlayButton {
             id: "sprint".into(),
             label: "Chạy".into(),
-            x_norm: 0.26,
-            y_norm: 0.56,
+            x_norm: 0.24,
+            y_norm: 0.48,
             width_dp: 46.0,
             height_dp: 46.0,
             scale: 1.0,
@@ -333,8 +333,8 @@ impl OverlayLayout {
                 secondary: 0,
             },
         });
-        let hotbar_start_x = 0.22_f32;
-        let hotbar_step_x = 0.056_f32;
+        let hotbar_start_x = 0.25_f32;
+        let hotbar_step_x = 0.052_f32;
         for idx in 0..9_i32 {
             let slot_num = idx + 1;
             buttons.push(OverlayButton {
@@ -1277,24 +1277,150 @@ impl OverlayEngine {
         RectPx { l, t, r, b }
     }
 
-    fn button_rect(&self, btn: &OverlayButton) -> RectPx {
-        let safe = self.safe_rect();
+    fn portrait_builtin_rect(&self, btn: &OverlayButton, safe: RectPx) -> Option<RectPx> {
+        if safe.height() <= safe.width() * 1.05 {
+            return None;
+        }
         let dp = self.density;
-        let w = (btn.width_dp * btn.scale * dp).clamp(24.0 * dp, safe.width() * 0.62);
-        let h = (btn.height_dp * btn.scale * dp).clamp(24.0 * dp, safe.height() * 0.62);
-        let raw_cx = safe.l + btn.x_norm.clamp(0.0, 1.0) * safe.width();
-        let raw_cy = safe.t + btn.y_norm.clamp(0.0, 1.0) * safe.height();
+        let scale = btn.scale.clamp(0.5, 2.2);
+        let top_ids = [
+            "pause_esc",
+            "open_chat",
+            "virtual_kb",
+            "system_ime",
+            "camera_f5",
+            "debug_f3",
+            "player_tab",
+            "virtual_mouse",
+        ];
+        if let Some(idx) = top_ids.iter().position(|&id| id == btn.id) {
+            let row = idx / 4;
+            let col = idx % 4;
+            let start_x = safe.l + 60.0 * dp;
+            let avail_w = (safe.r - 8.0 * dp - start_x).max(160.0 * dp);
+            let gap = 5.0 * dp;
+            let cell_w = ((avail_w - 3.0 * gap) / 4.0).clamp(38.0 * dp, 74.0 * dp);
+            let w = (cell_w * scale.min(1.15)).min(cell_w);
+            let h = (28.0 * dp * scale.min(1.2)).clamp(24.0 * dp, 34.0 * dp);
+            let cx = start_x + (col as f32) * (cell_w + gap) + cell_w * 0.5;
+            let cy = safe.t + 20.0 * dp + (row as f32) * 34.0 * dp;
+            return Some(RectPx::from_center(cx, cy, w, h));
+        }
+
+        let hotbar_slot = btn
+            .id
+            .strip_prefix("hotbar_")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| (1..=9).contains(&n))
+            .map(|n| n - 1)
+            .or_else(|| (btn.id == "inventory").then_some(9));
+        if let Some(slot) = hotbar_slot {
+            let margin_x = 8.0 * dp;
+            let avail_w = (safe.width() - margin_x * 2.0).max(200.0 * dp);
+            let gap = 3.0 * dp;
+            let slot_w = ((avail_w - 9.0 * gap) / 10.0).clamp(22.0 * dp, 38.0 * dp);
+            let w = (slot_w * scale.min(1.05)).min(slot_w);
+            let h = (32.0 * dp * scale.min(1.15)).clamp(24.0 * dp, 36.0 * dp);
+            let cx = safe.l + margin_x + (slot as f32) * (slot_w + gap) + slot_w * 0.5;
+            let cy = safe.b - h * 0.5 - 10.0 * dp;
+            return Some(RectPx::from_center(cx, cy, w, h));
+        }
+
+        let hotbar_top = safe.b - 52.0 * dp;
+        let dpad_sz = (136.0 * dp * scale).clamp(96.0 * dp, (safe.width() * 0.38).max(96.0 * dp));
+        match btn.id.as_str() {
+            "bedrock_dpad" => Some(RectPx::from_center(
+                safe.l + dpad_sz * 0.5 + 12.0 * dp,
+                hotbar_top - dpad_sz * 0.5 - 14.0 * dp,
+                dpad_sz,
+                dpad_sz,
+            )),
+            "sprint" => {
+                let sz = (44.0 * dp * scale).clamp(34.0 * dp, 56.0 * dp);
+                Some(RectPx::from_center(
+                    safe.l + 14.0 * dp + sz * 0.5,
+                    hotbar_top - dpad_sz - sz * 0.5 - 26.0 * dp,
+                    sz,
+                    sz,
+                ))
+            }
+            "drop" => {
+                let sz = (44.0 * dp * scale).clamp(34.0 * dp, 56.0 * dp);
+                Some(RectPx::from_center(
+                    safe.l + 14.0 * dp + sz * 1.5 + 10.0 * dp,
+                    hotbar_top - dpad_sz - sz * 0.5 - 26.0 * dp,
+                    sz,
+                    sz,
+                ))
+            }
+            "jump" => {
+                let sz = (58.0 * dp * scale).clamp(42.0 * dp, 72.0 * dp);
+                Some(RectPx::from_center(
+                    safe.r - sz * 0.5 - 14.0 * dp,
+                    hotbar_top - sz * 0.5 - 18.0 * dp,
+                    sz,
+                    sz,
+                ))
+            }
+            "attack" => {
+                let sz = (56.0 * dp * scale).clamp(40.0 * dp, 70.0 * dp);
+                Some(RectPx::from_center(
+                    safe.r - sz * 1.5 - 28.0 * dp,
+                    hotbar_top - sz * 0.5 - 42.0 * dp,
+                    sz,
+                    sz,
+                ))
+            }
+            "use_item" => {
+                let sz = (54.0 * dp * scale).clamp(40.0 * dp, 68.0 * dp);
+                Some(RectPx::from_center(
+                    safe.r - sz * 0.5 - 14.0 * dp,
+                    hotbar_top - sz * 1.5 - 38.0 * dp,
+                    sz,
+                    sz,
+                ))
+            }
+            "offhand" => {
+                let sz = (44.0 * dp * scale).clamp(34.0 * dp, 56.0 * dp);
+                Some(RectPx::from_center(
+                    safe.r - sz * 1.5 - 38.0 * dp,
+                    hotbar_top - sz * 2.5 - 52.0 * dp,
+                    sz,
+                    sz,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn clamp_rect_inside_safe(&self, rect: RectPx, safe: RectPx) -> RectPx {
+        let dp = self.density;
+        let w = rect.width();
+        let h = rect.height();
         let pad = 4.0 * dp;
         let min_cx = safe.l + w * 0.5 + pad;
         let max_cx = (safe.r - w * 0.5 - pad).max(min_cx);
         let min_cy = safe.t + h * 0.5 + pad;
         let max_cy = (safe.b - h * 0.5 - pad).max(min_cy);
-        RectPx::from_center(
-            raw_cx.clamp(min_cx, max_cx),
-            raw_cy.clamp(min_cy, max_cy),
-            w,
-            h,
-        )
+        let (cx, cy) = rect.center();
+        RectPx::from_center(cx.clamp(min_cx, max_cx), cy.clamp(min_cy, max_cy), w, h)
+    }
+
+    fn button_rect(&self, btn: &OverlayButton) -> RectPx {
+        let safe = self.safe_rect();
+        if let Some(rect) = self.portrait_builtin_rect(btn, safe) {
+            return self.clamp_rect_inside_safe(rect, safe);
+        }
+        let dp = self.density;
+        let safe_w_dp = safe.width() / dp.max(0.5);
+        let narrow_scale = (safe_w_dp / 720.0).clamp(0.72, 1.0);
+        let w =
+            (btn.width_dp * btn.scale * narrow_scale * dp).clamp(24.0 * dp, safe.width() * 0.62);
+        let h =
+            (btn.height_dp * btn.scale * narrow_scale * dp).clamp(24.0 * dp, safe.height() * 0.62);
+        let raw_cx = safe.l + btn.x_norm.clamp(0.0, 1.0) * safe.width();
+        let raw_cy = safe.t + btn.y_norm.clamp(0.0, 1.0) * safe.height();
+        self.clamp_rect_inside_safe(RectPx::from_center(raw_cx, raw_cy, w, h), safe)
     }
 
     fn orb_rect(&self) -> RectPx {
@@ -1324,12 +1450,13 @@ impl OverlayEngine {
     fn mouse_dock_items(&self) -> [(MouseDockBtn, &'static str, RectPx); 6] {
         let safe = self.safe_rect();
         let dp = self.density;
-        let btn_w = 50.0 * dp;
+        let is_portrait = safe.height() > safe.width() * 1.05;
+        let gap = 4.0 * dp;
+        let btn_w = ((safe.width() - 16.0 * dp - 5.0 * gap) / 6.0).clamp(36.0 * dp, 52.0 * dp);
         let btn_h = 28.0 * dp;
-        let gap = 5.0 * dp;
         let total_w = 6.0 * btn_w + 5.0 * gap;
         let start_x = safe.center().0 - total_w * 0.5;
-        let y = safe.t + 42.0 * dp;
+        let y = safe.t + if is_portrait { 78.0 } else { 42.0 } * dp;
         let specs = [
             (MouseDockBtn::Left, "Trái"),
             (MouseDockBtn::Right, "Phải"),
@@ -2487,42 +2614,45 @@ impl OverlayEngine {
                         let fill = if is_active {
                             argb(alpha.max(215), 16, 185, 129)
                         } else {
-                            argb((alpha as f32 * 0.74) as u8, 15, 23, 42)
+                            argb((alpha as f32 * 0.78) as u8, 15, 23, 42)
                         };
                         let stroke = if is_active {
                             argb(245, 167, 243, 208)
                         } else {
-                            argb(185, 148, 163, 184)
+                            match btn.id.as_str() {
+                                "attack" => argb(215, 248, 113, 113),
+                                "use_item" => argb(215, 56, 189, 248),
+                                "jump" => argb(215, 52, 211, 153),
+                                _ => argb(185, 148, 163, 184),
+                            }
                         };
                         batch.push_circle(cx, cy, r, fill, stroke, 1.4 * dp);
-                        batch.push_text(
-                            cx,
-                            cy,
-                            (r * 0.44).clamp(10.0 * dp, 15.0 * dp),
-                            argb(248, 248, 250, 252),
-                            &btn.label,
-                        );
+                        let chars = btn.label.chars().count().max(1) as f32;
+                        let font_px = (r * 0.46)
+                            .min((r * 1.55) / (chars * 0.55).max(1.0))
+                            .clamp(9.0 * dp, 14.5 * dp);
+                        batch.push_text(cx, cy, font_px, argb(248, 248, 250, 252), &btn.label);
                     }
                     OverlayShape::Rect => {
                         let fill = if is_active {
                             argb(alpha.max(215), 14, 165, 233)
                         } else {
-                            argb((alpha as f32 * 0.76) as u8, 15, 23, 42)
+                            argb((alpha as f32 * 0.80) as u8, 15, 23, 42)
                         };
                         let stroke = if is_active {
                             argb(245, 186, 230, 253)
+                        } else if matches!(btn.id.as_str(), "virtual_kb" | "system_ime") {
+                            argb(210, 125, 211, 252)
                         } else {
                             argb(175, 148, 163, 184)
                         };
                         batch.push_round_rect(rect, 7.0 * dp, fill, stroke, 1.2 * dp);
                         let (cx, cy) = rect.center();
-                        batch.push_text(
-                            cx,
-                            cy,
-                            (rect.height() * 0.44).clamp(9.5 * dp, 13.5 * dp),
-                            argb(248, 248, 250, 252),
-                            &btn.label,
-                        );
+                        let chars = btn.label.chars().count().max(1) as f32;
+                        let font_px = (rect.height() * 0.44)
+                            .min((rect.width() * 0.82) / (chars * 0.56).max(1.0))
+                            .clamp(8.5 * dp, 13.5 * dp);
+                        batch.push_text(cx, cy, font_px, argb(248, 248, 250, 252), &btn.label);
                     }
                 }
             }
@@ -2617,7 +2747,10 @@ impl OverlayEngine {
                         spec.label
                     };
                     let (cx, cy) = rect.center();
-                    let font_px = (rect.height() * 0.42).clamp(9.5 * dp, 13.5 * dp);
+                    let chars = display.chars().count().max(1) as f32;
+                    let font_px = (rect.height() * 0.42)
+                        .min((rect.width() * 0.84) / (chars * 0.58).max(1.0))
+                        .clamp(8.0 * dp, 13.5 * dp);
                     batch.push_text(cx, cy, font_px, argb(248, 248, 250, 252), display);
                 }
             }
@@ -3338,5 +3471,33 @@ mod tests {
         let batch = OverlayEngine::default().build_render_batch();
         assert!(!batch.ints.is_empty());
         assert_eq!(batch.ints.len() / 4, batch.floats.len() / 6);
+    }
+
+    #[test]
+    fn overlay_default_controls_have_zero_overlap_in_portrait_and_landscape() {
+        for (name, vw, vh, dp) in [
+            ("portrait_1280x2772", 1280.0_f32, 2772.0_f32, 3.1_f32),
+            ("landscape_2772x1280", 2772.0_f32, 1280.0_f32, 3.1_f32),
+        ] {
+            let mut eng = OverlayEngine::default();
+            eng.configure_viewport(vw, vh, dp, 0.0, 40.0 * dp, 0.0, 24.0 * dp);
+            let rects: Vec<(&str, RectPx)> = eng
+                .layout
+                .buttons
+                .iter()
+                .map(|b| (b.id.as_str(), eng.button_rect(b)))
+                .collect();
+            for i in 0..rects.len() {
+                let (id_a, ra) = rects[i];
+                for &(id_b, rb) in &rects[(i + 1)..] {
+                    let ov_w = ra.r.min(rb.r) - ra.l.max(rb.l);
+                    let ov_h = ra.b.min(rb.b) - ra.t.max(rb.t);
+                    assert!(
+                        ov_w <= 1.0 || ov_h <= 1.0,
+                        "{name}: overlay '{id_a}' ({ra:?}) overlaps '{id_b}' ({rb:?})"
+                    );
+                }
+            }
+        }
     }
 }

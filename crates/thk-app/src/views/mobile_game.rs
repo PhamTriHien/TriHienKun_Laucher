@@ -193,18 +193,160 @@ impl MobileGameUiState {
     }
 }
 
+fn portrait_builtin_rect(btn: &MobileControlButton, canvas: Rect) -> Option<Rect> {
+    if canvas.height() <= canvas.width() * 1.05 {
+        return None;
+    }
+    let scale = btn.scale.clamp(0.5, 2.2);
+    let top_ids = [
+        "pause_esc",
+        "open_chat",
+        "virtual_kb",
+        "system_ime",
+        "camera_f5",
+        "debug_f3",
+        "player_tab",
+        "virtual_mouse",
+    ];
+    if let Some(idx) = top_ids.iter().position(|&id| id == btn.id) {
+        let row = idx / 4;
+        let col = idx % 4;
+        let start_x = canvas.left() + FLOATING_ORB_DIAMETER + 18.0;
+        let avail_w = (canvas.right() - 8.0 - start_x).max(160.0);
+        let gap = 5.0;
+        let cell_w = ((avail_w - 3.0 * gap) / 4.0).clamp(38.0, 74.0);
+        let w = (cell_w * scale.min(1.15)).min(cell_w);
+        let h = (28.0 * scale.min(1.2)).clamp(24.0, 34.0);
+        let cx = start_x + (col as f32) * (cell_w + gap) + cell_w * 0.5;
+        let cy = canvas.top() + 20.0 + (row as f32) * 34.0;
+        return Some(Rect::from_center_size(pos2(cx, cy), vec2(w, h)));
+    }
+
+    let hotbar_slot = btn
+        .id
+        .strip_prefix("hotbar_")
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| (1..=9).contains(&n))
+        .map(|n| n - 1)
+        .or_else(|| (btn.id == "inventory").then_some(9));
+    if let Some(slot) = hotbar_slot {
+        let margin_x = 8.0;
+        let avail_w = (canvas.width() - margin_x * 2.0).max(200.0);
+        let gap = 3.0;
+        let slot_w = ((avail_w - 9.0 * gap) / 10.0).clamp(22.0, 38.0);
+        let w = (slot_w * scale.min(1.05)).min(slot_w);
+        let h = (32.0 * scale.min(1.15)).clamp(24.0, 36.0);
+        let cx = canvas.left() + margin_x + (slot as f32) * (slot_w + gap) + slot_w * 0.5;
+        let cy = canvas.bottom() - h * 0.5 - 10.0;
+        return Some(Rect::from_center_size(pos2(cx, cy), vec2(w, h)));
+    }
+
+    let hotbar_top = canvas.bottom() - 52.0;
+    let dpad_sz = (136.0 * scale).clamp(96.0, (canvas.width() * 0.38).max(96.0));
+    match btn.id.as_str() {
+        "bedrock_dpad" => Some(Rect::from_center_size(
+            pos2(
+                canvas.left() + dpad_sz * 0.5 + 12.0,
+                hotbar_top - dpad_sz * 0.5 - 14.0,
+            ),
+            vec2(dpad_sz, dpad_sz),
+        )),
+        "sprint" => {
+            let sz = (44.0 * scale).clamp(34.0, 56.0);
+            Some(Rect::from_center_size(
+                pos2(
+                    canvas.left() + 14.0 + sz * 0.5,
+                    hotbar_top - dpad_sz - sz * 0.5 - 26.0,
+                ),
+                vec2(sz, sz),
+            ))
+        }
+        "drop" => {
+            let sz = (44.0 * scale).clamp(34.0, 56.0);
+            Some(Rect::from_center_size(
+                pos2(
+                    canvas.left() + 14.0 + sz * 1.5 + 10.0,
+                    hotbar_top - dpad_sz - sz * 0.5 - 26.0,
+                ),
+                vec2(sz, sz),
+            ))
+        }
+        "jump" => {
+            let sz = (58.0 * scale).clamp(42.0, 72.0);
+            Some(Rect::from_center_size(
+                pos2(
+                    canvas.right() - sz * 0.5 - 14.0,
+                    hotbar_top - sz * 0.5 - 18.0,
+                ),
+                vec2(sz, sz),
+            ))
+        }
+        "attack" => {
+            let sz = (56.0 * scale).clamp(40.0, 70.0);
+            Some(Rect::from_center_size(
+                pos2(
+                    canvas.right() - sz * 1.5 - 28.0,
+                    hotbar_top - sz * 0.5 - 42.0,
+                ),
+                vec2(sz, sz),
+            ))
+        }
+        "use_item" => {
+            let sz = (54.0 * scale).clamp(40.0, 68.0);
+            Some(Rect::from_center_size(
+                pos2(
+                    canvas.right() - sz * 0.5 - 14.0,
+                    hotbar_top - sz * 1.5 - 38.0,
+                ),
+                vec2(sz, sz),
+            ))
+        }
+        "offhand" => {
+            let sz = (44.0 * scale).clamp(34.0, 56.0);
+            Some(Rect::from_center_size(
+                pos2(
+                    canvas.right() - sz * 1.5 - 38.0,
+                    hotbar_top - sz * 2.5 - 52.0,
+                ),
+                vec2(sz, sz),
+            ))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn button_rect_on_canvas(btn: &MobileControlButton, canvas: Rect) -> Rect {
-    let w = (btn.width_dp * btn.scale).clamp(22.0, (canvas.width() * 0.62).max(24.0));
-    let h = (btn.height_dp * btn.scale).clamp(22.0, (canvas.height() * 0.62).max(24.0));
+    if let Some(rect) = portrait_builtin_rect(btn, canvas) {
+        return clamp_rect_inside_canvas(rect, canvas);
+    }
+    button_rect_raw_on_canvas(btn, canvas)
+}
+
+fn button_rect_raw_on_canvas(btn: &MobileControlButton, canvas: Rect) -> Rect {
+    let narrow_scale = (canvas.width() / 720.0).clamp(0.72, 1.0);
+    let w =
+        (btn.width_dp * btn.scale * narrow_scale).clamp(22.0, (canvas.width() * 0.62).max(24.0));
+    let h =
+        (btn.height_dp * btn.scale * narrow_scale).clamp(22.0, (canvas.height() * 0.62).max(24.0));
     let raw_cx = canvas.left() + btn.x_norm.clamp(0.0, 1.0) * canvas.width();
     let raw_cy = canvas.top() + btn.y_norm.clamp(0.0, 1.0) * canvas.height();
+    clamp_rect_inside_canvas(
+        Rect::from_center_size(pos2(raw_cx, raw_cy), vec2(w, h)),
+        canvas,
+    )
+}
+
+fn clamp_rect_inside_canvas(rect: Rect, canvas: Rect) -> Rect {
+    let w = rect.width();
+    let h = rect.height();
     let edge_pad = 4.0;
     let min_cx = canvas.left() + w * 0.5 + edge_pad;
     let max_cx = (canvas.right() - w * 0.5 - edge_pad).max(min_cx);
     let min_cy = canvas.top() + h * 0.5 + edge_pad;
     let max_cy = (canvas.bottom() - h * 0.5 - edge_pad).max(min_cy);
+    let c = rect.center();
     Rect::from_center_size(
-        pos2(raw_cx.clamp(min_cx, max_cx), raw_cy.clamp(min_cy, max_cy)),
+        pos2(c.x.clamp(min_cx, max_cx), c.y.clamp(min_cy, max_cy)),
         vec2(w, h),
     )
 }
@@ -322,7 +464,7 @@ pub fn render_mobile_game_screen(app: &mut LauncherAppState, ui: &mut egui::Ui) 
                 }
             }
 
-            let in_gui = !is_grabbing;
+            let in_gui = session_handle.as_ref().is_some_and(|s| !s.is_grabbing());
             let direct_touch_active = !app.mobile_game.edit_mode
                 && in_gui
                 && !app.mobile_game.virtual_mouse_forced
@@ -490,6 +632,7 @@ fn paint_preview_backdrop(
     );
 
     if !app.mobile_game.edit_mode {
+        let is_portrait = safe_canvas.height() > safe_canvas.width() * 1.05;
         let has_progress = app.active_progress.is_some();
         let max_bw = (safe_canvas.width() - 16.0).max(116.0);
         let banner_w = (safe_canvas.width() * 0.88)
@@ -497,9 +640,11 @@ fn paint_preview_backdrop(
             .clamp(250.0_f32.min(max_bw), 520.0_f32.min(max_bw));
         let target_bh = if has_progress { 88.0_f32 } else { 68.0_f32 };
         let banner_h = target_bh.min((safe_canvas.height() - 48.0).max(58.0));
-        let min_cy = safe_canvas.top() + banner_h * 0.5 + 40.0;
+        let top_clearance = if is_portrait { 78.0 } else { 44.0 };
+        let min_cy = safe_canvas.top() + banner_h * 0.5 + top_clearance;
         let max_cy = (safe_canvas.bottom() - banner_h * 0.5 - 8.0).max(min_cy);
-        let banner_cy = (safe_canvas.top() + 104.0).clamp(min_cy, max_cy);
+        let preferred_cy = safe_canvas.top() + if is_portrait { 120.0 } else { 90.0 };
+        let banner_cy = preferred_cy.clamp(min_cy, max_cy);
         let banner_rect = Rect::from_center_size(
             pos2(safe_canvas.center().x, banner_cy),
             vec2(banner_w, banner_h),
@@ -1430,21 +1575,27 @@ fn paint_bedrock_button(
     accent: Color32,
 ) {
     let painter = ui.painter();
-    let alpha = (btn.opacity.clamp(0.15, 1.0) * 190.0) as u8;
+    let alpha = (btn.opacity.clamp(0.15, 1.0) * 195.0) as u8;
+    let tint_border = match btn.id.as_str() {
+        "attack" => Color32::from_rgba_unmultiplied(248, 113, 113, alpha.saturating_add(40)),
+        "use_item" => Color32::from_rgba_unmultiplied(56, 189, 248, alpha.saturating_add(40)),
+        "jump" => Color32::from_rgba_unmultiplied(52, 211, 153, alpha.saturating_add(40)),
+        "virtual_kb" | "system_ime" => {
+            Color32::from_rgba_unmultiplied(125, 211, 252, alpha.saturating_add(40))
+        }
+        _ => Color32::from_rgba_unmultiplied(185, 205, 230, alpha.saturating_add(35)),
+    };
     let fill = if is_active {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 220)
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 224)
     } else {
-        Color32::from_rgba_unmultiplied(18, 25, 38, alpha)
+        Color32::from_rgba_unmultiplied(15, 22, 36, alpha)
     };
     let stroke = if selected_in_editor {
         Stroke::new(2.2, ACCENT_AMBER)
     } else if is_active {
         Stroke::new(1.8, Color32::WHITE)
     } else {
-        Stroke::new(
-            1.2,
-            Color32::from_rgba_unmultiplied(185, 205, 230, alpha.saturating_add(35)),
-        )
+        Stroke::new(1.3, tint_border)
     };
 
     match btn.shape {
@@ -1463,7 +1614,9 @@ fn paint_bedrock_button(
         }
     }
 
-    let font_sz = (rect.height() * 0.34).clamp(10.5, 15.5);
+    let char_count = btn.label.chars().count().max(1) as f32;
+    let max_by_w = (rect.width() * 0.78) / (char_count * 0.56).max(1.0);
+    let font_sz = (rect.height() * 0.40).min(max_by_w).clamp(9.0, 14.5);
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -1500,9 +1653,11 @@ fn paint_virtual_mouse_cursor(ui: &mut egui::Ui, canvas: Rect, cursor_norm: (f32
 }
 
 fn virtual_mouse_dock_rect(canvas: Rect) -> Rect {
+    let is_portrait = canvas.height() > canvas.width() * 1.05;
     let w = 258.0_f32.min((canvas.width() - 12.0).max(112.0));
     let x = (canvas.left() + 10.0).min((canvas.right() - w - 4.0).max(canvas.left() + 4.0));
-    let y = (canvas.top() + 48.0).min((canvas.bottom() - 38.0).max(canvas.top() + 4.0));
+    let top_off = if is_portrait { 78.0 } else { 44.0 };
+    let y = (canvas.top() + top_off).min((canvas.bottom() - 38.0).max(canvas.top() + 4.0));
     Rect::from_min_size(pos2(x, y), vec2(w, 34.0))
 }
 
@@ -1643,7 +1798,7 @@ fn render_edit_mode_canvas(app: &mut LauncherAppState, ui: &mut egui::Ui, canvas
     let num_buttons = app.mobile_controls.buttons.len();
 
     for idx in 0..num_buttons {
-        let rect = button_rect_on_canvas(&app.mobile_controls.buttons[idx], canvas);
+        let rect = button_rect_raw_on_canvas(&app.mobile_controls.buttons[idx], canvas);
         let resp = ui.interact(
             rect,
             ui.make_persistent_id(("thk_mobile_ctrl_edit_item", idx)),
@@ -1662,7 +1817,7 @@ fn render_edit_mode_canvas(app: &mut LauncherAppState, ui: &mut egui::Ui, canvas
 
         let is_selected = app.mobile_game.selected_btn_idx == Some(idx);
         let btn = &app.mobile_controls.buttons[idx];
-        let updated_rect = button_rect_on_canvas(btn, canvas);
+        let updated_rect = button_rect_raw_on_canvas(btn, canvas);
         if btn.shape == ControlShape::Dpad {
             paint_bedrock_dpad(
                 ui,
@@ -2052,6 +2207,40 @@ fn send_vk_combo(
     }
 }
 
+fn vk_key_button(
+    ui: &mut egui::Ui,
+    w: f32,
+    h: f32,
+    label: &str,
+    selected: bool,
+    dark: bool,
+) -> egui::Response {
+    let chars = label.chars().count().max(1) as f32;
+    let font_sz = ((w * 0.82) / (chars * 0.58).max(1.0))
+        .min(h * 0.42)
+        .clamp(8.5, 13.0);
+    let fill = if selected {
+        ACCENT_CYAN
+    } else if dark {
+        Color32::from_rgb(28, 39, 58)
+    } else {
+        Color32::from_rgb(226, 236, 248)
+    };
+    let text_col = if selected {
+        Color32::from_rgb(8, 16, 24)
+    } else if dark {
+        Color32::from_rgb(241, 245, 249)
+    } else {
+        TEXT_INK_LIGHT
+    };
+    ui.add_sized(
+        [w, h],
+        egui::Button::new(RichText::new(label).size(font_sz).strong().color(text_col))
+            .fill(fill)
+            .corner_radius(CornerRadius::same(6)),
+    )
+}
+
 fn render_virtual_keyboard_panel(
     app: &mut LauncherAppState,
     ctx: &egui::Context,
@@ -2065,9 +2254,9 @@ fn render_virtual_keyboard_panel(
         .show(ctx, |ui| {
             let dark = ui.visuals().dark_mode;
             let fill = if dark {
-                Color32::from_rgba_unmultiplied(11, 17, 29, 238)
+                Color32::from_rgba_unmultiplied(11, 17, 29, 242)
             } else {
-                Color32::from_rgba_unmultiplied(245, 250, 255, 244)
+                Color32::from_rgba_unmultiplied(245, 250, 255, 246)
             };
             Frame::NONE
                 .fill(fill)
@@ -2080,14 +2269,16 @@ fn render_virtual_keyboard_panel(
                     },
                 ))
                 .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(6))
+                .inner_margin(Margin::same(5))
                 .show(ui, |ui| {
-                    ui.set_min_size(kb_rect.size() - vec2(12.0, 12.0));
-                    ui.set_max_size(kb_rect.size() - vec2(12.0, 12.0));
-                    ui.spacing_mut().item_spacing = vec2(3.0, 4.0);
+                    ui.set_min_size(kb_rect.size() - vec2(10.0, 10.0));
+                    ui.set_max_size(kb_rect.size() - vec2(10.0, 10.0));
+                    ui.spacing_mut().item_spacing = vec2(2.5, 3.5);
+                    ui.spacing_mut().button_padding = vec2(1.0, 1.0);
 
-                    let row_h = ((kb_rect.height() - 28.0) / 5.0).clamp(26.0, 40.0);
-                    let inner_w = (kb_rect.width() - 16.0).max(200.0);
+                    let row_h = ((kb_rect.height() - 26.0) / 5.0).clamp(26.0, 40.0);
+                    let inner_w = (kb_rect.width() - 14.0).max(200.0);
+                    let gap = 2.5;
 
                     if !app.mobile_game.kb_fn_layer {
                         const ROW1: &[(&str, &str, i32, char, char)] = &[
@@ -2142,27 +2333,20 @@ fn render_virtual_keyboard_panel(
 
                         let shifted = app.mobile_game.kb_shift.is_active();
                         ui.horizontal(|ui| {
-                            let kw =
-                                (inner_w - 3.0 * (ROW1.len() as f32)) / (ROW1.len() as f32 + 1.0);
-                            if ui
-                                .add_sized([kw, row_h], egui::Button::new("ESC"))
-                                .clicked()
-                            {
+                            let kw = (inner_w - gap * 12.0) / 13.3;
+                            if vk_key_button(ui, kw * 1.3, row_h, "ESC", false, dark).clicked() {
                                 send_vk_key_press(app, session, GLFW_KEY_ESCAPE, None, None);
                             }
                             for &(lo, hi, kc, c_lo, c_hi) in ROW1 {
                                 let lbl = if shifted { hi } else { lo };
-                                if ui.add_sized([kw, row_h], egui::Button::new(lbl)).clicked() {
+                                if vk_key_button(ui, kw, row_h, lbl, false, dark).clicked() {
                                     send_vk_key_press(app, session, kc, Some(c_lo), Some(c_hi));
                                 }
                             }
                         });
                         ui.horizontal(|ui| {
-                            let kw = (inner_w - 3.0 * 10.0) / 11.2;
-                            if ui
-                                .add_sized([kw * 1.1, row_h], egui::Button::new("Tab"))
-                                .clicked()
-                            {
+                            let kw = (inner_w - gap * 10.0) / 11.2;
+                            if vk_key_button(ui, kw * 1.2, row_h, "Tab", false, dark).clicked() {
                                 send_vk_key_press(app, session, GLFW_KEY_TAB, None, None);
                             }
                             for &(_, kc, c_lo, c_hi) in ROW2 {
@@ -2171,42 +2355,35 @@ fn render_virtual_keyboard_panel(
                                 } else {
                                     c_lo.to_string()
                                 };
-                                if ui.add_sized([kw, row_h], egui::Button::new(lbl)).clicked() {
+                                if vk_key_button(ui, kw, row_h, &lbl, false, dark).clicked() {
                                     send_vk_key_press(app, session, kc, Some(c_lo), Some(c_hi));
                                 }
                             }
                         });
                         ui.horizontal(|ui| {
-                            let kw = (inner_w - 3.0 * 10.0) / 11.3;
+                            let kw = (inner_w - gap * 10.0) / 11.3;
                             for &(_, kc, c_lo, c_hi) in ROW3 {
                                 let lbl = if shifted {
                                     c_hi.to_string()
                                 } else {
                                     c_lo.to_string()
                                 };
-                                if ui.add_sized([kw, row_h], egui::Button::new(lbl)).clicked() {
+                                if vk_key_button(ui, kw, row_h, &lbl, false, dark).clicked() {
                                     send_vk_key_press(app, session, kc, Some(c_lo), Some(c_hi));
                                 }
                             }
-                            if ui
-                                .add_sized([kw * 1.25, row_h], egui::Button::new("⌫"))
-                                .clicked()
-                            {
+                            if vk_key_button(ui, kw * 1.3, row_h, "⌫", false, dark).clicked() {
                                 send_vk_key_press(app, session, GLFW_KEY_BACKSPACE, None, None);
                             }
                         });
                         ui.horizontal(|ui| {
-                            let kw = (inner_w - 3.0 * 10.0) / 11.4;
+                            let kw = (inner_w - gap * 10.0) / 11.6;
                             let shift_lbl = match app.mobile_game.kb_shift {
                                 StickyModState::Off => "Shift",
                                 StickyModState::OneShot => "SHIFT",
                                 StickyModState::Locked => "CAPS",
                             };
-                            if ui
-                                .add_sized(
-                                    [kw * 1.35, row_h],
-                                    egui::Button::new(shift_lbl).selected(shifted),
-                                )
+                            if vk_key_button(ui, kw * 1.35, row_h, shift_lbl, shifted, dark)
                                 .clicked()
                             {
                                 app.mobile_game.kb_shift = app.mobile_game.kb_shift.cycle();
@@ -2217,14 +2394,11 @@ fn render_virtual_keyboard_panel(
                                 } else {
                                     c_lo.to_string()
                                 };
-                                if ui.add_sized([kw, row_h], egui::Button::new(lbl)).clicked() {
+                                if vk_key_button(ui, kw, row_h, &lbl, false, dark).clicked() {
                                     send_vk_key_press(app, session, kc, Some(c_lo), Some(c_hi));
                                 }
                             }
-                            if ui
-                                .add_sized([kw * 1.25, row_h], egui::Button::new("Enter"))
-                                .clicked()
-                            {
+                            if vk_key_button(ui, kw * 1.25, row_h, "Enter", false, dark).clicked() {
                                 send_vk_key_press(app, session, GLFW_KEY_ENTER, None, None);
                             }
                         });
@@ -2244,9 +2418,9 @@ fn render_virtual_keyboard_panel(
                             ("F12", GLFW_KEY_F12),
                         ];
                         ui.horizontal(|ui| {
-                            let kw = (inner_w - 3.0 * 11.0) / 12.0;
+                            let kw = (inner_w - gap * 11.0) / 12.0;
                             for &(lbl, kc) in FN_ROW {
-                                if ui.add_sized([kw, row_h], egui::Button::new(lbl)).clicked() {
+                                if vk_key_button(ui, kw, row_h, lbl, false, dark).clicked() {
                                     send_vk_key_press(app, session, kc, None, None);
                                 }
                             }
@@ -2264,9 +2438,9 @@ fn render_virtual_keyboard_panel(
                             ("End", GLFW_KEY_END, '\0', '\0'),
                         ];
                         ui.horizontal(|ui| {
-                            let kw = (inner_w - 3.0 * 9.0) / 10.0;
+                            let kw = (inner_w - gap * 9.0) / 10.0;
                             for &(lbl, kc, c_lo, c_hi) in SYM_ROW {
-                                if ui.add_sized([kw, row_h], egui::Button::new(lbl)).clicked() {
+                                if vk_key_button(ui, kw, row_h, lbl, false, dark).clicked() {
                                     let opt_lo = (c_lo != '\0').then_some(c_lo);
                                     let opt_hi = (c_hi != '\0').then_some(c_hi);
                                     send_vk_key_press(app, session, kc, opt_lo, opt_hi);
@@ -2274,7 +2448,7 @@ fn render_virtual_keyboard_panel(
                             }
                         });
                         ui.horizontal(|ui| {
-                            let kw = (inner_w - 3.0 * 7.0) / 8.0;
+                            let kw = (inner_w - gap * 7.0) / 8.0;
                             for (lbl, m, k) in [
                                 ("F3+G", GLFW_KEY_F3, GLFW_KEY_G),
                                 ("F3+B", GLFW_KEY_F3, GLFW_KEY_B),
@@ -2284,16 +2458,16 @@ fn render_virtual_keyboard_panel(
                                 ("Ctrl+C", GLFW_KEY_LEFT_CONTROL, GLFW_KEY_C),
                                 ("Ctrl+V", GLFW_KEY_LEFT_CONTROL, GLFW_KEY_V),
                             ] {
-                                if ui.add_sized([kw, row_h], egui::Button::new(lbl)).clicked() {
+                                if vk_key_button(ui, kw, row_h, lbl, false, dark).clicked() {
                                     send_vk_combo(app, session, m, k);
                                 }
                             }
-                            if ui.add_sized([kw, row_h], egui::Button::new("⌫")).clicked() {
+                            if vk_key_button(ui, kw, row_h, "⌫", false, dark).clicked() {
                                 send_vk_key_press(app, session, GLFW_KEY_BACKSPACE, None, None);
                             }
                         });
                         ui.horizontal(|ui| {
-                            let kw = (inner_w - 3.0 * 6.0) / 7.0;
+                            let kw = (inner_w - gap * 6.0) / 7.0;
                             for (lbl, kc) in [
                                 ("PgUp", GLFW_KEY_PAGE_UP),
                                 ("PgDn", GLFW_KEY_PAGE_DOWN),
@@ -2303,7 +2477,7 @@ fn render_virtual_keyboard_panel(
                                 ("→", GLFW_KEY_RIGHT),
                                 ("Enter", GLFW_KEY_ENTER),
                             ] {
-                                if ui.add_sized([kw, row_h], egui::Button::new(lbl)).clicked() {
+                                if vk_key_button(ui, kw, row_h, lbl, false, dark).clicked() {
                                     send_vk_key_press(app, session, kc, None, None);
                                 }
                             }
@@ -2311,57 +2485,67 @@ fn render_virtual_keyboard_panel(
                     }
 
                     ui.horizontal(|ui| {
-                        let unit = (inner_w - 18.0) / 10.0;
+                        let unit = (inner_w - gap * 5.0) / 10.0;
                         let layer_lbl = if app.mobile_game.kb_fn_layer {
                             "ABC"
                         } else {
                             "Fn/Sym"
                         };
-                        if ui
-                            .add_sized([unit * 1.4, row_h], egui::Button::new(layer_lbl))
-                            .clicked()
+                        if vk_key_button(
+                            ui,
+                            unit * 1.4,
+                            row_h,
+                            layer_lbl,
+                            app.mobile_game.kb_fn_layer,
+                            dark,
+                        )
+                        .clicked()
                         {
                             app.mobile_game.kb_fn_layer = !app.mobile_game.kb_fn_layer;
                         }
-                        if ui
-                            .add_sized(
-                                [unit * 1.2, row_h],
-                                egui::Button::new("Ctrl")
-                                    .selected(app.mobile_game.kb_ctrl.is_active()),
-                            )
-                            .clicked()
+                        if vk_key_button(
+                            ui,
+                            unit * 1.2,
+                            row_h,
+                            "Ctrl",
+                            app.mobile_game.kb_ctrl.is_active(),
+                            dark,
+                        )
+                        .clicked()
                         {
                             app.mobile_game.kb_ctrl = app.mobile_game.kb_ctrl.cycle();
                         }
-                        if ui
-                            .add_sized(
-                                [unit * 1.1, row_h],
-                                egui::Button::new("Alt")
-                                    .selected(app.mobile_game.kb_alt.is_active()),
-                            )
-                            .clicked()
+                        if vk_key_button(
+                            ui,
+                            unit * 1.1,
+                            row_h,
+                            "Alt",
+                            app.mobile_game.kb_alt.is_active(),
+                            dark,
+                        )
+                        .clicked()
                         {
                             app.mobile_game.kb_alt = app.mobile_game.kb_alt.cycle();
                         }
-                        if ui
-                            .add_sized([unit * 3.8, row_h], egui::Button::new("Space"))
-                            .clicked()
-                        {
+                        if vk_key_button(ui, unit * 3.8, row_h, "Space", false, dark).clicked() {
                             send_vk_key_press(app, session, GLFW_KEY_SPACE, Some(' '), Some(' '));
                         }
-                        if ui
-                            .add_sized([unit * 1.3, row_h], egui::Button::new("Chat"))
-                            .clicked()
+                        if vk_key_button(
+                            ui,
+                            unit * 1.3,
+                            row_h,
+                            "Chat",
+                            app.mobile_game.chat_bar_open,
+                            dark,
+                        )
+                        .clicked()
                         {
                             app.mobile_game.chat_bar_open = !app.mobile_game.chat_bar_open;
                             if app.mobile_game.chat_bar_open {
                                 app.mobile_game.chat_bar_just_opened = true;
                             }
                         }
-                        if ui
-                            .add_sized([unit * 1.2, row_h], egui::Button::new("Đóng"))
-                            .clicked()
-                        {
+                        if vk_key_button(ui, unit * 1.2, row_h, "Đóng", false, dark).clicked() {
                             app.mobile_game.virtual_keyboard_open = false;
                         }
                     });
@@ -3009,5 +3193,45 @@ impl LauncherAppState {
         self.mobile_game.screen_open
             && !self.mobile_game.hub_visible_over_game
             && self.instance_supervisor.active_mobile_session().is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_controls_have_zero_pairwise_overlap_in_portrait_and_landscape() {
+        let layout = MobileControlLayout::bedrock_default();
+        for (name, canvas) in [
+            (
+                "portrait_phone",
+                Rect::from_min_size(pos2(0.0, 0.0), vec2(412.0, 850.0)),
+            ),
+            (
+                "landscape_phone",
+                Rect::from_min_size(pos2(0.0, 0.0), vec2(850.0, 412.0)),
+            ),
+        ] {
+            let rects: Vec<(&str, Rect)> = layout
+                .buttons
+                .iter()
+                .map(|b| (b.id.as_str(), button_rect_on_canvas(b, canvas)))
+                .collect();
+            for i in 0..rects.len() {
+                let (id_a, ra) = rects[i];
+                assert!(
+                    canvas.contains_rect(ra),
+                    "{name}: button '{id_a}' out of bounds: {ra:?} vs {canvas:?}"
+                );
+                for &(id_b, rb) in &rects[(i + 1)..] {
+                    let inter = ra.intersect(rb);
+                    assert!(
+                        inter.width() <= 0.5 || inter.height() <= 0.5,
+                        "{name}: button '{id_a}' ({ra:?}) overlaps '{id_b}' ({rb:?})"
+                    );
+                }
+            }
+        }
     }
 }

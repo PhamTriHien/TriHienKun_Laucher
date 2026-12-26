@@ -770,10 +770,10 @@ impl MobileControlLayout {
         buttons.push(MobileControlButton {
             id: "bedrock_dpad".into(),
             label: "Di chuyển".into(),
-            x_norm: 0.13,
-            y_norm: 0.71,
-            width_dp: 150.0,
-            height_dp: 150.0,
+            x_norm: 0.11,
+            y_norm: 0.64,
+            width_dp: 140.0,
+            height_dp: 140.0,
             scale: 1.0,
             opacity: 0.80,
             toggle_mode: false,
@@ -788,8 +788,8 @@ impl MobileControlLayout {
         buttons.push(MobileControlButton {
             id: "sprint".into(),
             label: "Chạy".into(),
-            x_norm: 0.26,
-            y_norm: 0.56,
+            x_norm: 0.24,
+            y_norm: 0.48,
             width_dp: 46.0,
             height_dp: 46.0,
             scale: 1.0,
@@ -891,8 +891,8 @@ impl MobileControlLayout {
             },
         });
 
-        let hotbar_start_x = 0.22_f32;
-        let hotbar_step_x = 0.056_f32;
+        let hotbar_start_x = 0.25_f32;
+        let hotbar_step_x = 0.052_f32;
         for idx in 0..9_i32 {
             let slot_num = idx + 1;
             buttons.push(MobileControlButton {
