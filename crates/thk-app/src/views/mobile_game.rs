@@ -355,7 +355,7 @@ fn button_rect_for_layout(
     button_rect_raw_on_canvas(btn, canvas)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "windows"))]
 pub(crate) fn button_rect_on_canvas(btn: &MobileControlButton, canvas: Rect) -> Rect {
     button_rect_for_layout(btn, None, canvas)
 }
