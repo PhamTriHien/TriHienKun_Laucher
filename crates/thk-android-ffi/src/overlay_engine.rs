@@ -22,8 +22,10 @@ pub const OVERLAY_ACTION_SCHEDULE_TICK: i32 = 1 << 6;
 // Render opcodes consumed by thin Android Canvas renderer.
 pub const DRAW_OP_ROUND_RECT: i32 = 1;
 pub const DRAW_OP_CIRCLE: i32 = 2;
+pub const DRAW_OP_LINE: i32 = 3;
 pub const DRAW_OP_CURSOR_ARROW: i32 = 4;
 pub const DRAW_OP_TEXT: i32 = 5;
+pub const DRAW_OP_TRIANGLE: i32 = 6;
 
 // Android MotionEvent actionMasked constants (android.view.MotionEvent).
 pub const MOTION_ACTION_DOWN: i32 = 0;
@@ -133,6 +135,107 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayPreset {
+    #[default]
+    JoystickAim,
+    DpadAction,
+    ClassicTouch,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayIcon {
+    #[default]
+    Auto,
+    TextOnly,
+    Jump,
+    Sneak,
+    Sprint,
+    Attack,
+    UseItem,
+    Drop,
+    Offhand,
+    Pause,
+    Chat,
+    Perspective,
+    Inventory,
+    Keyboard,
+    Ime,
+    Mouse,
+}
+
+impl OverlayIcon {
+    fn resolve(self, btn_id: &str, binding: OverlayBinding) -> Self {
+        if self != Self::Auto {
+            return self;
+        }
+        match btn_id {
+            "jump" => return Self::Jump,
+            "sneak" => return Self::Sneak,
+            "sprint" => return Self::Sprint,
+            "attack" => return Self::Attack,
+            "use_item" => return Self::UseItem,
+            "drop" => return Self::Drop,
+            "offhand" => return Self::Offhand,
+            "pause_esc" => return Self::Pause,
+            "open_chat" => return Self::Chat,
+            "camera_f5" => return Self::Perspective,
+            "inventory" => return Self::Inventory,
+            "virtual_kb" => return Self::Keyboard,
+            "system_ime" => return Self::Ime,
+            "virtual_mouse" => return Self::Mouse,
+            _ => {}
+        }
+        match binding {
+            OverlayBinding::Key {
+                primary: GLFW_KEY_SPACE,
+                ..
+            } => Self::Jump,
+            OverlayBinding::Key {
+                primary: GLFW_KEY_LEFT_SHIFT | GLFW_KEY_RIGHT_SHIFT,
+                ..
+            } => Self::Sneak,
+            OverlayBinding::Key {
+                primary: GLFW_KEY_LEFT_CONTROL | GLFW_KEY_RIGHT_CONTROL,
+                ..
+            } => Self::Sprint,
+            OverlayBinding::MouseButton {
+                button: GLFW_MOUSE_LEFT,
+            } => Self::Attack,
+            OverlayBinding::MouseButton {
+                button: GLFW_MOUSE_RIGHT,
+            } => Self::UseItem,
+            OverlayBinding::Key {
+                primary: GLFW_KEY_Q,
+                ..
+            } => Self::Drop,
+            OverlayBinding::Key {
+                primary: GLFW_KEY_F,
+                ..
+            } => Self::Offhand,
+            OverlayBinding::Key {
+                primary: GLFW_KEY_ESCAPE,
+                ..
+            } => Self::Pause,
+            OverlayBinding::OpenChat => Self::Chat,
+            OverlayBinding::Key {
+                primary: GLFW_KEY_F5,
+                ..
+            } => Self::Perspective,
+            OverlayBinding::Key {
+                primary: GLFW_KEY_E,
+                ..
+            } => Self::Inventory,
+            OverlayBinding::ToggleKeyboard => Self::Keyboard,
+            OverlayBinding::OpenIme => Self::Ime,
+            OverlayBinding::ToggleVirtualMouse => Self::Mouse,
+            _ => Self::TextOnly,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OverlayShape {
@@ -185,6 +288,8 @@ pub struct OverlayButton {
     #[serde(default)]
     pub visibility: OverlayVisibility,
     pub shape: OverlayShape,
+    #[serde(default)]
+    pub icon: OverlayIcon,
     pub binding: OverlayBinding,
 }
 
@@ -204,6 +309,12 @@ pub struct OverlayLayout {
     pub mouse_sensitivity: f32,
     #[serde(default = "default_true")]
     pub direct_touch_gui: bool,
+    #[serde(default)]
+    pub preset: OverlayPreset,
+    #[serde(default = "default_true")]
+    pub bedrock_icon_style: bool,
+    #[serde(default)]
+    pub swap_jump_sneak: bool,
     pub buttons: Vec<OverlayButton>,
 }
 
@@ -215,124 +326,18 @@ impl Default for OverlayLayout {
 
 impl OverlayLayout {
     pub fn bedrock_default() -> Self {
-        let mut buttons = Vec::with_capacity(28);
-        buttons.push(OverlayButton {
-            id: "bedrock_dpad".into(),
-            label: "Di chuyển".into(),
-            x_norm: 0.11,
-            y_norm: 0.64,
-            width_dp: 140.0,
-            height_dp: 140.0,
-            scale: 1.0,
-            opacity: 0.80,
-            toggle_mode: false,
-            visibility: OverlayVisibility::InGameOnly,
-            shape: OverlayShape::Dpad,
-            binding: OverlayBinding::Key {
-                primary: GLFW_KEY_W,
-                secondary: 0,
-            },
-        });
-        buttons.push(OverlayButton {
-            id: "sprint".into(),
-            label: "Chạy".into(),
-            x_norm: 0.24,
-            y_norm: 0.48,
-            width_dp: 46.0,
-            height_dp: 46.0,
-            scale: 1.0,
-            opacity: 0.78,
-            toggle_mode: true,
-            visibility: OverlayVisibility::InGameOnly,
-            shape: OverlayShape::Round,
-            binding: OverlayBinding::Key {
-                primary: GLFW_KEY_LEFT_CONTROL,
-                secondary: 0,
-            },
-        });
-        buttons.push(OverlayButton {
-            id: "jump".into(),
-            label: "Nhảy".into(),
-            x_norm: 0.90,
-            y_norm: 0.72,
-            width_dp: 64.0,
-            height_dp: 64.0,
-            scale: 1.0,
-            opacity: 0.82,
-            toggle_mode: false,
-            visibility: OverlayVisibility::InGameOnly,
-            shape: OverlayShape::Round,
-            binding: OverlayBinding::Key {
-                primary: GLFW_KEY_SPACE,
-                secondary: 0,
-            },
-        });
-        buttons.push(OverlayButton {
-            id: "attack".into(),
-            label: "Đánh".into(),
-            x_norm: 0.79,
-            y_norm: 0.77,
-            width_dp: 56.0,
-            height_dp: 56.0,
-            scale: 1.0,
-            opacity: 0.82,
-            toggle_mode: false,
-            visibility: OverlayVisibility::InGameOnly,
-            shape: OverlayShape::Round,
-            binding: OverlayBinding::MouseButton {
-                button: GLFW_MOUSE_LEFT,
-            },
-        });
-        buttons.push(OverlayButton {
-            id: "use_item".into(),
-            label: "Đặt".into(),
-            x_norm: 0.84,
-            y_norm: 0.54,
-            width_dp: 56.0,
-            height_dp: 56.0,
-            scale: 1.0,
-            opacity: 0.82,
-            toggle_mode: false,
-            visibility: OverlayVisibility::InGameOnly,
-            shape: OverlayShape::Round,
-            binding: OverlayBinding::MouseButton {
-                button: GLFW_MOUSE_RIGHT,
-            },
-        });
-        buttons.push(OverlayButton {
-            id: "drop".into(),
-            label: "Vứt".into(),
-            x_norm: 0.74,
-            y_norm: 0.57,
-            width_dp: 44.0,
-            height_dp: 44.0,
-            scale: 1.0,
-            opacity: 0.75,
-            toggle_mode: false,
-            visibility: OverlayVisibility::InGameOnly,
-            shape: OverlayShape::Round,
-            binding: OverlayBinding::Key {
-                primary: GLFW_KEY_Q,
-                secondary: 0,
-            },
-        });
-        buttons.push(OverlayButton {
-            id: "offhand".into(),
-            label: "Tay phụ".into(),
-            x_norm: 0.92,
-            y_norm: 0.47,
-            width_dp: 46.0,
-            height_dp: 44.0,
-            scale: 1.0,
-            opacity: 0.75,
-            toggle_mode: false,
-            visibility: OverlayVisibility::InGameOnly,
-            shape: OverlayShape::Round,
-            binding: OverlayBinding::Key {
-                primary: GLFW_KEY_F,
-                secondary: 0,
-            },
-        });
+        Self::from_preset(OverlayPreset::JoystickAim)
+    }
+
+    pub fn from_preset(preset: OverlayPreset) -> Self {
+        match preset {
+            OverlayPreset::JoystickAim => Self::bedrock_joystick_default(),
+            OverlayPreset::DpadAction => Self::bedrock_dpad_default(),
+            OverlayPreset::ClassicTouch => Self::bedrock_classic_touch_default(),
+        }
+    }
+
+    fn push_bedrock_hotbar(buttons: &mut Vec<OverlayButton>) {
         let hotbar_start_x = 0.25_f32;
         let hotbar_step_x = 0.052_f32;
         for idx in 0..9_i32 {
@@ -345,10 +350,11 @@ impl OverlayLayout {
                 width_dp: 32.0,
                 height_dp: 30.0,
                 scale: 1.0,
-                opacity: 0.72,
+                opacity: 0.78,
                 toggle_mode: false,
                 visibility: OverlayVisibility::InGameOnly,
                 shape: OverlayShape::Rect,
+                icon: OverlayIcon::TextOnly,
                 binding: OverlayBinding::Key {
                     primary: GLFW_KEY_1 + idx,
                     secondary: 0,
@@ -358,46 +364,71 @@ impl OverlayLayout {
         buttons.push(OverlayButton {
             id: "inventory".into(),
             label: "•••".into(),
-            x_norm: hotbar_start_x + 9.0 * hotbar_step_x + 0.012,
+            x_norm: hotbar_start_x + 9.0 * hotbar_step_x + 0.008,
             y_norm: 0.935,
-            width_dp: 42.0,
+            width_dp: 38.0,
             height_dp: 30.0,
             scale: 1.0,
             opacity: 0.84,
             toggle_mode: false,
             visibility: OverlayVisibility::Always,
             shape: OverlayShape::Rect,
+            icon: OverlayIcon::Inventory,
             binding: OverlayBinding::Key {
                 primary: GLFW_KEY_E,
                 secondary: 0,
             },
         });
-        let top_items: &[(&str, &str, f32, OverlayBinding)] = &[
+    }
+
+    fn push_bedrock_top_bar(buttons: &mut Vec<OverlayButton>, minimal: bool) {
+        let full_items: &[(&str, &str, f32, OverlayIcon, OverlayBinding)] = &[
             (
                 "pause_esc",
                 "ESC",
-                0.20,
+                0.22,
+                OverlayIcon::Pause,
                 OverlayBinding::Key {
                     primary: GLFW_KEY_ESCAPE,
                     secondary: 0,
                 },
             ),
-            ("open_chat", "Chat", 0.28, OverlayBinding::OpenChat),
-            ("virtual_kb", "KB", 0.36, OverlayBinding::ToggleKeyboard),
-            ("system_ime", "IME", 0.44, OverlayBinding::OpenIme),
+            (
+                "open_chat",
+                "Chat",
+                0.30,
+                OverlayIcon::Chat,
+                OverlayBinding::OpenChat,
+            ),
             (
                 "camera_f5",
                 "F5",
-                0.52,
+                0.38,
+                OverlayIcon::Perspective,
                 OverlayBinding::Key {
                     primary: GLFW_KEY_F5,
                     secondary: 0,
                 },
             ),
             (
+                "virtual_kb",
+                "KB",
+                0.46,
+                OverlayIcon::Keyboard,
+                OverlayBinding::ToggleKeyboard,
+            ),
+            (
+                "system_ime",
+                "IME",
+                0.54,
+                OverlayIcon::Ime,
+                OverlayBinding::OpenIme,
+            ),
+            (
                 "debug_f3",
                 "F3",
-                0.59,
+                0.62,
+                OverlayIcon::TextOnly,
                 OverlayBinding::Key {
                     primary: GLFW_KEY_F3,
                     secondary: 0,
@@ -406,7 +437,8 @@ impl OverlayLayout {
             (
                 "player_tab",
                 "Tab",
-                0.66,
+                0.70,
+                OverlayIcon::TextOnly,
                 OverlayBinding::Key {
                     primary: GLFW_KEY_TAB,
                     secondary: 0,
@@ -415,30 +447,460 @@ impl OverlayLayout {
             (
                 "virtual_mouse",
                 "Chuột",
-                0.75,
+                0.78,
+                OverlayIcon::Mouse,
                 OverlayBinding::ToggleVirtualMouse,
             ),
         ];
-        for (id, label, x_norm, binding) in top_items {
+        let minimal_items: &[(&str, &str, f32, OverlayIcon, OverlayBinding)] = &[
+            (
+                "pause_esc",
+                "ESC",
+                0.30,
+                OverlayIcon::Pause,
+                OverlayBinding::Key {
+                    primary: GLFW_KEY_ESCAPE,
+                    secondary: 0,
+                },
+            ),
+            (
+                "open_chat",
+                "Chat",
+                0.38,
+                OverlayIcon::Chat,
+                OverlayBinding::OpenChat,
+            ),
+            (
+                "camera_f5",
+                "F5",
+                0.46,
+                OverlayIcon::Perspective,
+                OverlayBinding::Key {
+                    primary: GLFW_KEY_F5,
+                    secondary: 0,
+                },
+            ),
+            (
+                "virtual_kb",
+                "KB",
+                0.54,
+                OverlayIcon::Keyboard,
+                OverlayBinding::ToggleKeyboard,
+            ),
+            (
+                "system_ime",
+                "IME",
+                0.62,
+                OverlayIcon::Ime,
+                OverlayBinding::OpenIme,
+            ),
+            (
+                "virtual_mouse",
+                "Chuột",
+                0.70,
+                OverlayIcon::Mouse,
+                OverlayBinding::ToggleVirtualMouse,
+            ),
+        ];
+        let items = if minimal { minimal_items } else { full_items };
+        for (id, label, x_norm, icon, binding) in items {
             buttons.push(OverlayButton {
                 id: (*id).into(),
                 label: (*label).into(),
                 x_norm: *x_norm,
                 y_norm: 0.065,
-                width_dp: 44.0,
-                height_dp: 28.0,
+                width_dp: 38.0,
+                height_dp: 30.0,
                 scale: 1.0,
                 opacity: 0.78,
                 toggle_mode: false,
                 visibility: OverlayVisibility::Always,
                 shape: OverlayShape::Rect,
+                icon: *icon,
                 binding: *binding,
             });
         }
+    }
+
+    pub fn bedrock_joystick_default() -> Self {
+        let mut buttons = Vec::with_capacity(28);
+        buttons.push(OverlayButton {
+            id: "bedrock_dpad".into(),
+            label: "Di chuyển".into(),
+            x_norm: 0.125,
+            y_norm: 0.65,
+            width_dp: 134.0,
+            height_dp: 134.0,
+            scale: 1.0,
+            opacity: 0.80,
+            toggle_mode: false,
+            visibility: OverlayVisibility::InGameOnly,
+            shape: OverlayShape::Joystick,
+            icon: OverlayIcon::Auto,
+            binding: OverlayBinding::Key {
+                primary: GLFW_KEY_W,
+                secondary: 0,
+            },
+        });
+        buttons.push(OverlayButton {
+            id: "sprint".into(),
+            label: "Chạy".into(),
+            x_norm: 0.24,
+            y_norm: 0.44,
+            width_dp: 44.0,
+            height_dp: 44.0,
+            scale: 1.0,
+            opacity: 0.78,
+            toggle_mode: true,
+            visibility: OverlayVisibility::InGameOnly,
+            shape: OverlayShape::Round,
+            icon: OverlayIcon::Sprint,
+            binding: OverlayBinding::Key {
+                primary: GLFW_KEY_LEFT_CONTROL,
+                secondary: 0,
+            },
+        });
+        buttons.push(OverlayButton {
+            id: "drop".into(),
+            label: "Vứt".into(),
+            x_norm: 0.08,
+            y_norm: 0.39,
+            width_dp: 42.0,
+            height_dp: 42.0,
+            scale: 1.0,
+            opacity: 0.76,
+            toggle_mode: false,
+            visibility: OverlayVisibility::InGameOnly,
+            shape: OverlayShape::Round,
+            icon: OverlayIcon::Drop,
+            binding: OverlayBinding::Key {
+                primary: GLFW_KEY_Q,
+                secondary: 0,
+            },
+        });
+        buttons.push(OverlayButton {
+            id: "jump".into(),
+            label: "Nhảy".into(),
+            x_norm: 0.90,
+            y_norm: 0.72,
+            width_dp: 62.0,
+            height_dp: 62.0,
+            scale: 1.0,
+            opacity: 0.82,
+            toggle_mode: false,
+            visibility: OverlayVisibility::InGameOnly,
+            shape: OverlayShape::Round,
+            icon: OverlayIcon::Jump,
+            binding: OverlayBinding::Key {
+                primary: GLFW_KEY_SPACE,
+                secondary: 0,
+            },
+        });
+        buttons.push(OverlayButton {
+            id: "sneak".into(),
+            label: "Ngồi".into(),
+            x_norm: 0.90,
+            y_norm: 0.50,
+            width_dp: 50.0,
+            height_dp: 50.0,
+            scale: 1.0,
+            opacity: 0.80,
+            toggle_mode: true,
+            visibility: OverlayVisibility::InGameOnly,
+            shape: OverlayShape::Round,
+            icon: OverlayIcon::Sneak,
+            binding: OverlayBinding::Key {
+                primary: GLFW_KEY_LEFT_SHIFT,
+                secondary: 0,
+            },
+        });
+        buttons.push(OverlayButton {
+            id: "attack".into(),
+            label: "Đánh".into(),
+            x_norm: 0.785,
+            y_norm: 0.74,
+            width_dp: 56.0,
+            height_dp: 56.0,
+            scale: 1.0,
+            opacity: 0.82,
+            toggle_mode: false,
+            visibility: OverlayVisibility::InGameOnly,
+            shape: OverlayShape::Round,
+            icon: OverlayIcon::Attack,
+            binding: OverlayBinding::MouseButton {
+                button: GLFW_MOUSE_LEFT,
+            },
+        });
+        buttons.push(OverlayButton {
+            id: "use_item".into(),
+            label: "Đặt".into(),
+            x_norm: 0.795,
+            y_norm: 0.53,
+            width_dp: 56.0,
+            height_dp: 56.0,
+            scale: 1.0,
+            opacity: 0.82,
+            toggle_mode: false,
+            visibility: OverlayVisibility::InGameOnly,
+            shape: OverlayShape::Round,
+            icon: OverlayIcon::UseItem,
+            binding: OverlayBinding::MouseButton {
+                button: GLFW_MOUSE_RIGHT,
+            },
+        });
+        buttons.push(OverlayButton {
+            id: "offhand".into(),
+            label: "Tay phụ".into(),
+            x_norm: 0.70,
+            y_norm: 0.54,
+            width_dp: 42.0,
+            height_dp: 42.0,
+            scale: 1.0,
+            opacity: 0.76,
+            toggle_mode: false,
+            visibility: OverlayVisibility::InGameOnly,
+            shape: OverlayShape::Round,
+            icon: OverlayIcon::Offhand,
+            binding: OverlayBinding::Key {
+                primary: GLFW_KEY_F,
+                secondary: 0,
+            },
+        });
+        Self::push_bedrock_hotbar(&mut buttons);
+        Self::push_bedrock_top_bar(&mut buttons, false);
         Self {
-            version: 2,
+            version: 3,
             mouse_sensitivity: 1.35,
             direct_touch_gui: true,
+            preset: OverlayPreset::JoystickAim,
+            bedrock_icon_style: true,
+            swap_jump_sneak: false,
+            buttons,
+        }
+    }
+
+    pub fn bedrock_dpad_default() -> Self {
+        let mut buttons = Vec::with_capacity(28);
+        buttons.push(OverlayButton {
+            id: "bedrock_dpad".into(),
+            label: "Di chuyển".into(),
+            x_norm: 0.12,
+            y_norm: 0.65,
+            width_dp: 144.0,
+            height_dp: 144.0,
+            scale: 1.0,
+            opacity: 0.80,
+            toggle_mode: false,
+            visibility: OverlayVisibility::InGameOnly,
+            shape: OverlayShape::Dpad,
+            icon: OverlayIcon::Auto,
+            binding: OverlayBinding::Key {
+                primary: GLFW_KEY_W,
+                secondary: 0,
+            },
+        });
+        buttons.push(OverlayButton {
+            id: "sprint".into(),
+            label: "Chạy".into(),
+            x_norm: 0.24,
+            y_norm: 0.45,
+            width_dp: 44.0,
+            height_dp: 44.0,
+            scale: 1.0,
+            opacity: 0.78,
+            toggle_mode: true,
+            visibility: OverlayVisibility::InGameOnly,
+            shape: OverlayShape::Round,
+            icon: OverlayIcon::Sprint,
+            binding: OverlayBinding::Key {
+                primary: GLFW_KEY_LEFT_CONTROL,
+                secondary: 0,
+            },
+        });
+        buttons.push(OverlayButton {
+            id: "jump".into(),
+            label: "Nhảy".into(),
+            x_norm: 0.90,
+            y_norm: 0.72,
+            width_dp: 62.0,
+            height_dp: 62.0,
+            scale: 1.0,
+            opacity: 0.82,
+            toggle_mode: false,
+            visibility: OverlayVisibility::InGameOnly,
+            shape: OverlayShape::Round,
+            icon: OverlayIcon::Jump,
+            binding: OverlayBinding::Key {
+                primary: GLFW_KEY_SPACE,
+                secondary: 0,
+            },
+        });
+        buttons.push(OverlayButton {
+            id: "attack".into(),
+            label: "Đánh".into(),
+            x_norm: 0.785,
+            y_norm: 0.75,
+            width_dp: 56.0,
+            height_dp: 56.0,
+            scale: 1.0,
+            opacity: 0.82,
+            toggle_mode: false,
+            visibility: OverlayVisibility::InGameOnly,
+            shape: OverlayShape::Round,
+            icon: OverlayIcon::Attack,
+            binding: OverlayBinding::MouseButton {
+                button: GLFW_MOUSE_LEFT,
+            },
+        });
+        buttons.push(OverlayButton {
+            id: "use_item".into(),
+            label: "Đặt".into(),
+            x_norm: 0.84,
+            y_norm: 0.53,
+            width_dp: 56.0,
+            height_dp: 56.0,
+            scale: 1.0,
+            opacity: 0.82,
+            toggle_mode: false,
+            visibility: OverlayVisibility::InGameOnly,
+            shape: OverlayShape::Round,
+            icon: OverlayIcon::UseItem,
+            binding: OverlayBinding::MouseButton {
+                button: GLFW_MOUSE_RIGHT,
+            },
+        });
+        buttons.push(OverlayButton {
+            id: "drop".into(),
+            label: "Vứt".into(),
+            x_norm: 0.73,
+            y_norm: 0.55,
+            width_dp: 42.0,
+            height_dp: 42.0,
+            scale: 1.0,
+            opacity: 0.76,
+            toggle_mode: false,
+            visibility: OverlayVisibility::InGameOnly,
+            shape: OverlayShape::Round,
+            icon: OverlayIcon::Drop,
+            binding: OverlayBinding::Key {
+                primary: GLFW_KEY_Q,
+                secondary: 0,
+            },
+        });
+        buttons.push(OverlayButton {
+            id: "offhand".into(),
+            label: "Tay phụ".into(),
+            x_norm: 0.92,
+            y_norm: 0.45,
+            width_dp: 42.0,
+            height_dp: 42.0,
+            scale: 1.0,
+            opacity: 0.76,
+            toggle_mode: false,
+            visibility: OverlayVisibility::InGameOnly,
+            shape: OverlayShape::Round,
+            icon: OverlayIcon::Offhand,
+            binding: OverlayBinding::Key {
+                primary: GLFW_KEY_F,
+                secondary: 0,
+            },
+        });
+        Self::push_bedrock_hotbar(&mut buttons);
+        Self::push_bedrock_top_bar(&mut buttons, false);
+        Self {
+            version: 3,
+            mouse_sensitivity: 1.35,
+            direct_touch_gui: true,
+            preset: OverlayPreset::DpadAction,
+            bedrock_icon_style: true,
+            swap_jump_sneak: false,
+            buttons,
+        }
+    }
+
+    pub fn bedrock_classic_touch_default() -> Self {
+        let mut buttons = Vec::with_capacity(22);
+        buttons.push(OverlayButton {
+            id: "bedrock_dpad".into(),
+            label: "Di chuyển".into(),
+            x_norm: 0.125,
+            y_norm: 0.66,
+            width_dp: 150.0,
+            height_dp: 150.0,
+            scale: 1.0,
+            opacity: 0.80,
+            toggle_mode: false,
+            visibility: OverlayVisibility::InGameOnly,
+            shape: OverlayShape::Dpad,
+            icon: OverlayIcon::Auto,
+            binding: OverlayBinding::Key {
+                primary: GLFW_KEY_W,
+                secondary: 0,
+            },
+        });
+        buttons.push(OverlayButton {
+            id: "jump".into(),
+            label: "Nhảy".into(),
+            x_norm: 0.89,
+            y_norm: 0.70,
+            width_dp: 66.0,
+            height_dp: 66.0,
+            scale: 1.0,
+            opacity: 0.82,
+            toggle_mode: false,
+            visibility: OverlayVisibility::InGameOnly,
+            shape: OverlayShape::Round,
+            icon: OverlayIcon::Jump,
+            binding: OverlayBinding::Key {
+                primary: GLFW_KEY_SPACE,
+                secondary: 0,
+            },
+        });
+        buttons.push(OverlayButton {
+            id: "sprint".into(),
+            label: "Chạy".into(),
+            x_norm: 0.89,
+            y_norm: 0.48,
+            width_dp: 46.0,
+            height_dp: 46.0,
+            scale: 1.0,
+            opacity: 0.78,
+            toggle_mode: true,
+            visibility: OverlayVisibility::InGameOnly,
+            shape: OverlayShape::Round,
+            icon: OverlayIcon::Sprint,
+            binding: OverlayBinding::Key {
+                primary: GLFW_KEY_LEFT_CONTROL,
+                secondary: 0,
+            },
+        });
+        buttons.push(OverlayButton {
+            id: "drop".into(),
+            label: "Vứt".into(),
+            x_norm: 0.77,
+            y_norm: 0.73,
+            width_dp: 42.0,
+            height_dp: 42.0,
+            scale: 1.0,
+            opacity: 0.75,
+            toggle_mode: false,
+            visibility: OverlayVisibility::InGameOnly,
+            shape: OverlayShape::Round,
+            icon: OverlayIcon::Drop,
+            binding: OverlayBinding::Key {
+                primary: GLFW_KEY_Q,
+                secondary: 0,
+            },
+        });
+        Self::push_bedrock_hotbar(&mut buttons);
+        Self::push_bedrock_top_bar(&mut buttons, true);
+        Self {
+            version: 3,
+            mouse_sensitivity: 1.35,
+            direct_touch_gui: true,
+            preset: OverlayPreset::ClassicTouch,
+            bedrock_icon_style: true,
+            swap_jump_sneak: false,
             buttons,
         }
     }
@@ -468,15 +930,16 @@ impl OverlayLayout {
                 parsed.buttons.push(OverlayButton {
                     id: "virtual_kb".into(),
                     label: "KB".into(),
-                    x_norm: 0.36,
+                    x_norm: 0.46,
                     y_norm: 0.065,
-                    width_dp: 44.0,
-                    height_dp: 28.0,
+                    width_dp: 38.0,
+                    height_dp: 30.0,
                     scale: 1.0,
                     opacity: 0.78,
                     toggle_mode: false,
                     visibility: OverlayVisibility::Always,
                     shape: OverlayShape::Rect,
+                    icon: OverlayIcon::Keyboard,
                     binding: OverlayBinding::ToggleKeyboard,
                 });
             }
@@ -488,19 +951,35 @@ impl OverlayLayout {
                 parsed.buttons.push(OverlayButton {
                     id: "system_ime".into(),
                     label: "IME".into(),
-                    x_norm: 0.44,
+                    x_norm: 0.54,
                     y_norm: 0.065,
-                    width_dp: 44.0,
-                    height_dp: 28.0,
+                    width_dp: 38.0,
+                    height_dp: 30.0,
                     scale: 1.0,
                     opacity: 0.78,
                     toggle_mode: false,
                     visibility: OverlayVisibility::Always,
                     shape: OverlayShape::Rect,
+                    icon: OverlayIcon::Ime,
                     binding: OverlayBinding::OpenIme,
                 });
             }
             parsed.version = 2;
+        }
+        if parsed.version < 3 {
+            parsed.bedrock_icon_style = true;
+            parsed.preset = if parsed
+                .buttons
+                .iter()
+                .any(|b| b.id == "bedrock_dpad" && b.shape == OverlayShape::Joystick)
+            {
+                OverlayPreset::JoystickAim
+            } else if parsed.buttons.iter().any(|b| b.id == "attack") {
+                OverlayPreset::DpadAction
+            } else {
+                OverlayPreset::ClassicTouch
+            };
+            parsed.version = 3;
         }
         if !parsed.mouse_sensitivity.is_finite() {
             parsed.mouse_sensitivity = 1.35;
@@ -990,6 +1469,27 @@ impl OverlayRenderBatch {
             .extend_from_slice(&[cx, cy, radius, 0.0, 0.0, stroke_w]);
     }
 
+    fn push_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, stroke_argb: i32, stroke_w: f32) {
+        self.ints
+            .extend_from_slice(&[DRAW_OP_LINE, 0, stroke_argb, -1]);
+        self.floats
+            .extend_from_slice(&[x0, y0, x1, y1, 0.0, stroke_w]);
+    }
+
+    fn push_triangle(
+        &mut self,
+        p0: (f32, f32),
+        p1: (f32, f32),
+        p2: (f32, f32),
+        fill_argb: i32,
+        stroke_argb: i32,
+    ) {
+        self.ints
+            .extend_from_slice(&[DRAW_OP_TRIANGLE, fill_argb, stroke_argb, -1]);
+        self.floats
+            .extend_from_slice(&[p0.0, p0.1, p1.0, p1.1, p2.0, p2.1]);
+    }
+
     fn push_cursor_arrow(&mut self, x: f32, y: f32, scale: f32, fill_argb: i32, stroke_argb: i32) {
         self.ints
             .extend_from_slice(&[DRAW_OP_CURSOR_ARROW, fill_argb, stroke_argb, -1]);
@@ -1277,6 +1777,10 @@ impl OverlayEngine {
         RectPx { l, t, r, b }
     }
 
+    fn dpad_swaps_jump_and_sneak(&self) -> bool {
+        self.layout.swap_jump_sneak && !self.layout.buttons.iter().any(|b| b.id == "sneak")
+    }
+
     fn portrait_builtin_rect(&self, btn: &OverlayButton, safe: RectPx) -> Option<RectPx> {
         if safe.height() <= safe.width() * 1.05 {
             return None;
@@ -1286,9 +1790,9 @@ impl OverlayEngine {
         let top_ids = [
             "pause_esc",
             "open_chat",
+            "camera_f5",
             "virtual_kb",
             "system_ime",
-            "camera_f5",
             "debug_f3",
             "player_tab",
             "virtual_mouse",
@@ -1301,9 +1805,9 @@ impl OverlayEngine {
             let gap = 5.0 * dp;
             let cell_w = ((avail_w - 3.0 * gap) / 4.0).clamp(38.0 * dp, 74.0 * dp);
             let w = (cell_w * scale.min(1.15)).min(cell_w);
-            let h = (28.0 * dp * scale.min(1.2)).clamp(24.0 * dp, 34.0 * dp);
+            let h = (30.0 * dp * scale.min(1.2)).clamp(24.0 * dp, 36.0 * dp);
             let cx = start_x + (col as f32) * (cell_w + gap) + cell_w * 0.5;
-            let cy = safe.t + 20.0 * dp + (row as f32) * 34.0 * dp;
+            let cy = safe.t + 20.0 * dp + (row as f32) * 35.0 * dp;
             return Some(RectPx::from_center(cx, cy, w, h));
         }
 
@@ -1317,7 +1821,7 @@ impl OverlayEngine {
         if let Some(slot) = hotbar_slot {
             let margin_x = 8.0 * dp;
             let avail_w = (safe.width() - margin_x * 2.0).max(200.0 * dp);
-            let gap = 3.0 * dp;
+            let gap = 2.0 * dp;
             let slot_w = ((avail_w - 9.0 * gap) / 10.0).clamp(22.0 * dp, 38.0 * dp);
             let w = (slot_w * scale.min(1.05)).min(slot_w);
             let h = (32.0 * dp * scale.min(1.15)).clamp(24.0 * dp, 36.0 * dp);
@@ -1327,10 +1831,20 @@ impl OverlayEngine {
         }
 
         let hotbar_top = safe.b - 52.0 * dp;
-        let dpad_sz = (136.0 * dp * scale).clamp(96.0 * dp, (safe.width() * 0.38).max(96.0 * dp));
-        match btn.id.as_str() {
+        let dpad_sz = (134.0 * dp * scale).clamp(96.0 * dp, (safe.width() * 0.36).max(96.0 * dp));
+        let has_sneak = self.layout.buttons.iter().any(|b| b.id == "sneak");
+        let effective_id = if has_sneak && self.layout.swap_jump_sneak {
+            match btn.id.as_str() {
+                "jump" => "sneak",
+                "sneak" => "jump",
+                other => other,
+            }
+        } else {
+            btn.id.as_str()
+        };
+        match effective_id {
             "bedrock_dpad" => Some(RectPx::from_center(
-                safe.l + dpad_sz * 0.5 + 12.0 * dp,
+                safe.l + dpad_sz * 0.5 + 10.0 * dp,
                 hotbar_top - dpad_sz * 0.5 - 14.0 * dp,
                 dpad_sz,
                 dpad_sz,
@@ -1338,17 +1852,17 @@ impl OverlayEngine {
             "sprint" => {
                 let sz = (44.0 * dp * scale).clamp(34.0 * dp, 56.0 * dp);
                 Some(RectPx::from_center(
-                    safe.l + 14.0 * dp + sz * 0.5,
-                    hotbar_top - dpad_sz - sz * 0.5 - 26.0 * dp,
+                    safe.l + 12.0 * dp + sz * 0.5,
+                    hotbar_top - dpad_sz - sz * 0.5 - 24.0 * dp,
                     sz,
                     sz,
                 ))
             }
             "drop" => {
-                let sz = (44.0 * dp * scale).clamp(34.0 * dp, 56.0 * dp);
+                let sz = (42.0 * dp * scale).clamp(34.0 * dp, 54.0 * dp);
                 Some(RectPx::from_center(
-                    safe.l + 14.0 * dp + sz * 1.5 + 10.0 * dp,
-                    hotbar_top - dpad_sz - sz * 0.5 - 26.0 * dp,
+                    safe.l + 12.0 * dp + sz * 1.5 + 12.0 * dp,
+                    hotbar_top - dpad_sz - sz * 0.5 - 24.0 * dp,
                     sz,
                     sz,
                 ))
@@ -1356,17 +1870,26 @@ impl OverlayEngine {
             "jump" => {
                 let sz = (58.0 * dp * scale).clamp(42.0 * dp, 72.0 * dp);
                 Some(RectPx::from_center(
-                    safe.r - sz * 0.5 - 14.0 * dp,
-                    hotbar_top - sz * 0.5 - 18.0 * dp,
+                    safe.r - sz * 0.5 - 12.0 * dp,
+                    hotbar_top - sz * 0.5 - 14.0 * dp,
+                    sz,
+                    sz,
+                ))
+            }
+            "sneak" => {
+                let sz = (48.0 * dp * scale).clamp(38.0 * dp, 62.0 * dp);
+                Some(RectPx::from_center(
+                    safe.r - sz * 0.5 - 16.0 * dp,
+                    hotbar_top - sz * 0.5 - 88.0 * dp,
                     sz,
                     sz,
                 ))
             }
             "attack" => {
-                let sz = (56.0 * dp * scale).clamp(40.0 * dp, 70.0 * dp);
+                let sz = (54.0 * dp * scale).clamp(40.0 * dp, 68.0 * dp);
                 Some(RectPx::from_center(
-                    safe.r - sz * 1.5 - 28.0 * dp,
-                    hotbar_top - sz * 0.5 - 42.0 * dp,
+                    safe.r - sz * 0.5 - 86.0 * dp,
+                    hotbar_top - sz * 0.5 - 20.0 * dp,
                     sz,
                     sz,
                 ))
@@ -1374,17 +1897,17 @@ impl OverlayEngine {
             "use_item" => {
                 let sz = (54.0 * dp * scale).clamp(40.0 * dp, 68.0 * dp);
                 Some(RectPx::from_center(
-                    safe.r - sz * 0.5 - 14.0 * dp,
-                    hotbar_top - sz * 1.5 - 38.0 * dp,
+                    safe.r - sz * 0.5 - 86.0 * dp,
+                    hotbar_top - sz * 0.5 - 90.0 * dp,
                     sz,
                     sz,
                 ))
             }
             "offhand" => {
-                let sz = (44.0 * dp * scale).clamp(34.0 * dp, 56.0 * dp);
+                let sz = (42.0 * dp * scale).clamp(34.0 * dp, 54.0 * dp);
                 Some(RectPx::from_center(
-                    safe.r - sz * 1.5 - 38.0 * dp,
-                    hotbar_top - sz * 2.5 - 52.0 * dp,
+                    safe.r - sz * 0.5 - 92.0 * dp,
+                    hotbar_top - sz * 0.5 - 158.0 * dp,
                     sz,
                     sz,
                 ))
@@ -1842,12 +2365,16 @@ impl OverlayEngine {
                             self.virtual_mouse_forced = !self.virtual_mouse_forced;
                         }
                         _ if btn_toggle && !self.toggled_button_ids.remove(&btn_id) => {
-                            self.toggled_button_ids.insert(btn_id);
+                            self.toggled_button_ids.insert(btn_id.clone());
                         }
                         _ => {}
                     }
 
                     if btn_shape == OverlayShape::Dpad && started_in_dpad_center {
+                        if !self.dpad_swaps_jump_and_sneak() {
+                            self.crouch_toggled = !self.crouch_toggled;
+                        }
+                    } else if btn_id == "jump" && self.dpad_swaps_jump_and_sneak() {
                         self.crouch_toggled = !self.crouch_toggled;
                     }
 
@@ -2228,6 +2755,7 @@ impl OverlayEngine {
         }
 
         let in_gui = self.in_gui_mode();
+        let dpad_swaps = self.dpad_swaps_jump_and_sneak();
         if !self.controls_hidden {
             for (idx, btn) in self.layout.buttons.iter().enumerate() {
                 if !btn.is_visible_for_mode(in_gui) {
@@ -2247,6 +2775,9 @@ impl OverlayEngine {
                                 }
                                 self.active_dpad_cells.insert((r, c));
                                 match (r, c) {
+                                    (1, 1) if dpad_swaps => {
+                                        next_keys.insert(GLFW_KEY_SPACE);
+                                    }
                                     (0, 0) => {
                                         next_keys.insert(GLFW_KEY_W);
                                         next_keys.insert(GLFW_KEY_A);
@@ -2314,6 +2845,10 @@ impl OverlayEngine {
                         continue;
                     }
                     OverlayShape::Round | OverlayShape::Rect => {}
+                }
+
+                if btn.id == "jump" && dpad_swaps {
+                    continue;
                 }
 
                 let active = if btn.toggle_mode {
@@ -2506,7 +3041,10 @@ impl OverlayEngine {
         let dp = self.density;
         let in_gui = self.in_gui_mode();
 
-        // 1. Touch controls
+        let dpad_swaps = self.dpad_swaps_jump_and_sneak();
+        let use_icons = self.layout.bedrock_icon_style;
+
+        // 1. Authentic Minecraft Bedrock Touch Controls
         if !self.controls_hidden {
             let active_btn_indices: HashSet<usize> = self
                 .pointers
@@ -2526,23 +3064,35 @@ impl OverlayEngine {
                     continue;
                 }
                 let alpha = (btn.opacity.clamp(0.15, 1.0) * 255.0) as u8;
-                let is_active = active_btn_indices.contains(&idx)
-                    || (btn.toggle_mode && self.toggled_button_ids.contains(&btn.id))
+                let is_toggled = (btn.toggle_mode && self.toggled_button_ids.contains(&btn.id))
+                    || (btn.id == "jump" && dpad_swaps && self.crouch_toggled)
                     || (matches!(btn.binding, OverlayBinding::ToggleKeyboard)
                         && self.keyboard_open)
                     || (matches!(btn.binding, OverlayBinding::OpenIme) && self.ime_open)
                     || (matches!(btn.binding, OverlayBinding::ToggleVirtualMouse)
                         && self.virtual_mouse_forced);
+                let is_pressed = active_btn_indices.contains(&idx);
+                let is_hotbar = btn.id.starts_with("hotbar_") || btn.id == "inventory";
 
                 match btn.shape {
                     OverlayShape::Dpad => {
                         let cw = rect.width() / 3.0;
                         let ch = rect.height() / 3.0;
-                        let pad = 2.0 * dp;
-                        let labels: [[&str; 3]; 3] =
-                            [["↖", "▲", "↗"], ["◀", "●", "▶"], ["↙", "▼", "↘"]];
-                        for (r, row_lbls) in labels.iter().enumerate() {
-                            for (c, &lbl) in row_lbls.iter().enumerate() {
+                        let pad = 1.6 * dp;
+                        let moving_forward = self.active_dpad_cells.contains(&(0, 1))
+                            || self.active_dpad_cells.contains(&(0, 0))
+                            || self.active_dpad_cells.contains(&(0, 2));
+
+                        for r in 0..3usize {
+                            for c in 0..3usize {
+                                let is_upper_diag = r == 0 && (c == 0 || c == 2);
+                                let is_lower_diag = r == 2 && (c == 0 || c == 2);
+                                if is_lower_diag {
+                                    continue;
+                                }
+                                if is_upper_diag && !moving_forward {
+                                    continue;
+                                }
                                 let cell = RectPx {
                                     l: rect.l + (c as f32) * cw + pad,
                                     t: rect.t + (r as f32) * ch + pad,
@@ -2550,109 +3100,208 @@ impl OverlayEngine {
                                     b: rect.t + ((r + 1) as f32) * ch - pad,
                                 };
                                 let is_center = (r, c) == (1, 1);
-                                let pressed = self.active_dpad_cells.contains(&(r, c))
-                                    || (is_center && self.crouch_toggled);
-                                let fill = if pressed {
-                                    argb(alpha.max(210), 16, 185, 129)
-                                } else if is_center {
-                                    argb((alpha as f32 * 0.85) as u8, 30, 41, 59)
+                                let pressed = self.active_dpad_cells.contains(&(r, c));
+                                let toggled = is_center && !dpad_swaps && self.crouch_toggled;
+                                let eff_alpha = if is_upper_diag && !pressed {
+                                    (alpha as f32 * 0.65) as u8
                                 } else {
-                                    argb((alpha as f32 * 0.72) as u8, 15, 23, 42)
+                                    alpha
                                 };
-                                let stroke = if pressed {
-                                    argb(240, 110, 231, 183)
-                                } else {
-                                    argb(170, 148, 163, 184)
-                                };
-                                batch.push_round_rect(cell, 7.0 * dp, fill, stroke, 1.2 * dp);
-                                let (cx, cy) = cell.center();
-                                batch.push_text(
-                                    cx,
-                                    cy,
-                                    (ch * 0.38).clamp(11.0 * dp, 20.0 * dp),
-                                    argb(245, 241, 245, 249),
-                                    lbl,
+                                let (fill, stroke, bevel, glyph) =
+                                    bedrock_surface_colors(eff_alpha, pressed, toggled);
+                                let cr = 3.0 * dp;
+                                batch.push_round_rect(cell, cr, fill, stroke, 1.3 * dp);
+                                let inset = 1.6 * dp;
+                                batch.push_round_rect(
+                                    RectPx {
+                                        l: cell.l + inset,
+                                        t: cell.t + inset,
+                                        r: cell.r - inset,
+                                        b: cell.b - inset,
+                                    },
+                                    (cr - 1.0 * dp).max(1.0),
+                                    0,
+                                    bevel,
+                                    0.85 * dp,
                                 );
+                                let (cx, cy) = cell.center();
+                                let sz = cw.min(ch);
+                                if is_center {
+                                    let icon = if dpad_swaps {
+                                        OverlayIcon::Jump
+                                    } else {
+                                        OverlayIcon::Sneak
+                                    };
+                                    push_bedrock_icon(
+                                        &mut batch,
+                                        icon,
+                                        cx,
+                                        cy,
+                                        sz * 0.68,
+                                        glyph,
+                                        dp,
+                                    );
+                                } else {
+                                    push_dpad_arrow_triangle(
+                                        &mut batch,
+                                        cx,
+                                        cy,
+                                        sz * 0.22,
+                                        (c as f32) - 1.0,
+                                        (r as f32) - 1.0,
+                                        glyph,
+                                    );
+                                }
                             }
                         }
                     }
                     OverlayShape::Joystick => {
                         let (cx, cy) = rect.center();
                         let outer_r = rect.width().min(rect.height()) * 0.48;
-                        let knob_r = outer_r * 0.36;
+                        let knob_r = outer_r * 0.34;
+                        let sprint_zone = self.joystick_knob_offset.1 <= -0.88
+                            && self.joystick_knob_offset.0.abs() <= 0.5;
+                        let outer_fill = argb((alpha as f32 * 0.44) as u8, 36, 40, 46);
+                        let outer_stroke = if sprint_zone {
+                            argb(235, 253, 224, 71)
+                        } else {
+                            argb((alpha as f32 * 0.78) as u8, 226, 232, 240)
+                        };
+                        batch.push_circle(cx, cy, outer_r, outer_fill, outer_stroke, 1.5 * dp);
                         batch.push_circle(
                             cx,
                             cy,
-                            outer_r,
-                            argb((alpha as f32 * 0.55) as u8, 15, 23, 42),
-                            argb(185, 148, 163, 184),
-                            1.5 * dp,
+                            outer_r - 2.4 * dp,
+                            0,
+                            argb((alpha as f32 * 0.22) as u8, 255, 255, 255),
+                            0.9 * dp,
                         );
-                        let kx = cx + self.joystick_knob_offset.0 * (outer_r - knob_r * 0.6);
-                        let ky = cy + self.joystick_knob_offset.1 * (outer_r - knob_r * 0.6);
-                        let sprint_zone = self.joystick_knob_offset.1 <= -0.88
-                            && self.joystick_knob_offset.0.abs() <= 0.5;
-                        let knob_fill = if sprint_zone {
-                            argb(235, 245, 158, 11)
-                        } else if active_btn_indices.contains(&idx) {
-                            argb(230, 16, 185, 129)
-                        } else {
-                            argb(205, 51, 65, 85)
-                        };
+                        // Subtle Bedrock directional indicators at N/S/E/W
+                        let tick_r = outer_r * 0.78;
+                        let tick_col = argb((alpha as f32 * 0.65) as u8, 238, 242, 247);
+                        for (dx, dy) in [(0.0_f32, -1.0_f32), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)] {
+                            push_dpad_arrow_triangle(
+                                &mut batch,
+                                cx + dx * tick_r,
+                                cy + dy * tick_r,
+                                outer_r * 0.09,
+                                dx,
+                                dy,
+                                if dy < -0.5 && sprint_zone {
+                                    argb(245, 253, 224, 71)
+                                } else {
+                                    tick_col
+                                },
+                            );
+                        }
+                        // Top sprint lock chevron hint (Bedrock 1.20+ joystick)
+                        if is_pressed {
+                            let sy = cy - outer_r - 6.0 * dp;
+                            let sc = if sprint_zone {
+                                argb(248, 253, 224, 71)
+                            } else {
+                                argb((alpha as f32 * 0.72) as u8, 232, 238, 246)
+                            };
+                            let sw = 5.5 * dp;
+                            batch.push_line(
+                                cx - sw,
+                                sy + 2.5 * dp,
+                                cx,
+                                sy - 2.5 * dp,
+                                sc,
+                                1.8 * dp,
+                            );
+                            batch.push_line(
+                                cx,
+                                sy - 2.5 * dp,
+                                cx + sw,
+                                sy + 2.5 * dp,
+                                sc,
+                                1.8 * dp,
+                            );
+                        }
+                        let kx = cx + self.joystick_knob_offset.0 * (outer_r - knob_r * 0.65);
+                        let ky = cy + self.joystick_knob_offset.1 * (outer_r - knob_r * 0.65);
+                        let (k_fill, k_stroke, _, _) =
+                            bedrock_surface_colors(alpha.max(210), is_pressed, sprint_zone);
+                        batch.push_circle(kx, ky, knob_r, k_fill, k_stroke, 1.6 * dp);
                         batch.push_circle(
                             kx,
                             ky,
-                            knob_r,
-                            knob_fill,
-                            argb(240, 226, 232, 240),
-                            1.4 * dp,
+                            knob_r * 0.62,
+                            0,
+                            argb(90, 255, 255, 255),
+                            0.9 * dp,
                         );
                     }
                     OverlayShape::Round => {
                         let (cx, cy) = rect.center();
                         let r = rect.width().min(rect.height()) * 0.5;
-                        let fill = if is_active {
-                            argb(alpha.max(215), 16, 185, 129)
+                        let (fill, stroke, bevel, glyph) =
+                            bedrock_surface_colors(alpha, is_pressed, is_toggled);
+                        batch.push_circle(cx, cy, r, fill, stroke, 1.45 * dp);
+                        batch.push_circle(cx, cy, (r - 2.0 * dp).max(2.0), 0, bevel, 0.85 * dp);
+
+                        let resolved_icon = if btn.id == "jump" && dpad_swaps {
+                            OverlayIcon::Sneak
                         } else {
-                            argb((alpha as f32 * 0.78) as u8, 15, 23, 42)
+                            btn.icon.resolve(&btn.id, btn.binding)
                         };
-                        let stroke = if is_active {
-                            argb(245, 167, 243, 208)
+                        if use_icons && resolved_icon != OverlayIcon::TextOnly {
+                            push_bedrock_icon(
+                                &mut batch,
+                                resolved_icon,
+                                cx,
+                                cy,
+                                r * 1.12,
+                                glyph,
+                                dp,
+                            );
                         } else {
-                            match btn.id.as_str() {
-                                "attack" => argb(215, 248, 113, 113),
-                                "use_item" => argb(215, 56, 189, 248),
-                                "jump" => argb(215, 52, 211, 153),
-                                _ => argb(185, 148, 163, 184),
-                            }
-                        };
-                        batch.push_circle(cx, cy, r, fill, stroke, 1.4 * dp);
-                        let chars = btn.label.chars().count().max(1) as f32;
-                        let font_px = (r * 0.46)
-                            .min((r * 1.55) / (chars * 0.55).max(1.0))
-                            .clamp(9.0 * dp, 14.5 * dp);
-                        batch.push_text(cx, cy, font_px, argb(248, 248, 250, 252), &btn.label);
+                            let chars = btn.label.chars().count().max(1) as f32;
+                            let font_px = (r * 0.46)
+                                .min((r * 1.55) / (chars * 0.55).max(1.0))
+                                .clamp(9.0 * dp, 14.5 * dp);
+                            batch.push_text(cx, cy, font_px, glyph, &btn.label);
+                        }
                     }
                     OverlayShape::Rect => {
-                        let fill = if is_active {
-                            argb(alpha.max(215), 14, 165, 233)
-                        } else {
-                            argb((alpha as f32 * 0.80) as u8, 15, 23, 42)
-                        };
-                        let stroke = if is_active {
-                            argb(245, 186, 230, 253)
-                        } else if matches!(btn.id.as_str(), "virtual_kb" | "system_ime") {
-                            argb(210, 125, 211, 252)
-                        } else {
-                            argb(175, 148, 163, 184)
-                        };
-                        batch.push_round_rect(rect, 7.0 * dp, fill, stroke, 1.2 * dp);
+                        let (fill, stroke, bevel, glyph) =
+                            bedrock_surface_colors(alpha, is_pressed, is_toggled);
+                        let cr = if is_hotbar { 2.5 * dp } else { 4.0 * dp };
+                        batch.push_round_rect(rect, cr, fill, stroke, 1.3 * dp);
+                        let inset = 1.4 * dp;
+                        batch.push_round_rect(
+                            RectPx {
+                                l: rect.l + inset,
+                                t: rect.t + inset,
+                                r: rect.r - inset,
+                                b: rect.b - inset,
+                            },
+                            (cr - 1.0 * dp).max(1.0),
+                            0,
+                            bevel,
+                            0.8 * dp,
+                        );
                         let (cx, cy) = rect.center();
-                        let chars = btn.label.chars().count().max(1) as f32;
-                        let font_px = (rect.height() * 0.44)
-                            .min((rect.width() * 0.82) / (chars * 0.56).max(1.0))
-                            .clamp(8.5 * dp, 13.5 * dp);
-                        batch.push_text(cx, cy, font_px, argb(248, 248, 250, 252), &btn.label);
+                        let resolved_icon = btn.icon.resolve(&btn.id, btn.binding);
+                        if use_icons && resolved_icon != OverlayIcon::TextOnly {
+                            push_bedrock_icon(
+                                &mut batch,
+                                resolved_icon,
+                                cx,
+                                cy,
+                                rect.width().min(rect.height()) * 0.68,
+                                glyph,
+                                dp,
+                            );
+                        } else {
+                            let chars = btn.label.chars().count().max(1) as f32;
+                            let font_px = (rect.height() * 0.44)
+                                .min((rect.width() * 0.82) / (chars * 0.56).max(1.0))
+                                .clamp(8.5 * dp, 13.5 * dp);
+                            batch.push_text(cx, cy, font_px, glyph, &btn.label);
+                        }
                     }
                 }
             }
@@ -2797,6 +3446,366 @@ impl OverlayEngine {
         }
 
         batch
+    }
+}
+
+fn bedrock_surface_colors(alpha: u8, pressed: bool, toggled: bool) -> (i32, i32, i32, i32) {
+    if pressed {
+        (
+            argb(alpha.max(215), 228, 234, 242),
+            argb(248, 255, 255, 255),
+            argb(120, 255, 255, 255),
+            argb(248, 24, 28, 34),
+        )
+    } else if toggled {
+        (
+            argb(alpha.max(205), 236, 226, 194),
+            argb(246, 253, 224, 71),
+            argb(100, 255, 255, 255),
+            argb(248, 28, 24, 16),
+        )
+    } else {
+        (
+            argb((alpha as f32 * 0.66) as u8, 40, 44, 52),
+            argb((alpha as f32 * 0.84) as u8, 224, 230, 238),
+            argb((alpha as f32 * 0.28) as u8, 255, 255, 255),
+            argb(242, 244, 247, 250),
+        )
+    }
+}
+
+fn push_dpad_arrow_triangle(
+    batch: &mut OverlayRenderBatch,
+    cx: f32,
+    cy: f32,
+    rad: f32,
+    dx: f32,
+    dy: f32,
+    color: i32,
+) {
+    let len = (dx * dx + dy * dy).sqrt().max(1e-4);
+    let ux = dx / len;
+    let uy = dy / len;
+    let px = -uy;
+    let py = ux;
+    let tip = (cx + ux * rad, cy + uy * rad);
+    let bl = (
+        cx - ux * (rad * 0.65) + px * (rad * 0.82),
+        cy - uy * (rad * 0.65) + py * (rad * 0.82),
+    );
+    let br = (
+        cx - ux * (rad * 0.65) - px * (rad * 0.82),
+        cy - uy * (rad * 0.65) - py * (rad * 0.82),
+    );
+    batch.push_triangle(tip, bl, br, color, 0);
+}
+
+fn push_bedrock_icon(
+    batch: &mut OverlayRenderBatch,
+    icon: OverlayIcon,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    color: i32,
+    dp: f32,
+) {
+    let r = size * 0.5;
+    let sw = (size * 0.095).clamp(1.6 * dp, 3.2 * dp);
+    match icon {
+        OverlayIcon::Jump => {
+            // Iconic Bedrock Jump: upward arrow + horizontal wing-step base bar
+            batch.push_triangle(
+                (cx, cy - r * 0.82),
+                (cx - r * 0.66, cy - r * 0.04),
+                (cx + r * 0.66, cy - r * 0.04),
+                color,
+                0,
+            );
+            batch.push_round_rect(
+                RectPx::from_center(cx, cy + r * 0.24, r * 0.44, r * 0.56),
+                1.0 * dp,
+                color,
+                0,
+                0.0,
+            );
+            batch.push_round_rect(
+                RectPx::from_center(cx, cy + r * 0.72, r * 1.24, sw * 1.15),
+                1.0 * dp,
+                color,
+                0,
+                0.0,
+            );
+        }
+        OverlayIcon::Sneak => {
+            // Iconic Bedrock Sneak / Crouch: outer diamond + downward chevron crouch glyph
+            let d = r * 0.72;
+            batch.push_line(cx, cy - d, cx + d, cy, color, sw);
+            batch.push_line(cx + d, cy, cx, cy + d, color, sw);
+            batch.push_line(cx, cy + d, cx - d, cy, color, sw);
+            batch.push_line(cx - d, cy, cx, cy - d, color, sw);
+            batch.push_triangle(
+                (cx, cy + r * 0.42),
+                (cx - r * 0.34, cy - r * 0.14),
+                (cx + r * 0.34, cy - r * 0.14),
+                color,
+                0,
+            );
+        }
+        OverlayIcon::Sprint => {
+            // Double forward chevrons (»)
+            for off in [-r * 0.28, r * 0.24] {
+                let x0 = cx + off - r * 0.24;
+                let x1 = cx + off + r * 0.26;
+                batch.push_line(x0, cy - r * 0.52, x1, cy, color, sw * 1.1);
+                batch.push_line(x1, cy, x0, cy + r * 0.52, color, sw * 1.1);
+            }
+        }
+        OverlayIcon::Attack => {
+            // Iconic Bedrock Minecraft Sword silhouette (bottom-left hilt -> top-right blade tip)
+            batch.push_line(
+                cx - r * 0.30,
+                cy + r * 0.30,
+                cx + r * 0.64,
+                cy - r * 0.64,
+                color,
+                sw * 1.65,
+            );
+            // Sharp tip
+            batch.push_triangle(
+                (cx + r * 0.78, cy - r * 0.78),
+                (cx + r * 0.34, cy - r * 0.68),
+                (cx + r * 0.68, cy - r * 0.34),
+                color,
+                0,
+            );
+            // Crossguard
+            batch.push_line(
+                cx - r * 0.56,
+                cy + r * 0.04,
+                cx - r * 0.04,
+                cy + r * 0.56,
+                color,
+                sw * 1.3,
+            );
+            // Hilt + pommel
+            batch.push_line(
+                cx - r * 0.32,
+                cy + r * 0.32,
+                cx - r * 0.68,
+                cy + r * 0.68,
+                color,
+                sw * 1.25,
+            );
+            batch.push_circle(cx - r * 0.70, cy + r * 0.70, sw * 0.9, color, 0, 0.0);
+        }
+        OverlayIcon::UseItem => {
+            // Iconic Bedrock Isometric 3D Minecraft Cube
+            let top = (cx, cy - r * 0.76);
+            let tr = (cx + r * 0.68, cy - r * 0.36);
+            let br = (cx + r * 0.68, cy + r * 0.38);
+            let bot = (cx, cy + r * 0.78);
+            let bl = (cx - r * 0.68, cy + r * 0.38);
+            let tl = (cx - r * 0.68, cy - r * 0.36);
+            let mid = (cx, cy + r * 0.02);
+            // Soft top face highlight
+            let top_fill = argb(((color as u32 >> 24) as f32 * 0.28) as u8, 255, 255, 255);
+            batch.push_triangle(top, tr, mid, top_fill, 0);
+            batch.push_triangle(top, mid, tl, top_fill, 0);
+            for (a, b) in [
+                (top, tr),
+                (tr, br),
+                (br, bot),
+                (bot, bl),
+                (bl, tl),
+                (tl, top),
+                (tl, mid),
+                (tr, mid),
+                (mid, bot),
+            ] {
+                batch.push_line(a.0, a.1, b.0, b.1, color, sw);
+            }
+        }
+        OverlayIcon::Drop => {
+            // Downward drop arrow into open tray
+            batch.push_line(cx, cy - r * 0.70, cx, cy + r * 0.22, color, sw * 1.1);
+            batch.push_triangle(
+                (cx, cy + r * 0.44),
+                (cx - r * 0.42, cy - r * 0.04),
+                (cx + r * 0.42, cy - r * 0.04),
+                color,
+                0,
+            );
+            batch.push_line(
+                cx - r * 0.64,
+                cy + r * 0.36,
+                cx - r * 0.64,
+                cy + r * 0.70,
+                color,
+                sw,
+            );
+            batch.push_line(
+                cx - r * 0.64,
+                cy + r * 0.70,
+                cx + r * 0.64,
+                cy + r * 0.70,
+                color,
+                sw,
+            );
+            batch.push_line(
+                cx + r * 0.64,
+                cy + r * 0.70,
+                cx + r * 0.64,
+                cy + r * 0.36,
+                color,
+                sw,
+            );
+        }
+        OverlayIcon::Offhand => {
+            // Dual swap arrows (⇄)
+            batch.push_line(
+                cx - r * 0.56,
+                cy - r * 0.28,
+                cx + r * 0.34,
+                cy - r * 0.28,
+                color,
+                sw,
+            );
+            batch.push_triangle(
+                (cx + r * 0.66, cy - r * 0.28),
+                (cx + r * 0.20, cy - r * 0.60),
+                (cx + r * 0.20, cy + r * 0.04),
+                color,
+                0,
+            );
+            batch.push_line(
+                cx + r * 0.56,
+                cy + r * 0.28,
+                cx - r * 0.34,
+                cy + r * 0.28,
+                color,
+                sw,
+            );
+            batch.push_triangle(
+                (cx - r * 0.66, cy + r * 0.28),
+                (cx - r * 0.20, cy - r * 0.04),
+                (cx - r * 0.20, cy + r * 0.60),
+                color,
+                0,
+            );
+        }
+        OverlayIcon::Pause => {
+            // Iconic Bedrock Pause (||)
+            let bar_w = (r * 0.38).max(2.6 * dp);
+            let bar_h = r * 1.32;
+            batch.push_round_rect(
+                RectPx::from_center(cx - r * 0.34, cy, bar_w, bar_h),
+                1.0 * dp,
+                color,
+                0,
+                0.0,
+            );
+            batch.push_round_rect(
+                RectPx::from_center(cx + r * 0.34, cy, bar_w, bar_h),
+                1.0 * dp,
+                color,
+                0,
+                0.0,
+            );
+        }
+        OverlayIcon::Chat => {
+            // Iconic Bedrock Chat speech bubble
+            batch.push_round_rect(
+                RectPx::from_center(cx, cy - r * 0.10, r * 1.44, r * 1.06),
+                2.2 * dp,
+                0,
+                color,
+                sw,
+            );
+            batch.push_triangle(
+                (cx - r * 0.48, cy + r * 0.74),
+                (cx - r * 0.44, cy + r * 0.36),
+                (cx - r * 0.04, cy + r * 0.38),
+                color,
+                0,
+            );
+            batch.push_line(
+                cx - r * 0.42,
+                cy - r * 0.22,
+                cx + r * 0.42,
+                cy - r * 0.22,
+                color,
+                sw * 0.85,
+            );
+            batch.push_line(
+                cx - r * 0.42,
+                cy + r * 0.06,
+                cx + r * 0.18,
+                cy + r * 0.06,
+                color,
+                sw * 0.85,
+            );
+        }
+        OverlayIcon::Perspective => {
+            // Camera / Perspective (F5)
+            batch.push_round_rect(
+                RectPx::from_center(cx, cy + r * 0.08, r * 1.48, r * 0.98),
+                2.0 * dp,
+                0,
+                color,
+                sw,
+            );
+            batch.push_round_rect(
+                RectPx::from_center(cx, cy - r * 0.52, r * 0.62, r * 0.26),
+                1.0 * dp,
+                color,
+                0,
+                0.0,
+            );
+            batch.push_circle(cx, cy + r * 0.08, r * 0.28, 0, color, sw * 0.95);
+        }
+        OverlayIcon::Inventory => {
+            // Iconic Bedrock 3 horizontal dots (• • •)
+            let dot_r = (r * 0.22).clamp(2.2 * dp, 4.4 * dp);
+            let step = r * 0.56;
+            for off in [-step, 0.0, step] {
+                batch.push_circle(cx + off, cy, dot_r, color, 0, 0.0);
+            }
+        }
+        OverlayIcon::Keyboard => {
+            batch.push_round_rect(
+                RectPx::from_center(cx, cy, r * 1.56, r * 1.04),
+                2.0 * dp,
+                0,
+                color,
+                sw * 0.9,
+            );
+            let dot = (r * 0.11).max(1.2 * dp);
+            for ry in [-r * 0.20, r * 0.18] {
+                for rx in [-r * 0.46, -r * 0.16, r * 0.16, r * 0.46] {
+                    batch.push_circle(cx + rx, cy + ry, dot, color, 0, 0.0);
+                }
+            }
+        }
+        OverlayIcon::Ime => {
+            batch.push_text(
+                cx,
+                cy,
+                (size * 0.52).clamp(9.0 * dp, 13.0 * dp),
+                color,
+                "VN",
+            );
+        }
+        OverlayIcon::Mouse => {
+            batch.push_round_rect(
+                RectPx::from_center(cx, cy, r * 0.96, r * 1.44),
+                r * 0.46,
+                0,
+                color,
+                sw,
+            );
+            batch.push_line(cx, cy - r * 0.46, cx, cy - r * 0.06, color, sw);
+        }
+        OverlayIcon::Auto | OverlayIcon::TextOnly => {}
     }
 }
 
@@ -3321,7 +4330,7 @@ mod tests {
 
     #[test]
     fn stationary_dpad_hold_does_not_snap_to_crouch_and_clamps_diagonals() {
-        let mut eng = OverlayEngine::default();
+        let mut eng = OverlayEngine::new(OverlayLayout::bedrock_dpad_default());
         eng.configure_viewport(2400.0, 1080.0, 2.5, 0.0, 0.0, 0.0, 0.0);
         let _ = eng.set_grabbing(true);
         let _ = eng.take_wire_lines();
@@ -3336,7 +4345,14 @@ mod tests {
         assert!(!lines.iter().any(|l| l.starts_with("K 340 ")));
 
         // Another finger touches Jump while left thumb stays stationary -> W MUST stay held, NO Crouch!
-        let jump_rect = eng.button_rect(&eng.layout.buttons[2]);
+        let jump_btn = eng
+            .layout
+            .buttons
+            .iter()
+            .find(|b| b.id == "jump")
+            .unwrap()
+            .clone();
+        let jump_rect = eng.button_rect(&jump_btn);
         let (jx, jy) = jump_rect.center();
         let _ = eng.on_touch(MOTION_ACTION_POINTER_DOWN, 2, jx, jy, 140);
         let lines2 = eng.take_wire_lines();
@@ -3369,6 +4385,48 @@ mod tests {
         assert!(lines4.iter().any(|l| l == "K 32 0\n"));
         assert!(lines4.iter().any(|l| l == "K 87 0\n"));
         assert!(lines4.iter().any(|l| l == "K 65 0\n"));
+    }
+
+    #[test]
+    fn bedrock_swap_jump_sneak_and_vector_icon_batch_work() {
+        let mut layout = OverlayLayout::bedrock_dpad_default();
+        layout.swap_jump_sneak = true;
+        let mut eng = OverlayEngine::new(layout);
+        eng.configure_viewport(2400.0, 1080.0, 2.5, 0.0, 0.0, 0.0, 0.0);
+        let _ = eng.set_grabbing(true);
+        let _ = eng.take_wire_lines();
+
+        // In swapped D-pad mode, holding D-pad center triggers Space (Jump), NOT Shift
+        let dpad_rect = eng.button_rect(&eng.layout.buttons[0]);
+        let (dcx, dcy) = dpad_rect.center();
+        let _ = eng.on_touch(MOTION_ACTION_DOWN, 1, dcx, dcy, 100);
+        let center_lines = eng.take_wire_lines();
+        assert!(center_lines.iter().any(|l| l == "K 32 1\n"));
+        assert!(!center_lines.iter().any(|l| l.starts_with("K 340 ")));
+        let _ = eng.on_touch(MOTION_ACTION_UP, 1, dcx, dcy, 150);
+        let _ = eng.take_wire_lines();
+
+        // Tapping right Jump button toggles Shift (Sneak)
+        let jump_btn = eng
+            .layout
+            .buttons
+            .iter()
+            .find(|b| b.id == "jump")
+            .unwrap()
+            .clone();
+        let (jx, jy) = eng.button_rect(&jump_btn).center();
+        let _ = eng.on_touch(MOTION_ACTION_DOWN, 2, jx, jy, 200);
+        let _ = eng.on_touch(MOTION_ACTION_UP, 2, jx, jy, 240);
+        assert!(eng.take_wire_lines().iter().any(|l| l == "K 340 1\n"));
+
+        // Bedrock icon batch emits real vector LINE and TRIANGLE ops
+        let batch = eng.build_render_batch();
+        let ops: Vec<i32> = (0..batch.ints.len())
+            .step_by(4)
+            .map(|i| batch.ints[i])
+            .collect();
+        assert!(ops.contains(&DRAW_OP_LINE));
+        assert!(ops.contains(&DRAW_OP_TRIANGLE));
     }
 
     #[test]
@@ -3475,27 +4533,37 @@ mod tests {
 
     #[test]
     fn overlay_default_controls_have_zero_overlap_in_portrait_and_landscape() {
-        for (name, vw, vh, dp) in [
-            ("portrait_1280x2772", 1280.0_f32, 2772.0_f32, 3.1_f32),
-            ("landscape_2772x1280", 2772.0_f32, 1280.0_f32, 3.1_f32),
+        for preset in [
+            OverlayPreset::JoystickAim,
+            OverlayPreset::DpadAction,
+            OverlayPreset::ClassicTouch,
         ] {
-            let mut eng = OverlayEngine::default();
-            eng.configure_viewport(vw, vh, dp, 0.0, 40.0 * dp, 0.0, 24.0 * dp);
-            let rects: Vec<(&str, RectPx)> = eng
-                .layout
-                .buttons
-                .iter()
-                .map(|b| (b.id.as_str(), eng.button_rect(b)))
-                .collect();
-            for i in 0..rects.len() {
-                let (id_a, ra) = rects[i];
-                for &(id_b, rb) in &rects[(i + 1)..] {
-                    let ov_w = ra.r.min(rb.r) - ra.l.max(rb.l);
-                    let ov_h = ra.b.min(rb.b) - ra.t.max(rb.t);
-                    assert!(
-                        ov_w <= 1.0 || ov_h <= 1.0,
-                        "{name}: overlay '{id_a}' ({ra:?}) overlaps '{id_b}' ({rb:?})"
-                    );
+            for swap in [false, true] {
+                for (name, vw, vh, dp) in [
+                    ("portrait_1280x2772", 1280.0_f32, 2772.0_f32, 3.1_f32),
+                    ("landscape_2772x1280", 2772.0_f32, 1280.0_f32, 3.1_f32),
+                ] {
+                    let mut layout = OverlayLayout::from_preset(preset);
+                    layout.swap_jump_sneak = swap;
+                    let mut eng = OverlayEngine::new(layout);
+                    eng.configure_viewport(vw, vh, dp, 0.0, 40.0 * dp, 0.0, 24.0 * dp);
+                    let rects: Vec<(&str, RectPx)> = eng
+                        .layout
+                        .buttons
+                        .iter()
+                        .map(|b| (b.id.as_str(), eng.button_rect(b)))
+                        .collect();
+                    for i in 0..rects.len() {
+                        let (id_a, ra) = rects[i];
+                        for &(id_b, rb) in &rects[(i + 1)..] {
+                            let ov_w = ra.r.min(rb.r) - ra.l.max(rb.l);
+                            let ov_h = ra.b.min(rb.b) - ra.t.max(rb.t);
+                            assert!(
+                                ov_w <= 1.0 || ov_h <= 1.0,
+                                "{preset:?} swap={swap} {name}: overlay '{id_a}' ({ra:?}) overlaps '{id_b}' ({rb:?})"
+                            );
+                        }
+                    }
                 }
             }
         }

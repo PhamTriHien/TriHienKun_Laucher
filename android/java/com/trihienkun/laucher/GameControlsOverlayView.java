@@ -33,8 +33,10 @@ public final class GameControlsOverlayView extends FrameLayout {
 
     private static final int DRAW_OP_ROUND_RECT = 1;
     private static final int DRAW_OP_CIRCLE = 2;
+    private static final int DRAW_OP_LINE = 3;
     private static final int DRAW_OP_CURSOR_ARROW = 4;
     private static final int DRAW_OP_TEXT = 5;
+    private static final int DRAW_OP_TRIANGLE = 6;
 
     private static final long TICK_INTERVAL_MS = 24L;
 
@@ -333,6 +335,7 @@ public final class GameControlsOverlayView extends FrameLayout {
         private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF rectF = new RectF();
         private final Path cursorPath = new Path();
+        private final Path triPath = new Path();
 
         CanvasLayer(Context context) {
             super(context);
@@ -447,6 +450,38 @@ public final class GameControlsOverlayView extends FrameLayout {
                             strokePaint.setColor(c2);
                             strokePaint.setStrokeWidth(strokeW);
                             canvas.drawCircle(cx, cy, r, strokePaint);
+                        }
+                        break;
+                    }
+                    case DRAW_OP_LINE: {
+                        float strokeW = floats[fBase + 5];
+                        if (strokeW > 0f && (c2 >>> 24) != 0) {
+                            strokePaint.setColor(c2);
+                            strokePaint.setStrokeWidth(strokeW);
+                            canvas.drawLine(
+                                floats[fBase],
+                                floats[fBase + 1],
+                                floats[fBase + 2],
+                                floats[fBase + 3],
+                                strokePaint
+                            );
+                        }
+                        break;
+                    }
+                    case DRAW_OP_TRIANGLE: {
+                        triPath.reset();
+                        triPath.moveTo(floats[fBase], floats[fBase + 1]);
+                        triPath.lineTo(floats[fBase + 2], floats[fBase + 3]);
+                        triPath.lineTo(floats[fBase + 4], floats[fBase + 5]);
+                        triPath.close();
+                        if ((c1 >>> 24) != 0) {
+                            fillPaint.setColor(c1);
+                            canvas.drawPath(triPath, fillPaint);
+                        }
+                        if ((c2 >>> 24) != 0) {
+                            strokePaint.setColor(c2);
+                            strokePaint.setStrokeWidth(Math.max(1.1f, 1.2f * density));
+                            canvas.drawPath(triPath, strokePaint);
                         }
                         break;
                     }

@@ -425,21 +425,68 @@ mod tests {
 
     #[test]
     fn mobile_control_layout_roundtrips_and_sanitizes() {
+        use crate::mobile_controls::{BedrockControlPreset, ControlShape, MobileControlLayout};
+
         let temp = std::env::temp_dir().join(format!("thk-mobile-ctrl-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&temp).unwrap();
 
-        let mut layout = crate::mobile_controls::MobileControlLayout::load_or_default(&temp);
+        let mut layout = MobileControlLayout::load_or_default(&temp);
         assert!(!layout.buttons.is_empty());
-        assert_eq!(
-            layout.buttons[0].shape,
-            crate::mobile_controls::ControlShape::Dpad
+        assert_eq!(layout.preset, BedrockControlPreset::JoystickAim);
+        assert_eq!(layout.buttons[0].shape, ControlShape::Joystick);
+        assert!(layout.bedrock_icon_style);
+        assert!(!layout.swap_jump_sneak);
+
+        let dpad = MobileControlLayout::from_preset(BedrockControlPreset::DpadAction);
+        assert_eq!(dpad.buttons[0].shape, ControlShape::Dpad);
+        let classic = MobileControlLayout::from_preset(BedrockControlPreset::ClassicTouch);
+        assert_eq!(classic.buttons[0].shape, ControlShape::Dpad);
+
+        let jump_before = layout
+            .buttons
+            .iter()
+            .find(|b| b.id == "jump")
+            .unwrap()
+            .y_norm;
+        let sneak_before = layout
+            .buttons
+            .iter()
+            .find(|b| b.id == "sneak")
+            .unwrap()
+            .y_norm;
+        layout.toggle_swap_jump_sneak();
+        assert!(layout.swap_jump_sneak);
+        assert!(
+            (layout
+                .buttons
+                .iter()
+                .find(|b| b.id == "jump")
+                .unwrap()
+                .y_norm
+                - sneak_before)
+                .abs()
+                < f32::EPSILON
         );
+        assert!(
+            (layout
+                .buttons
+                .iter()
+                .find(|b| b.id == "sneak")
+                .unwrap()
+                .y_norm
+                - jump_before)
+                .abs()
+                < f32::EPSILON
+        );
+
         layout.mouse_sensitivity = 9.5;
         layout.buttons[0].scale = 5.0;
         layout.buttons[0].opacity = 0.01;
         layout.save(&temp).unwrap();
 
-        let loaded = crate::mobile_controls::MobileControlLayout::load_or_default(&temp);
+        let loaded = MobileControlLayout::load_or_default(&temp);
+        assert!(loaded.swap_jump_sneak);
+        assert!(loaded.bedrock_icon_style);
         assert!((loaded.mouse_sensitivity - 4.0).abs() < f32::EPSILON);
         assert!((loaded.buttons[0].scale - 2.2).abs() < f32::EPSILON);
         assert!((loaded.buttons[0].opacity - 0.15).abs() < f32::EPSILON);

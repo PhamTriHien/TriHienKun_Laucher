@@ -96,6 +96,122 @@ pub const GLFW_KEY_RIGHT_SHIFT: i32 = 344;
 pub const GLFW_KEY_RIGHT_CONTROL: i32 = 345;
 pub const GLFW_KEY_RIGHT_ALT: i32 = 346;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BedrockControlPreset {
+    #[default]
+    JoystickAim,
+    DpadAction,
+    ClassicTouch,
+}
+
+impl BedrockControlPreset {
+    pub const ALL: [Self; 3] = [Self::JoystickAim, Self::DpadAction, Self::ClassicTouch];
+
+    pub fn label(self, is_vi: bool) -> &'static str {
+        match (self, is_vi) {
+            (Self::JoystickAim, true) => "Joystick 1.20+",
+            (Self::JoystickAim, false) => "Joystick & Aim",
+            (Self::DpadAction, true) => "D-Pad + Nút",
+            (Self::DpadAction, false) => "D-Pad & Buttons",
+            (Self::ClassicTouch, true) => "Classic Touch",
+            (Self::ClassicTouch, false) => "Classic Touch",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlIcon {
+    #[default]
+    Auto,
+    TextOnly,
+    Jump,
+    Sneak,
+    Sprint,
+    Attack,
+    UseItem,
+    Drop,
+    Offhand,
+    Pause,
+    Chat,
+    Perspective,
+    Inventory,
+    Keyboard,
+    Ime,
+    Mouse,
+}
+
+impl ControlIcon {
+    pub fn resolve(self, btn_id: &str, binding: ControlBinding) -> Self {
+        if self != Self::Auto {
+            return self;
+        }
+        match btn_id {
+            "jump" => return Self::Jump,
+            "sneak" => return Self::Sneak,
+            "sprint" => return Self::Sprint,
+            "attack" => return Self::Attack,
+            "use_item" => return Self::UseItem,
+            "drop" => return Self::Drop,
+            "offhand" => return Self::Offhand,
+            "pause_esc" => return Self::Pause,
+            "open_chat" => return Self::Chat,
+            "camera_f5" => return Self::Perspective,
+            "inventory" => return Self::Inventory,
+            "virtual_kb" => return Self::Keyboard,
+            "system_ime" => return Self::Ime,
+            "virtual_mouse" => return Self::Mouse,
+            _ => {}
+        }
+        match binding {
+            ControlBinding::Key {
+                primary: GLFW_KEY_SPACE,
+                ..
+            } => Self::Jump,
+            ControlBinding::Key {
+                primary: GLFW_KEY_LEFT_SHIFT | GLFW_KEY_RIGHT_SHIFT,
+                ..
+            } => Self::Sneak,
+            ControlBinding::Key {
+                primary: GLFW_KEY_LEFT_CONTROL | GLFW_KEY_RIGHT_CONTROL,
+                ..
+            } => Self::Sprint,
+            ControlBinding::MouseButton {
+                button: GLFW_MOUSE_BUTTON_LEFT,
+            } => Self::Attack,
+            ControlBinding::MouseButton {
+                button: GLFW_MOUSE_BUTTON_RIGHT,
+            } => Self::UseItem,
+            ControlBinding::Key {
+                primary: GLFW_KEY_Q,
+                ..
+            } => Self::Drop,
+            ControlBinding::Key {
+                primary: GLFW_KEY_F,
+                ..
+            } => Self::Offhand,
+            ControlBinding::Key {
+                primary: GLFW_KEY_ESCAPE,
+                ..
+            } => Self::Pause,
+            ControlBinding::OpenChat => Self::Chat,
+            ControlBinding::Key {
+                primary: GLFW_KEY_F5,
+                ..
+            } => Self::Perspective,
+            ControlBinding::Key {
+                primary: GLFW_KEY_E,
+                ..
+            } => Self::Inventory,
+            ControlBinding::ToggleKeyboard => Self::Keyboard,
+            ControlBinding::OpenIme => Self::Ime,
+            ControlBinding::ToggleVirtualMouse => Self::Mouse,
+            _ => Self::TextOnly,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlShape {
@@ -703,6 +819,8 @@ pub struct MobileControlButton {
     #[serde(default)]
     pub visibility: ControlVisibility,
     pub shape: ControlShape,
+    #[serde(default)]
+    pub icon: ControlIcon,
     pub binding: ControlBinding,
 }
 
@@ -754,6 +872,12 @@ pub struct MobileControlLayout {
     pub mouse_sensitivity: f32,
     #[serde(default = "default_true")]
     pub direct_touch_gui: bool,
+    #[serde(default)]
+    pub preset: BedrockControlPreset,
+    #[serde(default = "default_true")]
+    pub bedrock_icon_style: bool,
+    #[serde(default)]
+    pub swap_jump_sneak: bool,
     pub buttons: Vec<MobileControlButton>,
 }
 
@@ -765,132 +889,32 @@ impl Default for MobileControlLayout {
 
 impl MobileControlLayout {
     pub fn bedrock_default() -> Self {
-        let mut buttons = Vec::with_capacity(28);
+        Self::from_preset(BedrockControlPreset::JoystickAim)
+    }
 
-        buttons.push(MobileControlButton {
-            id: "bedrock_dpad".into(),
-            label: "Di chuyển".into(),
-            x_norm: 0.11,
-            y_norm: 0.64,
-            width_dp: 140.0,
-            height_dp: 140.0,
-            scale: 1.0,
-            opacity: 0.80,
-            toggle_mode: false,
-            visibility: ControlVisibility::InGameOnly,
-            shape: ControlShape::Dpad,
-            binding: ControlBinding::Key {
-                primary: GLFW_KEY_W,
-                secondary: 0,
-            },
-        });
+    pub fn from_preset(preset: BedrockControlPreset) -> Self {
+        match preset {
+            BedrockControlPreset::JoystickAim => Self::bedrock_joystick_default(),
+            BedrockControlPreset::DpadAction => Self::bedrock_dpad_default(),
+            BedrockControlPreset::ClassicTouch => Self::bedrock_classic_touch_default(),
+        }
+    }
 
-        buttons.push(MobileControlButton {
-            id: "sprint".into(),
-            label: "Chạy".into(),
-            x_norm: 0.24,
-            y_norm: 0.48,
-            width_dp: 46.0,
-            height_dp: 46.0,
-            scale: 1.0,
-            opacity: 0.78,
-            toggle_mode: true,
-            visibility: ControlVisibility::InGameOnly,
-            shape: ControlShape::Round,
-            binding: ControlBinding::Key {
-                primary: GLFW_KEY_LEFT_CONTROL,
-                secondary: 0,
-            },
-        });
+    pub fn toggle_swap_jump_sneak(&mut self) {
+        self.swap_jump_sneak = !self.swap_jump_sneak;
+        let jump_idx = self.buttons.iter().position(|b| b.id == "jump");
+        let sneak_idx = self.buttons.iter().position(|b| b.id == "sneak");
+        if let (Some(ji), Some(si)) = (jump_idx, sneak_idx) {
+            let (jx, jy) = (self.buttons[ji].x_norm, self.buttons[ji].y_norm);
+            let (sx, sy) = (self.buttons[si].x_norm, self.buttons[si].y_norm);
+            self.buttons[ji].x_norm = sx;
+            self.buttons[ji].y_norm = sy;
+            self.buttons[si].x_norm = jx;
+            self.buttons[si].y_norm = jy;
+        }
+    }
 
-        buttons.push(MobileControlButton {
-            id: "jump".into(),
-            label: "Nhảy".into(),
-            x_norm: 0.90,
-            y_norm: 0.72,
-            width_dp: 64.0,
-            height_dp: 64.0,
-            scale: 1.0,
-            opacity: 0.82,
-            toggle_mode: false,
-            visibility: ControlVisibility::InGameOnly,
-            shape: ControlShape::Round,
-            binding: ControlBinding::Key {
-                primary: GLFW_KEY_SPACE,
-                secondary: 0,
-            },
-        });
-
-        buttons.push(MobileControlButton {
-            id: "attack".into(),
-            label: "Đánh".into(),
-            x_norm: 0.79,
-            y_norm: 0.77,
-            width_dp: 56.0,
-            height_dp: 56.0,
-            scale: 1.0,
-            opacity: 0.82,
-            toggle_mode: false,
-            visibility: ControlVisibility::InGameOnly,
-            shape: ControlShape::Round,
-            binding: ControlBinding::MouseButton {
-                button: GLFW_MOUSE_BUTTON_LEFT,
-            },
-        });
-
-        buttons.push(MobileControlButton {
-            id: "use_item".into(),
-            label: "Đặt".into(),
-            x_norm: 0.84,
-            y_norm: 0.54,
-            width_dp: 56.0,
-            height_dp: 56.0,
-            scale: 1.0,
-            opacity: 0.82,
-            toggle_mode: false,
-            visibility: ControlVisibility::InGameOnly,
-            shape: ControlShape::Round,
-            binding: ControlBinding::MouseButton {
-                button: GLFW_MOUSE_BUTTON_RIGHT,
-            },
-        });
-
-        buttons.push(MobileControlButton {
-            id: "drop".into(),
-            label: "Vứt".into(),
-            x_norm: 0.74,
-            y_norm: 0.57,
-            width_dp: 44.0,
-            height_dp: 44.0,
-            scale: 1.0,
-            opacity: 0.75,
-            toggle_mode: false,
-            visibility: ControlVisibility::InGameOnly,
-            shape: ControlShape::Round,
-            binding: ControlBinding::Key {
-                primary: GLFW_KEY_Q,
-                secondary: 0,
-            },
-        });
-
-        buttons.push(MobileControlButton {
-            id: "offhand".into(),
-            label: "Tay phụ".into(),
-            x_norm: 0.92,
-            y_norm: 0.47,
-            width_dp: 46.0,
-            height_dp: 44.0,
-            scale: 1.0,
-            opacity: 0.75,
-            toggle_mode: false,
-            visibility: ControlVisibility::InGameOnly,
-            shape: ControlShape::Round,
-            binding: ControlBinding::Key {
-                primary: GLFW_KEY_F,
-                secondary: 0,
-            },
-        });
-
+    fn push_bedrock_hotbar(buttons: &mut Vec<MobileControlButton>) {
         let hotbar_start_x = 0.25_f32;
         let hotbar_step_x = 0.052_f32;
         for idx in 0..9_i32 {
@@ -903,61 +927,85 @@ impl MobileControlLayout {
                 width_dp: 32.0,
                 height_dp: 30.0,
                 scale: 1.0,
-                opacity: 0.72,
+                opacity: 0.78,
                 toggle_mode: false,
                 visibility: ControlVisibility::InGameOnly,
                 shape: ControlShape::Rect,
+                icon: ControlIcon::TextOnly,
                 binding: ControlBinding::Key {
                     primary: GLFW_KEY_1 + idx,
                     secondary: 0,
                 },
             });
         }
-
         buttons.push(MobileControlButton {
             id: "inventory".into(),
             label: "•••".into(),
-            x_norm: hotbar_start_x + 9.0 * hotbar_step_x + 0.012,
+            x_norm: hotbar_start_x + 9.0 * hotbar_step_x + 0.008,
             y_norm: 0.935,
-            width_dp: 42.0,
+            width_dp: 38.0,
             height_dp: 30.0,
             scale: 1.0,
             opacity: 0.84,
             toggle_mode: false,
             visibility: ControlVisibility::Always,
             shape: ControlShape::Rect,
+            icon: ControlIcon::Inventory,
             binding: ControlBinding::Key {
                 primary: GLFW_KEY_E,
                 secondary: 0,
             },
         });
+    }
 
-        let top_items: &[(&str, &str, f32, ControlBinding)] = &[
+    fn push_bedrock_top_bar(buttons: &mut Vec<MobileControlButton>, minimal: bool) {
+        let full_items: &[(&str, &str, f32, ControlIcon, ControlBinding)] = &[
             (
                 "pause_esc",
                 "ESC",
-                0.20,
+                0.22,
+                ControlIcon::Pause,
                 ControlBinding::Key {
                     primary: GLFW_KEY_ESCAPE,
                     secondary: 0,
                 },
             ),
-            ("open_chat", "Chat", 0.28, ControlBinding::OpenChat),
-            ("virtual_kb", "KB", 0.36, ControlBinding::ToggleKeyboard),
-            ("system_ime", "IME", 0.44, ControlBinding::OpenIme),
+            (
+                "open_chat",
+                "Chat",
+                0.30,
+                ControlIcon::Chat,
+                ControlBinding::OpenChat,
+            ),
             (
                 "camera_f5",
                 "F5",
-                0.52,
+                0.38,
+                ControlIcon::Perspective,
                 ControlBinding::Key {
                     primary: GLFW_KEY_F5,
                     secondary: 0,
                 },
             ),
             (
+                "virtual_kb",
+                "KB",
+                0.46,
+                ControlIcon::Keyboard,
+                ControlBinding::ToggleKeyboard,
+            ),
+            (
+                "system_ime",
+                "IME",
+                0.54,
+                ControlIcon::Ime,
+                ControlBinding::OpenIme,
+            ),
+            (
                 "debug_f3",
                 "F3",
-                0.59,
+                0.62,
+                ControlIcon::TextOnly,
                 ControlBinding::Key {
                     primary: GLFW_KEY_F3,
                     secondary: 0,
@@ -966,7 +1014,8 @@ impl MobileControlLayout {
             (
                 "player_tab",
                 "Tab",
-                0.66,
+                0.70,
+                ControlIcon::TextOnly,
                 ControlBinding::Key {
                     primary: GLFW_KEY_TAB,
                     secondary: 0,
@@ -975,32 +1024,463 @@ impl MobileControlLayout {
             (
                 "virtual_mouse",
                 "Chuột",
-                0.75,
+                0.78,
+                ControlIcon::Mouse,
                 ControlBinding::ToggleVirtualMouse,
             ),
         ];
-
-        for (id, label, x_norm, binding) in top_items {
+        let minimal_items: &[(&str, &str, f32, ControlIcon, ControlBinding)] = &[
+            (
+                "pause_esc",
+                "ESC",
+                0.30,
+                ControlIcon::Pause,
+                ControlBinding::Key {
+                    primary: GLFW_KEY_ESCAPE,
+                    secondary: 0,
+                },
+            ),
+            (
+                "open_chat",
+                "Chat",
+                0.38,
+                ControlIcon::Chat,
+                ControlBinding::OpenChat,
+            ),
+            (
+                "camera_f5",
+                "F5",
+                0.46,
+                ControlIcon::Perspective,
+                ControlBinding::Key {
+                    primary: GLFW_KEY_F5,
+                    secondary: 0,
+                },
+            ),
+            (
+                "virtual_kb",
+                "KB",
+                0.54,
+                ControlIcon::Keyboard,
+                ControlBinding::ToggleKeyboard,
+            ),
+            (
+                "system_ime",
+                "IME",
+                0.62,
+                ControlIcon::Ime,
+                ControlBinding::OpenIme,
+            ),
+            (
+                "virtual_mouse",
+                "Chuột",
+                0.70,
+                ControlIcon::Mouse,
+                ControlBinding::ToggleVirtualMouse,
+            ),
+        ];
+        let items = if minimal { minimal_items } else { full_items };
+        for (id, label, x_norm, icon, binding) in items {
             buttons.push(MobileControlButton {
                 id: (*id).into(),
                 label: (*label).into(),
                 x_norm: *x_norm,
                 y_norm: 0.065,
-                width_dp: 44.0,
-                height_dp: 28.0,
+                width_dp: 38.0,
+                height_dp: 30.0,
                 scale: 1.0,
                 opacity: 0.78,
                 toggle_mode: false,
                 visibility: ControlVisibility::Always,
                 shape: ControlShape::Rect,
+                icon: *icon,
                 binding: *binding,
             });
         }
+    }
+
+    pub fn bedrock_joystick_default() -> Self {
+        let mut buttons = Vec::with_capacity(28);
+        buttons.push(MobileControlButton {
+            id: "bedrock_dpad".into(),
+            label: "Di chuyển".into(),
+            x_norm: 0.125,
+            y_norm: 0.65,
+            width_dp: 134.0,
+            height_dp: 134.0,
+            scale: 1.0,
+            opacity: 0.80,
+            toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
+            shape: ControlShape::Joystick,
+            icon: ControlIcon::Auto,
+            binding: ControlBinding::Key {
+                primary: GLFW_KEY_W,
+                secondary: 0,
+            },
+        });
+        buttons.push(MobileControlButton {
+            id: "sprint".into(),
+            label: "Chạy".into(),
+            x_norm: 0.24,
+            y_norm: 0.44,
+            width_dp: 44.0,
+            height_dp: 44.0,
+            scale: 1.0,
+            opacity: 0.78,
+            toggle_mode: true,
+            visibility: ControlVisibility::InGameOnly,
+            shape: ControlShape::Round,
+            icon: ControlIcon::Sprint,
+            binding: ControlBinding::Key {
+                primary: GLFW_KEY_LEFT_CONTROL,
+                secondary: 0,
+            },
+        });
+        buttons.push(MobileControlButton {
+            id: "drop".into(),
+            label: "Vứt".into(),
+            x_norm: 0.08,
+            y_norm: 0.39,
+            width_dp: 42.0,
+            height_dp: 42.0,
+            scale: 1.0,
+            opacity: 0.76,
+            toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
+            shape: ControlShape::Round,
+            icon: ControlIcon::Drop,
+            binding: ControlBinding::Key {
+                primary: GLFW_KEY_Q,
+                secondary: 0,
+            },
+        });
+        buttons.push(MobileControlButton {
+            id: "jump".into(),
+            label: "Nhảy".into(),
+            x_norm: 0.90,
+            y_norm: 0.72,
+            width_dp: 62.0,
+            height_dp: 62.0,
+            scale: 1.0,
+            opacity: 0.82,
+            toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
+            shape: ControlShape::Round,
+            icon: ControlIcon::Jump,
+            binding: ControlBinding::Key {
+                primary: GLFW_KEY_SPACE,
+                secondary: 0,
+            },
+        });
+        buttons.push(MobileControlButton {
+            id: "sneak".into(),
+            label: "Ngồi".into(),
+            x_norm: 0.90,
+            y_norm: 0.50,
+            width_dp: 50.0,
+            height_dp: 50.0,
+            scale: 1.0,
+            opacity: 0.80,
+            toggle_mode: true,
+            visibility: ControlVisibility::InGameOnly,
+            shape: ControlShape::Round,
+            icon: ControlIcon::Sneak,
+            binding: ControlBinding::Key {
+                primary: GLFW_KEY_LEFT_SHIFT,
+                secondary: 0,
+            },
+        });
+        buttons.push(MobileControlButton {
+            id: "attack".into(),
+            label: "Đánh".into(),
+            x_norm: 0.785,
+            y_norm: 0.74,
+            width_dp: 56.0,
+            height_dp: 56.0,
+            scale: 1.0,
+            opacity: 0.82,
+            toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
+            shape: ControlShape::Round,
+            icon: ControlIcon::Attack,
+            binding: ControlBinding::MouseButton {
+                button: GLFW_MOUSE_BUTTON_LEFT,
+            },
+        });
+        buttons.push(MobileControlButton {
+            id: "use_item".into(),
+            label: "Đặt".into(),
+            x_norm: 0.795,
+            y_norm: 0.53,
+            width_dp: 56.0,
+            height_dp: 56.0,
+            scale: 1.0,
+            opacity: 0.82,
+            toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
+            shape: ControlShape::Round,
+            icon: ControlIcon::UseItem,
+            binding: ControlBinding::MouseButton {
+                button: GLFW_MOUSE_BUTTON_RIGHT,
+            },
+        });
+        buttons.push(MobileControlButton {
+            id: "offhand".into(),
+            label: "Tay phụ".into(),
+            x_norm: 0.70,
+            y_norm: 0.54,
+            width_dp: 42.0,
+            height_dp: 42.0,
+            scale: 1.0,
+            opacity: 0.76,
+            toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
+            shape: ControlShape::Round,
+            icon: ControlIcon::Offhand,
+            binding: ControlBinding::Key {
+                primary: GLFW_KEY_F,
+                secondary: 0,
+            },
+        });
+        Self::push_bedrock_hotbar(&mut buttons);
+        Self::push_bedrock_top_bar(&mut buttons, false);
 
         Self {
-            version: 2,
+            version: 3,
             mouse_sensitivity: 1.35,
             direct_touch_gui: true,
+            preset: BedrockControlPreset::JoystickAim,
+            bedrock_icon_style: true,
+            swap_jump_sneak: false,
+            buttons,
+        }
+    }
+
+    pub fn bedrock_dpad_default() -> Self {
+        let mut buttons = Vec::with_capacity(28);
+        buttons.push(MobileControlButton {
+            id: "bedrock_dpad".into(),
+            label: "Di chuyển".into(),
+            x_norm: 0.12,
+            y_norm: 0.65,
+            width_dp: 144.0,
+            height_dp: 144.0,
+            scale: 1.0,
+            opacity: 0.80,
+            toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
+            shape: ControlShape::Dpad,
+            icon: ControlIcon::Auto,
+            binding: ControlBinding::Key {
+                primary: GLFW_KEY_W,
+                secondary: 0,
+            },
+        });
+        buttons.push(MobileControlButton {
+            id: "sprint".into(),
+            label: "Chạy".into(),
+            x_norm: 0.24,
+            y_norm: 0.45,
+            width_dp: 44.0,
+            height_dp: 44.0,
+            scale: 1.0,
+            opacity: 0.78,
+            toggle_mode: true,
+            visibility: ControlVisibility::InGameOnly,
+            shape: ControlShape::Round,
+            icon: ControlIcon::Sprint,
+            binding: ControlBinding::Key {
+                primary: GLFW_KEY_LEFT_CONTROL,
+                secondary: 0,
+            },
+        });
+        buttons.push(MobileControlButton {
+            id: "jump".into(),
+            label: "Nhảy".into(),
+            x_norm: 0.90,
+            y_norm: 0.72,
+            width_dp: 62.0,
+            height_dp: 62.0,
+            scale: 1.0,
+            opacity: 0.82,
+            toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
+            shape: ControlShape::Round,
+            icon: ControlIcon::Jump,
+            binding: ControlBinding::Key {
+                primary: GLFW_KEY_SPACE,
+                secondary: 0,
+            },
+        });
+        buttons.push(MobileControlButton {
+            id: "attack".into(),
+            label: "Đánh".into(),
+            x_norm: 0.785,
+            y_norm: 0.75,
+            width_dp: 56.0,
+            height_dp: 56.0,
+            scale: 1.0,
+            opacity: 0.82,
+            toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
+            shape: ControlShape::Round,
+            icon: ControlIcon::Attack,
+            binding: ControlBinding::MouseButton {
+                button: GLFW_MOUSE_BUTTON_LEFT,
+            },
+        });
+        buttons.push(MobileControlButton {
+            id: "use_item".into(),
+            label: "Đặt".into(),
+            x_norm: 0.84,
+            y_norm: 0.53,
+            width_dp: 56.0,
+            height_dp: 56.0,
+            scale: 1.0,
+            opacity: 0.82,
+            toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
+            shape: ControlShape::Round,
+            icon: ControlIcon::UseItem,
+            binding: ControlBinding::MouseButton {
+                button: GLFW_MOUSE_BUTTON_RIGHT,
+            },
+        });
+        buttons.push(MobileControlButton {
+            id: "drop".into(),
+            label: "Vứt".into(),
+            x_norm: 0.73,
+            y_norm: 0.55,
+            width_dp: 42.0,
+            height_dp: 42.0,
+            scale: 1.0,
+            opacity: 0.76,
+            toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
+            shape: ControlShape::Round,
+            icon: ControlIcon::Drop,
+            binding: ControlBinding::Key {
+                primary: GLFW_KEY_Q,
+                secondary: 0,
+            },
+        });
+        buttons.push(MobileControlButton {
+            id: "offhand".into(),
+            label: "Tay phụ".into(),
+            x_norm: 0.92,
+            y_norm: 0.45,
+            width_dp: 42.0,
+            height_dp: 42.0,
+            scale: 1.0,
+            opacity: 0.76,
+            toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
+            shape: ControlShape::Round,
+            icon: ControlIcon::Offhand,
+            binding: ControlBinding::Key {
+                primary: GLFW_KEY_F,
+                secondary: 0,
+            },
+        });
+        Self::push_bedrock_hotbar(&mut buttons);
+        Self::push_bedrock_top_bar(&mut buttons, false);
+
+        Self {
+            version: 3,
+            mouse_sensitivity: 1.35,
+            direct_touch_gui: true,
+            preset: BedrockControlPreset::DpadAction,
+            bedrock_icon_style: true,
+            swap_jump_sneak: false,
+            buttons,
+        }
+    }
+
+    pub fn bedrock_classic_touch_default() -> Self {
+        let mut buttons = Vec::with_capacity(22);
+        buttons.push(MobileControlButton {
+            id: "bedrock_dpad".into(),
+            label: "Di chuyển".into(),
+            x_norm: 0.125,
+            y_norm: 0.66,
+            width_dp: 150.0,
+            height_dp: 150.0,
+            scale: 1.0,
+            opacity: 0.80,
+            toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
+            shape: ControlShape::Dpad,
+            icon: ControlIcon::Auto,
+            binding: ControlBinding::Key {
+                primary: GLFW_KEY_W,
+                secondary: 0,
+            },
+        });
+        buttons.push(MobileControlButton {
+            id: "jump".into(),
+            label: "Nhảy".into(),
+            x_norm: 0.89,
+            y_norm: 0.70,
+            width_dp: 66.0,
+            height_dp: 66.0,
+            scale: 1.0,
+            opacity: 0.82,
+            toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
+            shape: ControlShape::Round,
+            icon: ControlIcon::Jump,
+            binding: ControlBinding::Key {
+                primary: GLFW_KEY_SPACE,
+                secondary: 0,
+            },
+        });
+        buttons.push(MobileControlButton {
+            id: "sprint".into(),
+            label: "Chạy".into(),
+            x_norm: 0.89,
+            y_norm: 0.48,
+            width_dp: 46.0,
+            height_dp: 46.0,
+            scale: 1.0,
+            opacity: 0.78,
+            toggle_mode: true,
+            visibility: ControlVisibility::InGameOnly,
+            shape: ControlShape::Round,
+            icon: ControlIcon::Sprint,
+            binding: ControlBinding::Key {
+                primary: GLFW_KEY_LEFT_CONTROL,
+                secondary: 0,
+            },
+        });
+        buttons.push(MobileControlButton {
+            id: "drop".into(),
+            label: "Vứt".into(),
+            x_norm: 0.77,
+            y_norm: 0.73,
+            width_dp: 42.0,
+            height_dp: 42.0,
+            scale: 1.0,
+            opacity: 0.75,
+            toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
+            shape: ControlShape::Round,
+            icon: ControlIcon::Drop,
+            binding: ControlBinding::Key {
+                primary: GLFW_KEY_Q,
+                secondary: 0,
+            },
+        });
+        Self::push_bedrock_hotbar(&mut buttons);
+        Self::push_bedrock_top_bar(&mut buttons, true);
+
+        Self {
+            version: 3,
+            mouse_sensitivity: 1.35,
+            direct_touch_gui: true,
+            preset: BedrockControlPreset::ClassicTouch,
+            bedrock_icon_style: true,
+            swap_jump_sneak: false,
             buttons,
         }
     }
@@ -1048,13 +1528,14 @@ impl MobileControlLayout {
                     label: "KB".into(),
                     x_norm: 0.36,
                     y_norm: 0.065,
-                    width_dp: 44.0,
-                    height_dp: 28.0,
+                    width_dp: 38.0,
+                    height_dp: 30.0,
                     scale: 1.0,
                     opacity: 0.78,
                     toggle_mode: false,
                     visibility: ControlVisibility::Always,
                     shape: ControlShape::Rect,
+                    icon: ControlIcon::Keyboard,
                     binding: ControlBinding::ToggleKeyboard,
                 });
             }
@@ -1068,17 +1549,33 @@ impl MobileControlLayout {
                     label: "IME".into(),
                     x_norm: 0.44,
                     y_norm: 0.065,
-                    width_dp: 44.0,
-                    height_dp: 28.0,
+                    width_dp: 38.0,
+                    height_dp: 30.0,
                     scale: 1.0,
                     opacity: 0.78,
                     toggle_mode: false,
                     visibility: ControlVisibility::Always,
                     shape: ControlShape::Rect,
+                    icon: ControlIcon::Ime,
                     binding: ControlBinding::OpenIme,
                 });
             }
             parsed.version = 2;
+        }
+        if parsed.version < 3 {
+            parsed.bedrock_icon_style = true;
+            parsed.preset = if parsed
+                .buttons
+                .iter()
+                .any(|b| b.id == "bedrock_dpad" && b.shape == ControlShape::Joystick)
+            {
+                BedrockControlPreset::JoystickAim
+            } else if parsed.buttons.iter().any(|b| b.id == "attack") {
+                BedrockControlPreset::DpadAction
+            } else {
+                BedrockControlPreset::ClassicTouch
+            };
+            parsed.version = 3;
         }
         parsed.sanitize();
         parsed

@@ -11,21 +11,21 @@ use egui::{
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use thk_core::mobile_controls::{
-    bindable_catalog, ControlBinding, ControlShape, ControlVisibility, MobileControlButton,
-    MobileControlLayout, GLFW_KEY_0, GLFW_KEY_1, GLFW_KEY_2, GLFW_KEY_3, GLFW_KEY_4, GLFW_KEY_5,
-    GLFW_KEY_6, GLFW_KEY_7, GLFW_KEY_8, GLFW_KEY_9, GLFW_KEY_A, GLFW_KEY_APOSTROPHE, GLFW_KEY_B,
-    GLFW_KEY_BACKSLASH, GLFW_KEY_BACKSPACE, GLFW_KEY_C, GLFW_KEY_COMMA, GLFW_KEY_D,
-    GLFW_KEY_DELETE, GLFW_KEY_DOWN, GLFW_KEY_E, GLFW_KEY_END, GLFW_KEY_ENTER, GLFW_KEY_EQUAL,
-    GLFW_KEY_ESCAPE, GLFW_KEY_F, GLFW_KEY_F1, GLFW_KEY_F10, GLFW_KEY_F11, GLFW_KEY_F12,
-    GLFW_KEY_F2, GLFW_KEY_F3, GLFW_KEY_F4, GLFW_KEY_F5, GLFW_KEY_F6, GLFW_KEY_F7, GLFW_KEY_F8,
-    GLFW_KEY_F9, GLFW_KEY_G, GLFW_KEY_GRAVE_ACCENT, GLFW_KEY_H, GLFW_KEY_HOME, GLFW_KEY_I,
-    GLFW_KEY_INSERT, GLFW_KEY_J, GLFW_KEY_K, GLFW_KEY_L, GLFW_KEY_LEFT, GLFW_KEY_LEFT_ALT,
-    GLFW_KEY_LEFT_BRACKET, GLFW_KEY_LEFT_CONTROL, GLFW_KEY_LEFT_SHIFT, GLFW_KEY_M, GLFW_KEY_MINUS,
-    GLFW_KEY_N, GLFW_KEY_O, GLFW_KEY_P, GLFW_KEY_PAGE_DOWN, GLFW_KEY_PAGE_UP, GLFW_KEY_PERIOD,
-    GLFW_KEY_Q, GLFW_KEY_R, GLFW_KEY_RIGHT, GLFW_KEY_RIGHT_BRACKET, GLFW_KEY_S, GLFW_KEY_SEMICOLON,
-    GLFW_KEY_SLASH, GLFW_KEY_SPACE, GLFW_KEY_T, GLFW_KEY_TAB, GLFW_KEY_U, GLFW_KEY_UP, GLFW_KEY_V,
-    GLFW_KEY_W, GLFW_KEY_X, GLFW_KEY_Y, GLFW_KEY_Z, GLFW_MOUSE_BUTTON_LEFT,
-    GLFW_MOUSE_BUTTON_RIGHT,
+    bindable_catalog, BedrockControlPreset, ControlBinding, ControlIcon, ControlShape,
+    ControlVisibility, MobileControlButton, MobileControlLayout, GLFW_KEY_0, GLFW_KEY_1,
+    GLFW_KEY_2, GLFW_KEY_3, GLFW_KEY_4, GLFW_KEY_5, GLFW_KEY_6, GLFW_KEY_7, GLFW_KEY_8, GLFW_KEY_9,
+    GLFW_KEY_A, GLFW_KEY_APOSTROPHE, GLFW_KEY_B, GLFW_KEY_BACKSLASH, GLFW_KEY_BACKSPACE,
+    GLFW_KEY_C, GLFW_KEY_COMMA, GLFW_KEY_D, GLFW_KEY_DELETE, GLFW_KEY_DOWN, GLFW_KEY_E,
+    GLFW_KEY_END, GLFW_KEY_ENTER, GLFW_KEY_EQUAL, GLFW_KEY_ESCAPE, GLFW_KEY_F, GLFW_KEY_F1,
+    GLFW_KEY_F10, GLFW_KEY_F11, GLFW_KEY_F12, GLFW_KEY_F2, GLFW_KEY_F3, GLFW_KEY_F4, GLFW_KEY_F5,
+    GLFW_KEY_F6, GLFW_KEY_F7, GLFW_KEY_F8, GLFW_KEY_F9, GLFW_KEY_G, GLFW_KEY_GRAVE_ACCENT,
+    GLFW_KEY_H, GLFW_KEY_HOME, GLFW_KEY_I, GLFW_KEY_INSERT, GLFW_KEY_J, GLFW_KEY_K, GLFW_KEY_L,
+    GLFW_KEY_LEFT, GLFW_KEY_LEFT_ALT, GLFW_KEY_LEFT_BRACKET, GLFW_KEY_LEFT_CONTROL,
+    GLFW_KEY_LEFT_SHIFT, GLFW_KEY_M, GLFW_KEY_MINUS, GLFW_KEY_N, GLFW_KEY_O, GLFW_KEY_P,
+    GLFW_KEY_PAGE_DOWN, GLFW_KEY_PAGE_UP, GLFW_KEY_PERIOD, GLFW_KEY_Q, GLFW_KEY_R, GLFW_KEY_RIGHT,
+    GLFW_KEY_RIGHT_BRACKET, GLFW_KEY_S, GLFW_KEY_SEMICOLON, GLFW_KEY_SLASH, GLFW_KEY_SPACE,
+    GLFW_KEY_T, GLFW_KEY_TAB, GLFW_KEY_U, GLFW_KEY_UP, GLFW_KEY_V, GLFW_KEY_W, GLFW_KEY_X,
+    GLFW_KEY_Y, GLFW_KEY_Z, GLFW_MOUSE_BUTTON_LEFT, GLFW_MOUSE_BUTTON_RIGHT,
 };
 use thk_launcher::{MobileInputEvent, MobileSessionHandle};
 use uuid::Uuid;
@@ -193,7 +193,15 @@ impl MobileGameUiState {
     }
 }
 
-fn portrait_builtin_rect(btn: &MobileControlButton, canvas: Rect) -> Option<Rect> {
+fn dpad_swaps_jump_and_sneak(layout: &MobileControlLayout) -> bool {
+    layout.swap_jump_sneak && !layout.buttons.iter().any(|b| b.id == "sneak")
+}
+
+fn portrait_builtin_rect(
+    btn: &MobileControlButton,
+    layout: Option<&MobileControlLayout>,
+    canvas: Rect,
+) -> Option<Rect> {
     if canvas.height() <= canvas.width() * 1.05 {
         return None;
     }
@@ -201,9 +209,9 @@ fn portrait_builtin_rect(btn: &MobileControlButton, canvas: Rect) -> Option<Rect
     let top_ids = [
         "pause_esc",
         "open_chat",
+        "camera_f5",
         "virtual_kb",
         "system_ime",
-        "camera_f5",
         "debug_f3",
         "player_tab",
         "virtual_mouse",
@@ -216,9 +224,9 @@ fn portrait_builtin_rect(btn: &MobileControlButton, canvas: Rect) -> Option<Rect
         let gap = 5.0;
         let cell_w = ((avail_w - 3.0 * gap) / 4.0).clamp(38.0, 74.0);
         let w = (cell_w * scale.min(1.15)).min(cell_w);
-        let h = (28.0 * scale.min(1.2)).clamp(24.0, 34.0);
+        let h = (30.0 * scale.min(1.2)).clamp(24.0, 36.0);
         let cx = start_x + (col as f32) * (cell_w + gap) + cell_w * 0.5;
-        let cy = canvas.top() + 20.0 + (row as f32) * 34.0;
+        let cy = canvas.top() + 20.0 + (row as f32) * 35.0;
         return Some(Rect::from_center_size(pos2(cx, cy), vec2(w, h)));
     }
 
@@ -232,7 +240,7 @@ fn portrait_builtin_rect(btn: &MobileControlButton, canvas: Rect) -> Option<Rect
     if let Some(slot) = hotbar_slot {
         let margin_x = 8.0;
         let avail_w = (canvas.width() - margin_x * 2.0).max(200.0);
-        let gap = 3.0;
+        let gap = 2.0;
         let slot_w = ((avail_w - 9.0 * gap) / 10.0).clamp(22.0, 38.0);
         let w = (slot_w * scale.min(1.05)).min(slot_w);
         let h = (32.0 * scale.min(1.15)).clamp(24.0, 36.0);
@@ -242,11 +250,22 @@ fn portrait_builtin_rect(btn: &MobileControlButton, canvas: Rect) -> Option<Rect
     }
 
     let hotbar_top = canvas.bottom() - 52.0;
-    let dpad_sz = (136.0 * scale).clamp(96.0, (canvas.width() * 0.38).max(96.0));
-    match btn.id.as_str() {
+    let dpad_sz = (134.0 * scale).clamp(96.0, (canvas.width() * 0.36).max(96.0));
+    let swap_pair =
+        layout.is_some_and(|l| l.swap_jump_sneak && l.buttons.iter().any(|b| b.id == "sneak"));
+    let effective_id = if swap_pair {
+        match btn.id.as_str() {
+            "jump" => "sneak",
+            "sneak" => "jump",
+            other => other,
+        }
+    } else {
+        btn.id.as_str()
+    };
+    match effective_id {
         "bedrock_dpad" => Some(Rect::from_center_size(
             pos2(
-                canvas.left() + dpad_sz * 0.5 + 12.0,
+                canvas.left() + dpad_sz * 0.5 + 10.0,
                 hotbar_top - dpad_sz * 0.5 - 14.0,
             ),
             vec2(dpad_sz, dpad_sz),
@@ -255,18 +274,18 @@ fn portrait_builtin_rect(btn: &MobileControlButton, canvas: Rect) -> Option<Rect
             let sz = (44.0 * scale).clamp(34.0, 56.0);
             Some(Rect::from_center_size(
                 pos2(
-                    canvas.left() + 14.0 + sz * 0.5,
-                    hotbar_top - dpad_sz - sz * 0.5 - 26.0,
+                    canvas.left() + 12.0 + sz * 0.5,
+                    hotbar_top - dpad_sz - sz * 0.5 - 24.0,
                 ),
                 vec2(sz, sz),
             ))
         }
         "drop" => {
-            let sz = (44.0 * scale).clamp(34.0, 56.0);
+            let sz = (42.0 * scale).clamp(34.0, 54.0);
             Some(Rect::from_center_size(
                 pos2(
-                    canvas.left() + 14.0 + sz * 1.5 + 10.0,
-                    hotbar_top - dpad_sz - sz * 0.5 - 26.0,
+                    canvas.left() + 12.0 + sz * 1.5 + 12.0,
+                    hotbar_top - dpad_sz - sz * 0.5 - 24.0,
                 ),
                 vec2(sz, sz),
             ))
@@ -275,18 +294,28 @@ fn portrait_builtin_rect(btn: &MobileControlButton, canvas: Rect) -> Option<Rect
             let sz = (58.0 * scale).clamp(42.0, 72.0);
             Some(Rect::from_center_size(
                 pos2(
-                    canvas.right() - sz * 0.5 - 14.0,
-                    hotbar_top - sz * 0.5 - 18.0,
+                    canvas.right() - sz * 0.5 - 12.0,
+                    hotbar_top - sz * 0.5 - 14.0,
+                ),
+                vec2(sz, sz),
+            ))
+        }
+        "sneak" => {
+            let sz = (48.0 * scale).clamp(38.0, 62.0);
+            Some(Rect::from_center_size(
+                pos2(
+                    canvas.right() - sz * 0.5 - 16.0,
+                    hotbar_top - sz * 0.5 - 88.0,
                 ),
                 vec2(sz, sz),
             ))
         }
         "attack" => {
-            let sz = (56.0 * scale).clamp(40.0, 70.0);
+            let sz = (54.0 * scale).clamp(40.0, 68.0);
             Some(Rect::from_center_size(
                 pos2(
-                    canvas.right() - sz * 1.5 - 28.0,
-                    hotbar_top - sz * 0.5 - 42.0,
+                    canvas.right() - sz * 0.5 - 86.0,
+                    hotbar_top - sz * 0.5 - 20.0,
                 ),
                 vec2(sz, sz),
             ))
@@ -295,18 +324,18 @@ fn portrait_builtin_rect(btn: &MobileControlButton, canvas: Rect) -> Option<Rect
             let sz = (54.0 * scale).clamp(40.0, 68.0);
             Some(Rect::from_center_size(
                 pos2(
-                    canvas.right() - sz * 0.5 - 14.0,
-                    hotbar_top - sz * 1.5 - 38.0,
+                    canvas.right() - sz * 0.5 - 86.0,
+                    hotbar_top - sz * 0.5 - 90.0,
                 ),
                 vec2(sz, sz),
             ))
         }
         "offhand" => {
-            let sz = (44.0 * scale).clamp(34.0, 56.0);
+            let sz = (42.0 * scale).clamp(34.0, 54.0);
             Some(Rect::from_center_size(
                 pos2(
-                    canvas.right() - sz * 1.5 - 38.0,
-                    hotbar_top - sz * 2.5 - 52.0,
+                    canvas.right() - sz * 0.5 - 92.0,
+                    hotbar_top - sz * 0.5 - 158.0,
                 ),
                 vec2(sz, sz),
             ))
@@ -315,11 +344,20 @@ fn portrait_builtin_rect(btn: &MobileControlButton, canvas: Rect) -> Option<Rect
     }
 }
 
-pub(crate) fn button_rect_on_canvas(btn: &MobileControlButton, canvas: Rect) -> Rect {
-    if let Some(rect) = portrait_builtin_rect(btn, canvas) {
+fn button_rect_for_layout(
+    btn: &MobileControlButton,
+    layout: Option<&MobileControlLayout>,
+    canvas: Rect,
+) -> Rect {
+    if let Some(rect) = portrait_builtin_rect(btn, layout, canvas) {
         return clamp_rect_inside_canvas(rect, canvas);
     }
     button_rect_raw_on_canvas(btn, canvas)
+}
+
+#[cfg(test)]
+pub(crate) fn button_rect_on_canvas(btn: &MobileControlButton, canvas: Rect) -> Rect {
+    button_rect_for_layout(btn, None, canvas)
 }
 
 fn button_rect_raw_on_canvas(btn: &MobileControlButton, canvas: Rect) -> Rect {
@@ -353,15 +391,15 @@ fn clamp_rect_inside_canvas(rect: Rect, canvas: Rect) -> Rect {
 
 fn hit_test_control(
     pos: Pos2,
-    buttons: &[MobileControlButton],
+    layout: &MobileControlLayout,
     canvas: Rect,
     in_gui: bool,
 ) -> Option<usize> {
-    for (idx, btn) in buttons.iter().enumerate().rev() {
+    for (idx, btn) in layout.buttons.iter().enumerate().rev() {
         if !btn.is_visible_for_mode(in_gui) {
             continue;
         }
-        let rect = button_rect_on_canvas(btn, canvas);
+        let rect = button_rect_for_layout(btn, Some(layout), canvas);
         match btn.shape {
             ControlShape::Round | ControlShape::Joystick => {
                 let radius = rect.width().min(rect.height()) * 0.54;
@@ -805,7 +843,7 @@ fn process_live_touch_and_controls(
                 }
                 if controls_visible {
                     if let Some(hit_idx) =
-                        hit_test_control(pos, &app.mobile_controls.buttons, canvas, in_gui)
+                        hit_test_control(pos, &app.mobile_controls, canvas, in_gui)
                     {
                         let started_in_dpad_center = app
                             .mobile_controls
@@ -813,7 +851,10 @@ fn process_live_touch_and_controls(
                             .get(hit_idx)
                             .filter(|b| b.shape == ControlShape::Dpad)
                             .is_some_and(|b| {
-                                dpad_cell_clamped(pos, button_rect_on_canvas(b, canvas)) == (1, 1)
+                                dpad_cell_clamped(
+                                    pos,
+                                    button_rect_for_layout(b, Some(&app.mobile_controls), canvas),
+                                ) == (1, 1)
                             });
                         app.mobile_game.active_touches.insert(
                             tid,
@@ -876,12 +917,9 @@ fn process_live_touch_and_controls(
                                     matches!(b.shape, ControlShape::Dpad | ControlShape::Joystick)
                                 });
                             if !is_movement_pad {
-                                if let Some(new_idx) = hit_test_control(
-                                    pos,
-                                    &app.mobile_controls.buttons,
-                                    canvas,
-                                    in_gui,
-                                ) {
+                                if let Some(new_idx) =
+                                    hit_test_control(pos, &app.mobile_controls, canvas, in_gui)
+                                {
                                     *button_idx = new_idx;
                                 }
                             }
@@ -1080,12 +1118,13 @@ fn process_live_touch_and_controls(
     let mut scroll_delta_y = 0.0_f64;
     app.mobile_game.joystick_knob_offset = (0.0, 0.0);
 
+    let dpad_swaps = dpad_swaps_jump_and_sneak(&app.mobile_controls);
     if controls_visible {
         for (idx, btn) in app.mobile_controls.buttons.iter().enumerate() {
             if !btn.is_visible_for_mode(in_gui) {
                 continue;
             }
-            let rect = button_rect_on_canvas(btn, canvas);
+            let rect = button_rect_for_layout(btn, Some(&app.mobile_controls), canvas);
             let touches = active_touch_positions_by_btn.get(&idx);
             let is_touched = touches.is_some_and(|v| !v.is_empty());
 
@@ -1113,7 +1152,11 @@ fn process_live_touch_and_controls(
                                 next_keys.insert(GLFW_KEY_A);
                             }
                             (1, 1) => {
-                                crouch_touched_now = true;
+                                if dpad_swaps {
+                                    next_keys.insert(GLFW_KEY_SPACE);
+                                } else {
+                                    crouch_touched_now = true;
+                                }
                             }
                             (1, 2) => {
                                 next_keys.insert(GLFW_KEY_D);
@@ -1132,6 +1175,14 @@ fn process_live_touch_and_controls(
                             _ => {}
                         }
                     }
+                }
+                continue;
+            }
+
+            if btn.id == "jump" && dpad_swaps {
+                if is_touched {
+                    crouch_touched_now = true;
+                    currently_touched_action_ids.insert(btn.id.clone());
                 }
                 continue;
             }
@@ -1379,12 +1430,12 @@ fn process_live_touch_and_controls(
     app.mobile_game.prev_held_mouse = next_mouse;
 
     if controls_visible {
-        let primary_accent = accent_palette(app.settings.accent_preset).0;
+        let use_icons = app.mobile_controls.bedrock_icon_style;
         for btn in &app.mobile_controls.buttons {
             if !btn.is_visible_for_mode(in_gui) {
                 continue;
             }
-            let rect = button_rect_on_canvas(btn, canvas);
+            let rect = button_rect_for_layout(btn, Some(&app.mobile_controls), canvas);
             if btn.shape == ControlShape::Dpad {
                 paint_bedrock_dpad(
                     ui,
@@ -1392,7 +1443,7 @@ fn process_live_touch_and_controls(
                     btn.opacity,
                     &active_dpad_cells,
                     app.mobile_game.crouch_toggled,
-                    primary_accent,
+                    dpad_swaps,
                     false,
                 );
             } else if btn.shape == ControlShape::Joystick {
@@ -1401,12 +1452,12 @@ fn process_live_touch_and_controls(
                     rect,
                     btn.opacity,
                     app.mobile_game.joystick_knob_offset,
-                    primary_accent,
                     false,
                 );
             } else {
-                let is_active = currently_touched_action_ids.contains(&btn.id)
-                    || app.mobile_game.toggled_button_ids.contains(&btn.id)
+                let is_pressed = currently_touched_action_ids.contains(&btn.id);
+                let is_toggled = app.mobile_game.toggled_button_ids.contains(&btn.id)
+                    || (btn.id == "jump" && dpad_swaps && app.mobile_game.crouch_toggled)
                     || (matches!(btn.binding, ControlBinding::ToggleVirtualMouse)
                         && app.mobile_game.virtual_mouse_forced)
                     || (matches!(btn.binding, ControlBinding::ToggleKeyboard)
@@ -1415,9 +1466,41 @@ fn process_live_touch_and_controls(
                         btn.binding,
                         ControlBinding::OpenChat | ControlBinding::OpenIme
                     ) && app.mobile_game.chat_bar_open);
-                paint_bedrock_button(ui, btn, rect, is_active, false, primary_accent);
+                paint_bedrock_button(
+                    ui, btn, rect, is_pressed, is_toggled, false, use_icons, dpad_swaps,
+                );
             }
         }
+    }
+}
+
+fn bedrock_egui_palette(
+    opacity: f32,
+    pressed: bool,
+    toggled: bool,
+) -> (Color32, Color32, Color32, Color32) {
+    let alpha = (opacity.clamp(0.15, 1.0) * 255.0) as u8;
+    if pressed {
+        (
+            Color32::from_rgba_unmultiplied(228, 234, 242, alpha.max(215)),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 248),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 120),
+            Color32::from_rgba_unmultiplied(24, 28, 34, 248),
+        )
+    } else if toggled {
+        (
+            Color32::from_rgba_unmultiplied(236, 226, 194, alpha.max(205)),
+            Color32::from_rgba_unmultiplied(253, 224, 71, 246),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 100),
+            Color32::from_rgba_unmultiplied(28, 24, 16, 248),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(40, 44, 52, (alpha as f32 * 0.66) as u8),
+            Color32::from_rgba_unmultiplied(224, 230, 238, (alpha as f32 * 0.84) as u8),
+            Color32::from_rgba_unmultiplied(255, 255, 255, (alpha as f32 * 0.28) as u8),
+            Color32::from_rgba_unmultiplied(244, 247, 250, 242),
+        )
     }
 }
 
@@ -1426,43 +1509,73 @@ fn paint_virtual_joystick(
     rect: Rect,
     opacity: f32,
     knob_norm: (f32, f32),
-    accent: Color32,
     selected_in_editor: bool,
 ) {
     let painter = ui.painter();
-    let alpha = (opacity.clamp(0.15, 1.0) * 185.0) as u8;
+    let alpha = (opacity.clamp(0.15, 1.0) * 255.0) as u8;
     let center = rect.center();
     let outer_r = (rect.width().min(rect.height()) * 0.48).max(20.0);
-    let inner_r = (outer_r * 0.36).max(10.0);
+    let inner_r = (outer_r * 0.34).max(10.0);
     let active = knob_norm.0.abs() > 0.05 || knob_norm.1.abs() > 0.05;
+    let sprint_zone = knob_norm.1 <= -0.84 && knob_norm.0.abs() <= 0.45;
 
+    let outer_stroke = if selected_in_editor {
+        Stroke::new(2.2, ACCENT_AMBER)
+    } else if sprint_zone {
+        Stroke::new(1.8, Color32::from_rgba_unmultiplied(253, 224, 71, 240))
+    } else {
+        Stroke::new(
+            1.5,
+            Color32::from_rgba_unmultiplied(226, 232, 240, (alpha as f32 * 0.78) as u8),
+        )
+    };
     painter.circle(
         center,
         outer_r,
-        Color32::from_rgba_unmultiplied(18, 25, 38, alpha),
+        Color32::from_rgba_unmultiplied(36, 40, 46, (alpha as f32 * 0.44) as u8),
+        outer_stroke,
+    );
+    painter.circle_stroke(
+        center,
+        (outer_r - 2.4).max(4.0),
         Stroke::new(
-            if selected_in_editor { 2.2 } else { 1.4 },
-            if selected_in_editor {
-                ACCENT_AMBER
-            } else {
-                Color32::from_rgba_unmultiplied(190, 210, 235, alpha.saturating_add(35))
-            },
+            0.9,
+            Color32::from_rgba_unmultiplied(255, 255, 255, (alpha as f32 * 0.22) as u8),
         ),
     );
+    let tick_r = outer_r * 0.78;
+    let tick_col = Color32::from_rgba_unmultiplied(238, 242, 247, (alpha as f32 * 0.65) as u8);
+    for (dx, dy) in [(0.0_f32, -1.0_f32), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)] {
+        let dir = vec2(dx, dy);
+        let perp = vec2(-dy, dx);
+        let c = center + dir * tick_r;
+        let rad = outer_r * 0.09;
+        let col = if dy < -0.5 && sprint_zone {
+            Color32::from_rgba_unmultiplied(253, 224, 71, 245)
+        } else {
+            tick_col
+        };
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                c + dir * rad,
+                c - dir * (rad * 0.65) + perp * (rad * 0.82),
+                c - dir * (rad * 0.65) - perp * (rad * 0.82),
+            ],
+            col,
+            Stroke::NONE,
+        ));
+    }
+
     let knob_center = pos2(
-        center.x + knob_norm.0.clamp(-1.0, 1.0) * (outer_r - inner_r),
-        center.y + knob_norm.1.clamp(-1.0, 1.0) * (outer_r - inner_r),
+        center.x + knob_norm.0.clamp(-1.0, 1.0) * (outer_r - inner_r * 0.65),
+        center.y + knob_norm.1.clamp(-1.0, 1.0) * (outer_r - inner_r * 0.65),
     );
-    let knob_fill = if active {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 225)
-    } else {
-        Color32::from_rgba_unmultiplied(220, 234, 248, alpha.saturating_add(25))
-    };
-    painter.circle(
+    let (k_fill, k_stroke, _, _) = bedrock_egui_palette(opacity.max(0.84), active, sprint_zone);
+    painter.circle(knob_center, inner_r, k_fill, Stroke::new(1.6, k_stroke));
+    painter.circle_stroke(
         knob_center,
-        inner_r,
-        knob_fill,
-        Stroke::new(1.6, Color32::WHITE),
+        inner_r * 0.62,
+        Stroke::new(0.9, Color32::from_rgba_unmultiplied(255, 255, 255, 90)),
     );
 }
 
@@ -1472,20 +1585,25 @@ fn paint_bedrock_dpad(
     opacity: f32,
     active_cells: &HashSet<(usize, usize)>,
     crouch_toggled: bool,
-    accent: Color32,
+    dpad_swaps: bool,
     selected_in_editor: bool,
 ) {
     let painter = ui.painter();
-    let alpha = (opacity.clamp(0.15, 1.0) * 185.0) as u8;
     let cell_w = rect.width() / 3.0;
     let cell_h = rect.height() / 3.0;
-    let gap = 2.0;
+    let gap = 1.6;
+    let moving_forward = active_cells.contains(&(0, 1))
+        || active_cells.contains(&(0, 0))
+        || active_cells.contains(&(0, 2));
 
     for r in 0..3 {
         for c in 0..3 {
-            let is_diag = (r == 0 || r == 2) && (c == 0 || c == 2);
-            let is_active = active_cells.contains(&(r, c)) || (r == 1 && c == 1 && crouch_toggled);
-            if is_diag && !is_active && !selected_in_editor {
+            let is_upper_diag = r == 0 && (c == 0 || c == 2);
+            let is_lower_diag = r == 2 && (c == 0 || c == 2);
+            if is_lower_diag {
+                continue;
+            }
+            if is_upper_diag && !moving_forward && !selected_in_editor {
                 continue;
             }
             let cell_rect = Rect::from_min_size(
@@ -1497,42 +1615,53 @@ fn paint_bedrock_dpad(
             )
             .shrink(gap);
 
-            let fill = if is_active {
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 215)
-            } else if is_diag {
-                Color32::from_rgba_unmultiplied(20, 28, 44, alpha / 2)
+            let is_center = r == 1 && c == 1;
+            let pressed = active_cells.contains(&(r, c));
+            let toggled = is_center && !dpad_swaps && crouch_toggled;
+            let eff_opacity = if is_upper_diag && !pressed {
+                opacity * 0.60
             } else {
-                Color32::from_rgba_unmultiplied(18, 25, 38, alpha)
+                opacity
             };
-            let border = if is_active {
-                Stroke::new(1.8, Color32::WHITE)
-            } else {
-                Stroke::new(
-                    1.2,
-                    Color32::from_rgba_unmultiplied(190, 210, 235, alpha.saturating_add(30)),
-                )
-            };
+            let (fill, border_col, bevel_col, glyph_col) =
+                bedrock_egui_palette(eff_opacity, pressed, toggled);
 
             painter.rect(
                 cell_rect,
-                CornerRadius::same(8),
+                CornerRadius::same(3),
                 fill,
-                border,
+                Stroke::new(1.3, border_col),
                 StrokeKind::Inside,
             );
-            let fg = if is_active {
-                Color32::from_rgb(8, 16, 14)
+            painter.rect_stroke(
+                cell_rect.shrink(1.6),
+                CornerRadius::same(2),
+                Stroke::new(0.85, bevel_col),
+                StrokeKind::Inside,
+            );
+            if is_center {
+                let icon = if dpad_swaps {
+                    ControlIcon::Jump
+                } else {
+                    ControlIcon::Sneak
+                };
+                paint_bedrock_icon_egui(
+                    painter,
+                    icon,
+                    cell_rect.center(),
+                    cell_w.min(cell_h) * 0.68,
+                    glyph_col,
+                );
             } else {
-                Color32::WHITE
-            };
-            paint_dpad_cell_symbol(painter, cell_rect, r, c, fg);
+                paint_dpad_cell_symbol(painter, cell_rect, r, c, glyph_col);
+            }
         }
     }
 
     if selected_in_editor {
         painter.rect_stroke(
             rect.expand(2.0),
-            CornerRadius::same(10),
+            CornerRadius::same(6),
             Stroke::new(2.2, ACCENT_AMBER),
             StrokeKind::Outside,
         );
@@ -1547,18 +1676,14 @@ fn paint_dpad_cell_symbol(
     color: Color32,
 ) {
     let center = cell.center();
-    let rad = (cell.width().min(cell.height()) * 0.23).clamp(4.0, 11.0);
-    if row == 1 && col == 1 {
-        painter.circle_filled(center, rad * 0.72, color);
-        return;
-    }
+    let rad = (cell.width().min(cell.height()) * 0.22).clamp(4.0, 11.0);
     let dx = (col as f32) - 1.0;
     let dy = (row as f32) - 1.0;
     let dir = vec2(dx, dy).normalized();
     let perp = vec2(-dir.y, dir.x);
     let tip = center + dir * rad;
-    let base_l = center - dir * (rad * 0.68) + perp * (rad * 0.78);
-    let base_r = center - dir * (rad * 0.68) - perp * (rad * 0.78);
+    let base_l = center - dir * (rad * 0.65) + perp * (rad * 0.82);
+    let base_r = center - dir * (rad * 0.65) - perp * (rad * 0.82);
     painter.add(egui::Shape::convex_polygon(
         vec![tip, base_l, base_r],
         color,
@@ -1566,68 +1691,396 @@ fn paint_dpad_cell_symbol(
     ));
 }
 
+fn paint_bedrock_icon_egui(
+    painter: &egui::Painter,
+    icon: ControlIcon,
+    center: Pos2,
+    size: f32,
+    color: Color32,
+) {
+    let r = size * 0.5;
+    let sw = (size * 0.095).clamp(1.6, 3.2);
+    let st = Stroke::new(sw, color);
+    match icon {
+        ControlIcon::Jump => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pos2(center.x, center.y - r * 0.82),
+                    pos2(center.x - r * 0.66, center.y - r * 0.04),
+                    pos2(center.x + r * 0.66, center.y - r * 0.04),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+            painter.rect_filled(
+                Rect::from_center_size(
+                    pos2(center.x, center.y + r * 0.24),
+                    vec2(r * 0.44, r * 0.56),
+                ),
+                CornerRadius::same(1),
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_center_size(
+                    pos2(center.x, center.y + r * 0.72),
+                    vec2(r * 1.24, sw * 1.15),
+                ),
+                CornerRadius::same(1),
+                color,
+            );
+        }
+        ControlIcon::Sneak => {
+            let d = r * 0.72;
+            let p_top = pos2(center.x, center.y - d);
+            let p_right = pos2(center.x + d, center.y);
+            let p_bot = pos2(center.x, center.y + d);
+            let p_left = pos2(center.x - d, center.y);
+            painter.line_segment([p_top, p_right], st);
+            painter.line_segment([p_right, p_bot], st);
+            painter.line_segment([p_bot, p_left], st);
+            painter.line_segment([p_left, p_top], st);
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pos2(center.x, center.y + r * 0.42),
+                    pos2(center.x - r * 0.34, center.y - r * 0.14),
+                    pos2(center.x + r * 0.34, center.y - r * 0.14),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        ControlIcon::Sprint => {
+            let st_bold = Stroke::new(sw * 1.1, color);
+            for off in [-r * 0.28, r * 0.24] {
+                let x0 = center.x + off - r * 0.24;
+                let x1 = center.x + off + r * 0.26;
+                painter.line_segment([pos2(x0, center.y - r * 0.52), pos2(x1, center.y)], st_bold);
+                painter.line_segment([pos2(x1, center.y), pos2(x0, center.y + r * 0.52)], st_bold);
+            }
+        }
+        ControlIcon::Attack => {
+            painter.line_segment(
+                [
+                    pos2(center.x - r * 0.30, center.y + r * 0.30),
+                    pos2(center.x + r * 0.64, center.y - r * 0.64),
+                ],
+                Stroke::new(sw * 1.65, color),
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pos2(center.x + r * 0.78, center.y - r * 0.78),
+                    pos2(center.x + r * 0.34, center.y - r * 0.68),
+                    pos2(center.x + r * 0.68, center.y - r * 0.34),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+            painter.line_segment(
+                [
+                    pos2(center.x - r * 0.56, center.y + r * 0.04),
+                    pos2(center.x - r * 0.04, center.y + r * 0.56),
+                ],
+                Stroke::new(sw * 1.3, color),
+            );
+            painter.line_segment(
+                [
+                    pos2(center.x - r * 0.32, center.y + r * 0.32),
+                    pos2(center.x - r * 0.68, center.y + r * 0.68),
+                ],
+                Stroke::new(sw * 1.25, color),
+            );
+            painter.circle_filled(
+                pos2(center.x - r * 0.70, center.y + r * 0.70),
+                sw * 0.9,
+                color,
+            );
+        }
+        ControlIcon::UseItem => {
+            let top = pos2(center.x, center.y - r * 0.76);
+            let tr = pos2(center.x + r * 0.68, center.y - r * 0.36);
+            let br = pos2(center.x + r * 0.68, center.y + r * 0.38);
+            let bot = pos2(center.x, center.y + r * 0.78);
+            let bl = pos2(center.x - r * 0.68, center.y + r * 0.38);
+            let tl = pos2(center.x - r * 0.68, center.y - r * 0.36);
+            let mid = pos2(center.x, center.y + r * 0.02);
+            let top_fill =
+                Color32::from_rgba_unmultiplied(255, 255, 255, (color.a() as f32 * 0.28) as u8);
+            painter.add(egui::Shape::convex_polygon(
+                vec![top, tr, mid, tl],
+                top_fill,
+                Stroke::NONE,
+            ));
+            for (a, b) in [
+                (top, tr),
+                (tr, br),
+                (br, bot),
+                (bot, bl),
+                (bl, tl),
+                (tl, top),
+                (tl, mid),
+                (tr, mid),
+                (mid, bot),
+            ] {
+                painter.line_segment([a, b], st);
+            }
+        }
+        ControlIcon::Drop => {
+            painter.line_segment(
+                [
+                    pos2(center.x, center.y - r * 0.70),
+                    pos2(center.x, center.y + r * 0.22),
+                ],
+                Stroke::new(sw * 1.1, color),
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pos2(center.x, center.y + r * 0.44),
+                    pos2(center.x - r * 0.42, center.y - r * 0.04),
+                    pos2(center.x + r * 0.42, center.y - r * 0.04),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+            painter.line_segment(
+                [
+                    pos2(center.x - r * 0.64, center.y + r * 0.36),
+                    pos2(center.x - r * 0.64, center.y + r * 0.70),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    pos2(center.x - r * 0.64, center.y + r * 0.70),
+                    pos2(center.x + r * 0.64, center.y + r * 0.70),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    pos2(center.x + r * 0.64, center.y + r * 0.70),
+                    pos2(center.x + r * 0.64, center.y + r * 0.36),
+                ],
+                st,
+            );
+        }
+        ControlIcon::Offhand => {
+            painter.line_segment(
+                [
+                    pos2(center.x - r * 0.56, center.y - r * 0.28),
+                    pos2(center.x + r * 0.34, center.y - r * 0.28),
+                ],
+                st,
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pos2(center.x + r * 0.66, center.y - r * 0.28),
+                    pos2(center.x + r * 0.20, center.y - r * 0.60),
+                    pos2(center.x + r * 0.20, center.y + r * 0.04),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+            painter.line_segment(
+                [
+                    pos2(center.x + r * 0.56, center.y + r * 0.28),
+                    pos2(center.x - r * 0.34, center.y + r * 0.28),
+                ],
+                st,
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pos2(center.x - r * 0.66, center.y + r * 0.28),
+                    pos2(center.x - r * 0.20, center.y - r * 0.04),
+                    pos2(center.x - r * 0.20, center.y + r * 0.60),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        ControlIcon::Pause => {
+            let bar_w = (r * 0.38).max(2.6);
+            let bar_h = r * 1.32;
+            painter.rect_filled(
+                Rect::from_center_size(pos2(center.x - r * 0.34, center.y), vec2(bar_w, bar_h)),
+                CornerRadius::same(1),
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_center_size(pos2(center.x + r * 0.34, center.y), vec2(bar_w, bar_h)),
+                CornerRadius::same(1),
+                color,
+            );
+        }
+        ControlIcon::Chat => {
+            painter.rect_stroke(
+                Rect::from_center_size(
+                    pos2(center.x, center.y - r * 0.10),
+                    vec2(r * 1.44, r * 1.06),
+                ),
+                CornerRadius::same(2),
+                st,
+                StrokeKind::Inside,
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pos2(center.x - r * 0.48, center.y + r * 0.74),
+                    pos2(center.x - r * 0.44, center.y + r * 0.36),
+                    pos2(center.x - r * 0.04, center.y + r * 0.38),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+            let thin = Stroke::new(sw * 0.85, color);
+            painter.line_segment(
+                [
+                    pos2(center.x - r * 0.42, center.y - r * 0.22),
+                    pos2(center.x + r * 0.42, center.y - r * 0.22),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    pos2(center.x - r * 0.42, center.y + r * 0.06),
+                    pos2(center.x + r * 0.18, center.y + r * 0.06),
+                ],
+                thin,
+            );
+        }
+        ControlIcon::Perspective => {
+            painter.rect_stroke(
+                Rect::from_center_size(
+                    pos2(center.x, center.y + r * 0.08),
+                    vec2(r * 1.48, r * 0.98),
+                ),
+                CornerRadius::same(2),
+                st,
+                StrokeKind::Inside,
+            );
+            painter.rect_filled(
+                Rect::from_center_size(
+                    pos2(center.x, center.y - r * 0.52),
+                    vec2(r * 0.62, r * 0.26),
+                ),
+                CornerRadius::same(1),
+                color,
+            );
+            painter.circle_stroke(pos2(center.x, center.y + r * 0.08), r * 0.28, st);
+        }
+        ControlIcon::Inventory => {
+            let dot_r = (r * 0.22).clamp(2.2, 4.4);
+            let step = r * 0.56;
+            for off in [-step, 0.0, step] {
+                painter.circle_filled(pos2(center.x + off, center.y), dot_r, color);
+            }
+        }
+        ControlIcon::Keyboard => {
+            painter.rect_stroke(
+                Rect::from_center_size(center, vec2(r * 1.56, r * 1.04)),
+                CornerRadius::same(2),
+                Stroke::new(sw * 0.9, color),
+                StrokeKind::Inside,
+            );
+            let dot = (r * 0.11).max(1.2);
+            for ry in [-r * 0.20, r * 0.18] {
+                for rx in [-r * 0.46, -r * 0.16, r * 0.16, r * 0.46] {
+                    painter.circle_filled(pos2(center.x + rx, center.y + ry), dot, color);
+                }
+            }
+        }
+        ControlIcon::Ime => {
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                "VN",
+                FontId::proportional((size * 0.52).clamp(9.0, 13.0)),
+                color,
+            );
+        }
+        ControlIcon::Mouse => {
+            painter.rect_stroke(
+                Rect::from_center_size(center, vec2(r * 0.96, r * 1.44)),
+                CornerRadius::same((r * 0.46).round() as u8),
+                st,
+                StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [
+                    pos2(center.x, center.y - r * 0.46),
+                    pos2(center.x, center.y - r * 0.06),
+                ],
+                st,
+            );
+        }
+        ControlIcon::Auto | ControlIcon::TextOnly => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_bedrock_button(
     ui: &mut egui::Ui,
     btn: &MobileControlButton,
     rect: Rect,
-    is_active: bool,
+    is_pressed: bool,
+    is_toggled: bool,
     selected_in_editor: bool,
-    accent: Color32,
+    use_icons: bool,
+    dpad_swaps: bool,
 ) {
     let painter = ui.painter();
-    let alpha = (btn.opacity.clamp(0.15, 1.0) * 195.0) as u8;
-    let tint_border = match btn.id.as_str() {
-        "attack" => Color32::from_rgba_unmultiplied(248, 113, 113, alpha.saturating_add(40)),
-        "use_item" => Color32::from_rgba_unmultiplied(56, 189, 248, alpha.saturating_add(40)),
-        "jump" => Color32::from_rgba_unmultiplied(52, 211, 153, alpha.saturating_add(40)),
-        "virtual_kb" | "system_ime" => {
-            Color32::from_rgba_unmultiplied(125, 211, 252, alpha.saturating_add(40))
-        }
-        _ => Color32::from_rgba_unmultiplied(185, 205, 230, alpha.saturating_add(35)),
-    };
-    let fill = if is_active {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 224)
-    } else {
-        Color32::from_rgba_unmultiplied(15, 22, 36, alpha)
-    };
+    let (fill, border_col, bevel_col, glyph_col) =
+        bedrock_egui_palette(btn.opacity, is_pressed, is_toggled);
     let stroke = if selected_in_editor {
         Stroke::new(2.2, ACCENT_AMBER)
-    } else if is_active {
-        Stroke::new(1.8, Color32::WHITE)
     } else {
-        Stroke::new(1.3, tint_border)
+        Stroke::new(1.4, border_col)
     };
+    let is_hotbar = btn.id.starts_with("hotbar_") || btn.id == "inventory";
 
     match btn.shape {
         ControlShape::Round | ControlShape::Joystick => {
             let radius = rect.width().min(rect.height()) * 0.5;
             painter.circle(rect.center(), radius, fill, stroke);
+            painter.circle_stroke(
+                rect.center(),
+                (radius - 2.0).max(2.0),
+                Stroke::new(0.85, bevel_col),
+            );
         }
         ControlShape::Rect | ControlShape::Dpad => {
-            painter.rect(
-                rect,
-                CornerRadius::same(7),
-                fill,
-                stroke,
+            let cr = CornerRadius::same(if is_hotbar { 3 } else { 4 });
+            painter.rect(rect, cr, fill, stroke, StrokeKind::Inside);
+            painter.rect_stroke(
+                rect.shrink(1.5),
+                CornerRadius::same(2),
+                Stroke::new(0.8, bevel_col),
                 StrokeKind::Inside,
             );
         }
     }
 
-    let char_count = btn.label.chars().count().max(1) as f32;
-    let max_by_w = (rect.width() * 0.78) / (char_count * 0.56).max(1.0);
-    let font_sz = (rect.height() * 0.40).min(max_by_w).clamp(9.0, 14.5);
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        &btn.label,
-        FontId::proportional(font_sz),
-        if is_active {
-            Color32::from_rgb(8, 16, 14)
-        } else {
-            Color32::WHITE
-        },
-    );
+    let resolved_icon = if btn.id == "jump" && dpad_swaps {
+        ControlIcon::Sneak
+    } else {
+        btn.icon.resolve(&btn.id, btn.binding)
+    };
+    if use_icons && resolved_icon != ControlIcon::TextOnly {
+        let icon_sz = match btn.shape {
+            ControlShape::Round | ControlShape::Joystick => rect.width().min(rect.height()) * 0.56,
+            ControlShape::Rect | ControlShape::Dpad => rect.width().min(rect.height()) * 0.68,
+        };
+        paint_bedrock_icon_egui(painter, resolved_icon, rect.center(), icon_sz, glyph_col);
+    } else {
+        let char_count = btn.label.chars().count().max(1) as f32;
+        let max_by_w = (rect.width() * 0.78) / (char_count * 0.56).max(1.0);
+        let font_sz = (rect.height() * 0.40).min(max_by_w).clamp(9.0, 14.5);
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            &btn.label,
+            FontId::proportional(font_sz),
+            glyph_col,
+        );
+    }
 }
 
 fn paint_virtual_mouse_cursor(ui: &mut egui::Ui, canvas: Rect, cursor_norm: (f32, f32)) {
@@ -1793,9 +2246,10 @@ fn render_edit_mode_canvas(app: &mut LauncherAppState, ui: &mut egui::Ui, canvas
         );
     }
 
-    let primary_accent = accent_palette(app.settings.accent_preset).0;
     let empty_cells = HashSet::new();
     let num_buttons = app.mobile_controls.buttons.len();
+    let use_icons = app.mobile_controls.bedrock_icon_style;
+    let dpad_swaps = dpad_swaps_jump_and_sneak(&app.mobile_controls);
 
     for idx in 0..num_buttons {
         let rect = button_rect_raw_on_canvas(&app.mobile_controls.buttons[idx], canvas);
@@ -1825,20 +2279,22 @@ fn render_edit_mode_canvas(app: &mut LauncherAppState, ui: &mut egui::Ui, canvas
                 btn.opacity,
                 &empty_cells,
                 false,
-                primary_accent,
+                dpad_swaps,
                 is_selected,
             );
         } else if btn.shape == ControlShape::Joystick {
-            paint_virtual_joystick(
-                ui,
-                updated_rect,
-                btn.opacity,
-                (0.0, 0.0),
-                primary_accent,
-                is_selected,
-            );
+            paint_virtual_joystick(ui, updated_rect, btn.opacity, (0.0, 0.0), is_selected);
         } else {
-            paint_bedrock_button(ui, btn, updated_rect, false, is_selected, primary_accent);
+            paint_bedrock_button(
+                ui,
+                btn,
+                updated_rect,
+                false,
+                false,
+                is_selected,
+                use_icons,
+                dpad_swaps,
+            );
         }
     }
 
@@ -1928,6 +2384,7 @@ fn render_edit_mode_canvas(app: &mut LauncherAppState, ui: &mut egui::Ui, canvas
                                         toggle_mode: false,
                                         visibility: ControlVisibility::Always,
                                         shape: ControlShape::Round,
+                                        icon: ControlIcon::Auto,
                                         binding: thk_core::mobile_controls::ControlBinding::Key {
                                             primary: thk_core::mobile_controls::GLFW_KEY_F3,
                                             secondary: 0,
@@ -1938,16 +2395,43 @@ fn render_edit_mode_canvas(app: &mut LauncherAppState, ui: &mut egui::Ui, canvas
                                         Some(app.mobile_controls.buttons.len() - 1);
                                 }
 
+                                let is_vi = app.settings.language == thk_core::models::Language::Vi;
+                                for preset in BedrockControlPreset::ALL {
+                                    let active_p = app.mobile_controls.preset == preset;
+                                    if ui.selectable_label(active_p, preset.label(is_vi)).clicked()
+                                    {
+                                        app.click_sfx();
+                                        let sens = app.mobile_controls.mouse_sensitivity;
+                                        let direct_gui = app.mobile_controls.direct_touch_gui;
+                                        let icon_style = app.mobile_controls.bedrock_icon_style;
+                                        let mut next = MobileControlLayout::from_preset(preset);
+                                        next.mouse_sensitivity = sens;
+                                        next.direct_touch_gui = direct_gui;
+                                        next.bedrock_icon_style = icon_style;
+                                        app.mobile_controls = next;
+                                        app.mobile_game.selected_btn_idx = Some(0);
+                                        let _ = app.mobile_controls.save(&app.paths.root);
+                                        app.notify_mobile_controls_reloaded();
+                                    }
+                                }
+
                                 if ui
-                                    .button(app.i18n.tr("Mặc định", "Reset Default"))
+                                    .selectable_label(
+                                        app.mobile_controls.swap_jump_sneak,
+                                        app.i18n.tr("Đổi Nhảy/Ngồi", "Swap Jump/Sneak"),
+                                    )
                                     .clicked()
                                 {
                                     app.click_sfx();
-                                    app.mobile_controls = MobileControlLayout::bedrock_default();
-                                    app.mobile_game.selected_btn_idx = Some(0);
+                                    app.mobile_controls.toggle_swap_jump_sneak();
                                     let _ = app.mobile_controls.save(&app.paths.root);
                                     app.notify_mobile_controls_reloaded();
                                 }
+
+                                ui.checkbox(
+                                    &mut app.mobile_controls.bedrock_icon_style,
+                                    app.i18n.tr("Icon Bedrock", "Bedrock Icons"),
+                                );
 
                                 ui.checkbox(
                                     &mut app.mobile_controls.direct_touch_gui,
@@ -2039,6 +2523,16 @@ fn render_edit_mode_canvas(app: &mut LauncherAppState, ui: &mut egui::Ui, canvas
                                             &mut btn.shape,
                                             ControlShape::Rect,
                                             app.i18n.tr("Vuông", "Rect"),
+                                        );
+                                        ui.selectable_value(
+                                            &mut btn.icon,
+                                            ControlIcon::Auto,
+                                            app.i18n.tr("Biểu tượng", "Icon"),
+                                        );
+                                        ui.selectable_value(
+                                            &mut btn.icon,
+                                            ControlIcon::TextOnly,
+                                            app.i18n.tr("Chữ", "Text"),
                                         );
                                         ui.checkbox(
                                             &mut btn.toggle_mode,
@@ -2751,7 +3245,7 @@ pub(crate) fn floating_menu_hit_rect(state: &MobileGameUiState, screen: Rect) ->
     );
     if state.floating_menu_expanded {
         let card_outer_w = 224.0_f32.min((screen.width() - 8.0).max(112.0));
-        let full_h = 348.0_f32.min((screen.height() - 8.0).max(112.0));
+        let full_h = 388.0_f32.min((screen.height() - 8.0).max(112.0));
         let draw_x = orb_pos.x.clamp(
             screen.left() + 4.0,
             (screen.right() - card_outer_w - 4.0).max(screen.left() + 4.0),
@@ -2782,7 +3276,7 @@ pub fn render_mobile_floating_menu(app: &mut LauncherAppState, ctx: &egui::Conte
 
     let card_outer_w = 224.0_f32.min((screen.width() - 8.0).max(112.0));
     let popup_w = (card_outer_w - 20.0).max(92.0);
-    let full_h = 348.0_f32.min((screen.height() - 8.0).max(112.0));
+    let full_h = 388.0_f32.min((screen.height() - 8.0).max(112.0));
     let draw_pos = if app.mobile_game.floating_menu_expanded {
         pos2(
             current_pos.x.clamp(
@@ -2953,6 +3447,45 @@ pub fn render_mobile_floating_menu(app: &mut LauncherAppState, ctx: &egui::Conte
                                             app.click_sfx();
                                             app.mobile_game.controls_hidden =
                                                 !app.mobile_game.controls_hidden;
+                                        }
+
+                                        let is_vi =
+                                            app.settings.language == thk_core::models::Language::Vi;
+                                        let preset_lbl = format!(
+                                            "{}: {}",
+                                            app.i18n.tr("Kiểu phím", "Controls"),
+                                            app.mobile_controls.preset.label(is_vi)
+                                        );
+                                        if ui
+                                            .add_sized(
+                                                [ui.available_width(), 26.0],
+                                                egui::Button::new(preset_lbl),
+                                            )
+                                            .clicked()
+                                        {
+                                            app.click_sfx();
+                                            let next_preset = match app.mobile_controls.preset {
+                                                BedrockControlPreset::JoystickAim => {
+                                                    BedrockControlPreset::DpadAction
+                                                }
+                                                BedrockControlPreset::DpadAction => {
+                                                    BedrockControlPreset::ClassicTouch
+                                                }
+                                                BedrockControlPreset::ClassicTouch => {
+                                                    BedrockControlPreset::JoystickAim
+                                                }
+                                            };
+                                            let sens = app.mobile_controls.mouse_sensitivity;
+                                            let direct_gui = app.mobile_controls.direct_touch_gui;
+                                            let icon_style = app.mobile_controls.bedrock_icon_style;
+                                            let mut next =
+                                                MobileControlLayout::from_preset(next_preset);
+                                            next.mouse_sensitivity = sens;
+                                            next.direct_touch_gui = direct_gui;
+                                            next.bedrock_icon_style = icon_style;
+                                            app.mobile_controls = next;
+                                            let _ = app.mobile_controls.save(&app.paths.root);
+                                            app.notify_mobile_controls_reloaded();
                                         }
 
                                         let mouse_lbl = if app.mobile_game.virtual_mouse_forced {
@@ -3202,34 +3735,46 @@ mod tests {
 
     #[test]
     fn default_controls_have_zero_pairwise_overlap_in_portrait_and_landscape() {
-        let layout = MobileControlLayout::bedrock_default();
-        for (name, canvas) in [
-            (
-                "portrait_phone",
-                Rect::from_min_size(pos2(0.0, 0.0), vec2(412.0, 850.0)),
-            ),
-            (
-                "landscape_phone",
-                Rect::from_min_size(pos2(0.0, 0.0), vec2(850.0, 412.0)),
-            ),
-        ] {
-            let rects: Vec<(&str, Rect)> = layout
-                .buttons
-                .iter()
-                .map(|b| (b.id.as_str(), button_rect_on_canvas(b, canvas)))
-                .collect();
-            for i in 0..rects.len() {
-                let (id_a, ra) = rects[i];
-                assert!(
-                    canvas.contains_rect(ra),
-                    "{name}: button '{id_a}' out of bounds: {ra:?} vs {canvas:?}"
-                );
-                for &(id_b, rb) in &rects[(i + 1)..] {
-                    let inter = ra.intersect(rb);
-                    assert!(
-                        inter.width() <= 0.5 || inter.height() <= 0.5,
-                        "{name}: button '{id_a}' ({ra:?}) overlaps '{id_b}' ({rb:?})"
-                    );
+        for preset in BedrockControlPreset::ALL {
+            for swap in [false, true] {
+                let mut layout = MobileControlLayout::from_preset(preset);
+                if swap {
+                    layout.toggle_swap_jump_sneak();
+                }
+                for (name, canvas) in [
+                    (
+                        "portrait_phone",
+                        Rect::from_min_size(pos2(0.0, 0.0), vec2(412.0, 850.0)),
+                    ),
+                    (
+                        "landscape_phone",
+                        Rect::from_min_size(pos2(0.0, 0.0), vec2(850.0, 412.0)),
+                    ),
+                ] {
+                    let rects: Vec<(&str, Rect)> = layout
+                        .buttons
+                        .iter()
+                        .map(|b| {
+                            (
+                                b.id.as_str(),
+                                button_rect_for_layout(b, Some(&layout), canvas),
+                            )
+                        })
+                        .collect();
+                    for i in 0..rects.len() {
+                        let (id_a, ra) = rects[i];
+                        assert!(
+                            canvas.contains_rect(ra),
+                            "{preset:?} swap={swap} {name}: button '{id_a}' out of bounds: {ra:?} vs {canvas:?}"
+                        );
+                        for &(id_b, rb) in &rects[(i + 1)..] {
+                            let inter = ra.intersect(rb);
+                            assert!(
+                                inter.width() <= 0.5 || inter.height() <= 0.5,
+                                "{preset:?} swap={swap} {name}: button '{id_a}' ({ra:?}) overlaps '{id_b}' ({rb:?})"
+                            );
+                        }
+                    }
                 }
             }
         }

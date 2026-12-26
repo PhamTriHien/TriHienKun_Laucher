@@ -2094,6 +2094,7 @@ fn android_safe_area_insets_and_free_autorotate_keep_edge_buttons_clear() {
             toggle_mode: false,
             visibility: ControlVisibility::Always,
             shape: ControlShape::Round,
+            icon: thk_core::mobile_controls::ControlIcon::Auto,
             binding: ControlBinding::Key {
                 primary: GLFW_KEY_F3,
                 secondary: 0,
@@ -2111,6 +2112,7 @@ fn android_safe_area_insets_and_free_autorotate_keep_edge_buttons_clear() {
             toggle_mode: false,
             visibility: ControlVisibility::Always,
             shape: ControlShape::Round,
+            icon: thk_core::mobile_controls::ControlIcon::Auto,
             binding: ControlBinding::Key {
                 primary: GLFW_KEY_E,
                 secondary: 0,
