@@ -509,7 +509,7 @@ fn render_new_profile_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                         if app.home.new_draft.custom_dir.is_some()
                             && secondary_icon_button(
                                 ui,
-                                VectorIcon::Refresh,
+                                VectorIcon::Reset,
                                 app.i18n.tr("Mặc định", "Reset"),
                             )
                             .clicked()
@@ -575,7 +575,7 @@ fn render_new_server_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         if creating {
-                            if danger_icon_button(ui, VectorIcon::Stop, app.i18n.t("common.cancel"))
+                            if danger_icon_button(ui, VectorIcon::Close, app.i18n.t("common.cancel"))
                                 .clicked()
                             {
                                 ask_cancel_create = true;
@@ -1295,7 +1295,7 @@ fn render_new_server_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                     if app.servers.new_draft.custom_dir.is_some()
                         && secondary_icon_button(
                             ui,
-                            VectorIcon::Refresh,
+                            VectorIcon::Reset,
                             app.i18n.tr("Mặc định", "Reset"),
                         )
                         .clicked()
@@ -1638,7 +1638,7 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                         }
                                         if secondary_icon_button(
                                             ui,
-                                            VectorIcon::Upload,
+                                            VectorIcon::FtpSync,
                                             app.i18n.tr("Đồng bộ Mod FTP", "FTP Mod Sync"),
                                         )
                                         .clicked()
@@ -1654,7 +1654,7 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                             let vtabs = [
                                 (
                                     VirtualPortUiMode::Host,
-                                    VectorIcon::Globe,
+                                    VectorIcon::RoomSignal,
                                     app.i18n.tr("Tạo Phòng", "Host Room").to_string(),
                                 ),
                                 (
@@ -1715,7 +1715,7 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                             ui.spinner();
                                         } else if secondary_icon_button(
                                             ui,
-                                            VectorIcon::Globe,
+                                            VectorIcon::LanRadar,
                                             app.i18n.tr("Bắt đầu quét LAN", "Start LAN Radar"),
                                         )
                                         .clicked()
@@ -1799,7 +1799,7 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                                 let btn_icon = if is_error {
                                                     VectorIcon::Refresh
                                                 } else {
-                                                    VectorIcon::Globe
+                                                    VectorIcon::RoomSignal
                                                 };
                                                 let btn_lbl = if is_error {
                                                     app.i18n.tr(
@@ -1830,7 +1830,7 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                                 });
                                                 if danger_icon_button(
                                                     ui,
-                                                    VectorIcon::Stop,
+                                                    VectorIcon::Close,
                                                     app.i18n.t("common.cancel"),
                                                 )
                                                 .clicked()
@@ -1848,7 +1848,7 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                             ui.add_space(4.0);
                                             if danger_icon_button(
                                                 ui,
-                                                VectorIcon::Stop,
+                                                VectorIcon::PowerExit,
                                                 app.i18n.tr("Đóng Phòng", "Close Room"),
                                             )
                                             .clicked()
@@ -1915,7 +1915,7 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                                 }
                                                 if secondary_icon_button(
                                                     ui,
-                                                    VectorIcon::Copy,
+                                                    VectorIcon::Paste,
                                                     app.i18n.tr("Dán", "Paste"),
                                                 )
                                                 .clicked()
@@ -1929,7 +1929,7 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                                 if !app.lan_modal.virtual_join_code_input.is_empty()
                                                     && secondary_icon_button(
                                                         ui,
-                                                        VectorIcon::Trash,
+                                                        VectorIcon::Close,
                                                         app.i18n.tr("Xóa", "Clear"),
                                                     )
                                                     .clicked()
@@ -2001,7 +2001,7 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                                 ));
                                                 if danger_icon_button(
                                                     ui,
-                                                    VectorIcon::Stop,
+                                                    VectorIcon::Close,
                                                     app.i18n.t("common.cancel"),
                                                 )
                                                 .clicked()
@@ -2033,7 +2033,7 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                             ui.add_space(4.0);
                                             if danger_icon_button(
                                                 ui,
-                                                VectorIcon::Stop,
+                                                VectorIcon::PowerExit,
                                                 app.i18n.tr("Rời Phòng", "Leave Room"),
                                             )
                                             .clicked()
@@ -2262,7 +2262,7 @@ fn render_crash_analyzer_modal(app: &mut LauncherAppState, ctx: &egui::Context) 
                                                 CrashFixAction::UpgradeJava => {
                                                     if primary_icon_button(
                                                         ui,
-                                                        VectorIcon::Sliders,
+                                                        VectorIcon::Java,
                                                         app.i18n.tr(
                                                             "Mở Quản lý Java",
                                                             "Open Java Manager",
@@ -2483,7 +2483,7 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                 badge(ui, &bg_status, ACCENT_BLUE);
                                 if secondary_icon_button(
                                     ui,
-                                    VectorIcon::Upload,
+                                    VectorIcon::Image,
                                     app.i18n.tr("Chọn ảnh...", "Choose Image..."),
                                 )
                                 .clicked()
@@ -2801,7 +2801,7 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                     if app.has_custom_music_file()
                                         && secondary_icon_button(
                                             ui,
-                                            VectorIcon::Refresh,
+                                            VectorIcon::Reset,
                                             app.i18n.tr("Dùng Ambient gốc", "Default Synth"),
                                         )
                                         .clicked()
@@ -3187,7 +3187,7 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                         ui.spinner();
                                         if danger_icon_button(
                                             ui,
-                                            VectorIcon::Stop,
+                                            VectorIcon::Close,
                                             app.i18n.t("common.cancel"),
                                         )
                                         .clicked()
@@ -3208,7 +3208,7 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                     }
                                     if secondary_icon_button(
                                         ui,
-                                        VectorIcon::Globe,
+                                        VectorIcon::ExternalLink,
                                         app.i18n.tr("Xem Release", "Release Notes"),
                                     )
                                     .clicked()
@@ -3321,7 +3321,7 @@ fn render_close_confirm_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                     if app.has_system_tray
                         && primary_icon_button(
                             ui,
-                            VectorIcon::Download,
+                            VectorIcon::Minimize,
                             app.i18n.t("settings.close_tray"),
                         )
                         .clicked()
@@ -3335,7 +3335,11 @@ fn render_close_confirm_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                     }
 
-                    if danger_icon_button(ui, VectorIcon::Stop, app.i18n.t("settings.close_quit"))
+                    if danger_icon_button(
+                        ui,
+                        VectorIcon::PowerExit,
+                        app.i18n.t("settings.close_quit"),
+                    )
                         .clicked()
                     {
                         if app.remember_close_choice && !room_active {
@@ -3402,7 +3406,7 @@ fn render_server_regen_room_confirm_modal(app: &mut LauncherAppState, ctx: &egui
                 ui.horizontal_wrapped(|ui| {
                     if danger_icon_button(
                         ui,
-                        VectorIcon::Refresh,
+                        VectorIcon::KeyRotate,
                         app.i18n.tr("Xác nhận đổi mã", "Confirm Rotate"),
                     )
                     .clicked()
@@ -3452,7 +3456,7 @@ fn render_server_eula_confirm_modal(app: &mut LauncherAppState, ctx: &egui::Cont
             .show(ui, |ui| {
                 ui.set_max_width(modal_w);
                 ui.horizontal(|ui| {
-                    paint_icon_3d(ui, 38.0, Icon3dKind::ServerBladeTower, true);
+                    paint_icon_3d(ui, 38.0, Icon3dKind::EulaScroll, true);
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new(app.i18n.tr(
@@ -3484,7 +3488,7 @@ fn render_server_eula_confirm_modal(app: &mut LauncherAppState, ctx: &egui::Cont
                 ui.horizontal_wrapped(|ui| {
                     if primary_icon_button(
                         ui,
-                        VectorIcon::Play,
+                        VectorIcon::CheckCircle,
                         app.i18n
                             .tr("Tôi đồng ý EULA & Khởi động", "Accept EULA & Start"),
                     )
@@ -3739,7 +3743,7 @@ fn render_disk_pack_import_modal(app: &mut LauncherAppState, ctx: &egui::Context
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         if snap.installing {
-                            if secondary_icon_button(ui, VectorIcon::Download, &minimize_lbl)
+                            if secondary_icon_button(ui, VectorIcon::Minimize, &minimize_lbl)
                                 .clicked()
                             {
                                 trigger_minimize = true;
@@ -3750,7 +3754,8 @@ fn render_disk_pack_import_modal(app: &mut LauncherAppState, ctx: &egui::Context
                                 trigger_cancel = true;
                             }
                         } else {
-                            if primary_icon_button(ui, VectorIcon::Download, &install_lbl).clicked()
+                            if primary_icon_button(ui, VectorIcon::ImportPack, &install_lbl)
+                                .clicked()
                             {
                                 trigger_start = true;
                             }
@@ -3768,7 +3773,7 @@ fn render_disk_pack_import_modal(app: &mut LauncherAppState, ctx: &egui::Context
                 .show(ui, |ui| {
                     ui.set_max_width(scroll_w);
                     ui.horizontal(|ui| {
-                        paint_icon_3d(ui, 38.0, Icon3dKind::ModpackCrate, true);
+                        paint_icon_3d(ui, 38.0, Icon3dKind::ArchiveImport, true);
                         ui.vertical(|ui| {
                             ui.label(RichText::new(&title).size(16.5).strong());
                             let fname = snap
@@ -3839,7 +3844,7 @@ fn render_disk_pack_import_modal(app: &mut LauncherAppState, ctx: &egui::Context
                                 ask_pick_dir = true;
                             }
                             if snap.custom_dir.is_some()
-                                && secondary_icon_button(ui, VectorIcon::Refresh, &reset_dir_lbl)
+                                && secondary_icon_button(ui, VectorIcon::Reset, &reset_dir_lbl)
                                     .clicked()
                             {
                                 clear_custom_dir = true;

@@ -91,7 +91,7 @@ pub(crate) fn render_git_pack_update_banner(
                 } else {
                     app.i18n.tr("Cập nhật ngay", "Update Now")
                 };
-                if primary_icon_button(ui, VectorIcon::Refresh, lbl).clicked() {
+                if primary_icon_button(ui, VectorIcon::GitBranch, lbl).clicked() {
                     app.click_sfx();
                     if is_server {
                         app.start_git_pack_sync_for_server(target_id.to_string());
@@ -132,7 +132,7 @@ pub(crate) fn render_git_pack_sync_toolbar(
         } else {
             app.i18n.tr("Đồng bộ Git", "Sync Git")
         };
-        if primary_icon_button(ui, VectorIcon::Refresh, sync_lbl).clicked() {
+        if primary_icon_button(ui, VectorIcon::GitBranch, sync_lbl).clicked() {
             app.click_sfx();
             if is_server {
                 app.start_git_pack_sync_for_server(target_id.to_string());
@@ -286,7 +286,7 @@ pub fn render_git_pack_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         if snap.installing {
-                            if secondary_icon_button(ui, VectorIcon::Download, &minimize_lbl)
+                            if secondary_icon_button(ui, VectorIcon::Minimize, &minimize_lbl)
                                 .clicked()
                             {
                                 trigger_minimize = true;
@@ -299,7 +299,7 @@ pub fn render_git_pack_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                         } else {
                             let can_clone = snap.manifest.is_some() && !snap.fetching;
                             ui.add_enabled_ui(can_clone, |ui| {
-                                if primary_icon_button(ui, VectorIcon::Globe, &clone_lbl).clicked()
+                                if primary_icon_button(ui, VectorIcon::GitBranch, &clone_lbl).clicked()
                                 {
                                     trigger_start = true;
                                 }
@@ -318,7 +318,7 @@ pub fn render_git_pack_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                 .show(ui, |ui| {
                     ui.set_max_width(scroll_w);
                     ui.horizontal(|ui| {
-                        paint_icon_3d(ui, 38.0, Icon3dKind::ModpackCrate, true);
+                        paint_icon_3d(ui, 38.0, Icon3dKind::GitBranch, true);
                         ui.vertical(|ui| {
                             ui.label(RichText::new(&title).size(16.5).strong());
                             ui.label(
@@ -350,7 +350,7 @@ pub fn render_git_pack_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                     .desired_width(180.0_f32.min((scroll_w - 20.0).max(80.0)))
                                     .hint_text(DEFAULT_GIT_MODPACK_BRANCH),
                             );
-                            if secondary_icon_button(ui, VectorIcon::Refresh, &inspect_lbl)
+                            if secondary_icon_button(ui, VectorIcon::Search, &inspect_lbl)
                                 .clicked()
                             {
                                 trigger_fetch = true;
@@ -424,12 +424,12 @@ pub fn render_git_pack_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                             let target_tabs = [
                                 (
                                     ModpackInstallTarget::ClientProfile,
-                                    VectorIcon::Cube,
+                                    VectorIcon::HomeNav,
                                     client_tab_lbl,
                                 ),
                                 (
                                     ModpackInstallTarget::DedicatedServer,
-                                    VectorIcon::Terminal,
+                                    VectorIcon::ServersNav,
                                     server_tab_lbl,
                                 ),
                             ];
@@ -484,7 +484,7 @@ pub fn render_git_pack_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                     if snap.custom_dir.is_some()
                                         && secondary_icon_button(
                                             ui,
-                                            VectorIcon::Refresh,
+                                            VectorIcon::Reset,
                                             &reset_dir_lbl,
                                         )
                                         .clicked()
@@ -556,7 +556,7 @@ pub fn render_git_pack_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                     if snap.server_custom_dir.is_some()
                                         && secondary_icon_button(
                                             ui,
-                                            VectorIcon::Refresh,
+                                            VectorIcon::Reset,
                                             &reset_dir_lbl,
                                         )
                                         .clicked()

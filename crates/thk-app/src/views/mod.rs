@@ -1100,22 +1100,22 @@ pub fn render_detached_viewports(
                         let tabs = [
                             (
                                 ActiveSection::Home,
-                                VectorIcon::Play,
+                                VectorIcon::HomeNav,
                                 app.i18n.t("nav.home").to_string(),
                             ),
                             (
                                 ActiveSection::Modpacks,
-                                VectorIcon::Cube,
+                                VectorIcon::ModpacksNav,
                                 app.i18n.t("nav.modpacks").to_string(),
                             ),
                             (
                                 ActiveSection::Servers,
-                                VectorIcon::Terminal,
+                                VectorIcon::ServersNav,
                                 app.i18n.t("nav.servers").to_string(),
                             ),
                             (
                                 ActiveSection::Accounts,
-                                VectorIcon::Shield,
+                                VectorIcon::AccountsNav,
                                 app.i18n.t("nav.accounts").to_string(),
                             ),
                         ];
@@ -1334,7 +1334,7 @@ fn render_bottom_status_bar(
                 }
 
                 if let Some(ref room_lbl) = active_room_badge {
-                    if secondary_icon_button(ui, VectorIcon::Globe, room_lbl).clicked() {
+                    if secondary_icon_button(ui, VectorIcon::RoomSignal, room_lbl).clicked() {
                         app.click_sfx();
                         app.open_lan_share_modal();
                     }
@@ -1354,7 +1354,7 @@ fn render_bottom_status_bar(
                         if minimized_mp_title.is_some()
                             && secondary_icon_button(
                                 ui,
-                                VectorIcon::Download,
+                                VectorIcon::ModpacksNav,
                                 app.i18n.tr("Mở cửa sổ cài đặt", "Show Installer"),
                             )
                             .clicked()
@@ -1366,7 +1366,7 @@ fn render_bottom_status_bar(
                         } else if minimized_disk_title.is_some()
                             && secondary_icon_button(
                                 ui,
-                                VectorIcon::Download,
+                                VectorIcon::ImportPack,
                                 app.i18n.tr("Mở cửa sổ nhập gói", "Show Importer"),
                             )
                             .clicked()
@@ -1378,7 +1378,7 @@ fn render_bottom_status_bar(
                         } else if minimized_git_title.is_some()
                             && secondary_icon_button(
                                 ui,
-                                VectorIcon::Globe,
+                                VectorIcon::GitBranch,
                                 app.i18n.tr("Mở cửa sổ Git Modpack", "Show Git Cloner"),
                             )
                             .clicked()
@@ -1433,7 +1433,7 @@ fn render_bottom_status_bar(
                             if minimized_mp_title.is_some()
                                 && secondary_icon_button(
                                     ui,
-                                    VectorIcon::Download,
+                                    VectorIcon::ModpacksNav,
                                     app.i18n.tr("Mở cửa sổ cài đặt", "Show Installer"),
                                 )
                                 .clicked()
@@ -1445,7 +1445,7 @@ fn render_bottom_status_bar(
                             } else if minimized_disk_title.is_some()
                                 && secondary_icon_button(
                                     ui,
-                                    VectorIcon::Download,
+                                    VectorIcon::ImportPack,
                                     app.i18n.tr("Mở cửa sổ nhập gói", "Show Importer"),
                                 )
                                 .clicked()
@@ -1457,7 +1457,7 @@ fn render_bottom_status_bar(
                             } else if minimized_git_title.is_some()
                                 && secondary_icon_button(
                                     ui,
-                                    VectorIcon::Globe,
+                                    VectorIcon::GitBranch,
                                     app.i18n.tr("Mở cửa sổ Git Modpack", "Show Git Cloner"),
                                 )
                                 .clicked()
@@ -1554,8 +1554,12 @@ pub(crate) fn render_auto_update_banner(
                         });
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
-                            if danger_icon_button(ui, VectorIcon::Stop, app.i18n.t("common.cancel"))
-                                .clicked()
+                            if danger_icon_button(
+                                ui,
+                                VectorIcon::Close,
+                                app.i18n.t("common.cancel"),
+                            )
+                            .clicked()
                             {
                                 app.cancel_app_update_download();
                             }
@@ -1641,9 +1645,9 @@ fn render_toast_overlay(app: &LauncherAppState, ctx: &egui::Context) {
             ui.vertical(|ui| {
                 for toast in &app.toasts {
                     let (border_col, v_icon) = match toast.kind {
-                        ToastKind::Success => (ACCENT_EMERALD, VectorIcon::Sparkles),
-                        ToastKind::Error => (ACCENT_RED, VectorIcon::Shield),
-                        ToastKind::Info => (ACCENT_CYAN, VectorIcon::Globe),
+                        ToastKind::Success => (ACCENT_EMERALD, VectorIcon::CheckCircle),
+                        ToastKind::Error => (ACCENT_RED, VectorIcon::ErrorCircle),
+                        ToastKind::Info => (ACCENT_CYAN, VectorIcon::InfoCircle),
                     };
                     Frame::popup(ui.style())
                         .stroke(Stroke::new(1.5, border_col))
@@ -1653,7 +1657,7 @@ fn render_toast_overlay(app: &LauncherAppState, ctx: &egui::Context) {
                             ui.set_max_width((max_toast_w - 24.0).max(96.0));
                             ui.horizontal(|ui| {
                                 let (ic_rect, _) =
-                                    ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
+                                    ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                                 paint_vector_icon(ui.painter(), ic_rect, v_icon, border_col);
                                 ui.add(
                                     egui::Label::new(

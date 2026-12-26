@@ -583,21 +583,7 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 *trihienkun-lau
         assert!(pt.x.is_finite() && pt.y.is_finite());
         assert!(depth > 0.4);
 
-        let kinds = [
-            Icon3dKind::BrandVoxelCore,
-            Icon3dKind::HomePortal,
-            Icon3dKind::ModpackCrate,
-            Icon3dKind::ServerBladeTower,
-            Icon3dKind::AccountCharacter,
-            Icon3dKind::JavaReactor,
-            Icon3dKind::LanRadar,
-            Icon3dKind::SettingsGyro,
-            Icon3dKind::LaunchPrism,
-            Icon3dKind::MultiWindow,
-            Icon3dKind::MobileGamepad,
-            Icon3dKind::ScreenRotate,
-        ];
-        for kind in kinds {
+        for &kind in Icon3dKind::ALL {
             for sample_t in [0.0_f32, 0.65, 1.85, std::f32::consts::PI] {
                 let buf = build_icon_3d_scene(rect, kind, sample_t);
                 assert!(buf.face_count() >= 2);
@@ -612,10 +598,18 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 *trihienkun-lau
                 .size(),
             [240, 64]
         );
-        assert_eq!(
-            atlas.icon(crate::ui_assets::UiAssetIcon::Brand).size(),
-            [96, 96]
-        );
+        assert_eq!(crate::ui_assets::UiAssetIcon::ALL.len(), 79);
+        for &asset_icon in crate::ui_assets::UiAssetIcon::ALL {
+            assert_eq!(
+                atlas.icon(asset_icon).size(),
+                [96, 96],
+                "icon {:?} failed to decode to 96x96",
+                asset_icon
+            );
+        }
+        for &v_icon in crate::fx3d::VectorIcon::ALL {
+            assert_eq!(atlas.icon(v_icon.ai_asset()).size(), [96, 96]);
+        }
     }
 
     #[tokio::test]

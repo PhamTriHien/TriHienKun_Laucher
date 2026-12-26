@@ -172,7 +172,7 @@ pub fn render_home_view(
                     ui.add_space(4.0);
                     if tactile_button_3d(
                         ui,
-                        Some(VectorIcon::Download),
+                        Some(VectorIcon::ImportPack),
                         app.i18n.t("home.import_pack"),
                         ButtonStyle3d::SecondaryGlass,
                         vec2(btn_w, 32.0),
@@ -186,7 +186,7 @@ pub fn render_home_view(
                     ui.add_space(4.0);
                     if tactile_button_3d(
                         ui,
-                        Some(VectorIcon::Globe),
+                        Some(VectorIcon::GitBranch),
                         app.i18n.t("home.clone_git_pack"),
                         ButtonStyle3d::SecondaryGlass,
                         vec2(btn_w, 32.0),
@@ -234,7 +234,7 @@ pub fn render_home_view(
                                                 icon_tex.as_ref(),
                                                 32.0,
                                                 ldr_col,
-                                                Icon3dKind::LaunchPrism,
+                                                Icon3dKind::ProfileCard,
                                                 is_sel,
                                             );
                                             ui.vertical(|ui| {
@@ -391,7 +391,7 @@ fn render_compact_profile_bar(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                     app.show_new_profile_modal = true;
                 }
 
-                if secondary_icon_button(ui, VectorIcon::Download, app.i18n.tr("Nhập", "Import"))
+                if secondary_icon_button(ui, VectorIcon::ImportPack, app.i18n.tr("Nhập", "Import"))
                     .clicked()
                 {
                     app.click_sfx();
@@ -400,7 +400,7 @@ fn render_compact_profile_bar(app: &mut LauncherAppState, ui: &mut egui::Ui) {
 
                 if secondary_icon_button(
                     ui,
-                    VectorIcon::Globe,
+                    VectorIcon::GitBranch,
                     app.i18n.tr("Clone Git", "Clone Git"),
                 )
                 .clicked()
@@ -591,7 +591,7 @@ pub(super) fn profile_hero_ui(
                         hero.icon,
                         38.0,
                         hero_accent,
-                        Icon3dKind::LaunchPrism,
+                        Icon3dKind::ProfileCard,
                         true,
                     );
                     ui.heading(
@@ -806,22 +806,22 @@ pub(super) fn profile_tabs_ui(
         ),
         (
             HomeTab::Mods,
-            VectorIcon::Cube,
+            VectorIcon::ModPuzzle,
             i18n.t("home.tab.mods").to_string(),
         ),
         (
             HomeTab::Shaders,
-            VectorIcon::Sparkles,
+            VectorIcon::ShaderPrism,
             i18n.t("home.tab.shaders").to_string(),
         ),
         (
             HomeTab::ResourcePacks,
-            VectorIcon::Image,
+            VectorIcon::ResourcePack,
             i18n.t("home.tab.resourcepacks").to_string(),
         ),
         (
             HomeTab::Worlds,
-            VectorIcon::Globe,
+            VectorIcon::World,
             i18n.t("home.tab.worlds").to_string(),
         ),
         (
@@ -831,7 +831,7 @@ pub(super) fn profile_tabs_ui(
         ),
         (
             HomeTab::Bookmarks,
-            VectorIcon::Play,
+            VectorIcon::Bookmark,
             i18n.t("home.tab.bookmarks").to_string(),
         ),
         (
@@ -923,7 +923,7 @@ fn render_tab_general_with_scroll(
                         }
                         if secondary_icon_button(
                             ui,
-                            VectorIcon::Refresh,
+                            VectorIcon::Reset,
                             app.i18n.tr("Mặc định", "Auto"),
                         )
                         .clicked()
@@ -1022,7 +1022,7 @@ fn render_tab_general_with_scroll(
                     }
                     if secondary_icon_button(
                         ui,
-                        VectorIcon::Copy,
+                        VectorIcon::Duplicate,
                         app.i18n.tr("Nhân bản Profile", "Duplicate Profile"),
                     )
                     .clicked()
@@ -1105,7 +1105,7 @@ fn render_tab_general_with_scroll(
                         }
                         if secondary_icon_button(
                             ui,
-                            VectorIcon::Sliders,
+                            VectorIcon::Gamepad,
                             app.i18n.tr("Edit Phím Bedrock", "Edit Bedrock Controls"),
                         )
                         .clicked()
@@ -1180,7 +1180,7 @@ fn render_tab_content(
             );
         } else if secondary_icon_button(
             ui,
-            VectorIcon::Download,
+            VectorIcon::Search,
             app.i18n.tr("Kiểm tra cập nhật", "Check Updates"),
         )
         .clicked()
@@ -1216,7 +1216,7 @@ fn render_tab_content(
         if kind == ContentKind::Mod
             && secondary_icon_button(
                 ui,
-                VectorIcon::Upload,
+                VectorIcon::FtpSync,
                 app.i18n.tr("Đồng bộ Mod FTP", "FTP Mod Sync"),
             )
             .clicked()
@@ -1448,7 +1448,7 @@ fn render_tab_content(
                                     item_tex,
                                     34.0,
                                     card_accent,
-                                    Icon3dKind::ModpackCrate,
+                                    Icon3dKind::for_content_kind(kind),
                                     false,
                                 );
                                 let head_avail_w = ui.available_width();
@@ -1546,7 +1546,7 @@ fn render_tab_content(
                                     item_tex,
                                     34.0,
                                     card_accent,
-                                    Icon3dKind::ModpackCrate,
+                                    Icon3dKind::for_content_kind(kind),
                                     false,
                                 );
                                 let content_max_w =
@@ -1732,7 +1732,7 @@ fn render_inline_online_browser(
                             sel_tex.as_ref(),
                             36.0,
                             ACCENT_VIOLET,
-                            Icon3dKind::ModpackCrate,
+                            Icon3dKind::for_content_kind(kind),
                             false,
                         );
                         ui.vertical(|ui| {
@@ -1849,7 +1849,7 @@ fn render_inline_online_browser(
                                             hit_tex.as_ref(),
                                             36.0,
                                             ACCENT_CYAN,
-                                            Icon3dKind::ModpackCrate,
+                                            Icon3dKind::for_content_kind(kind),
                                             false,
                                         );
                                         let head_avail_w = ui.available_width();
@@ -1888,7 +1888,7 @@ fn render_inline_online_browser(
                                         |ui| {
                                             if primary_icon_button(
                                                 ui,
-                                                VectorIcon::ArrowRight,
+                                                VectorIcon::Versions,
                                                 app.i18n.tr("Chọn bản cài", "Select Version"),
                                             )
                                             .clicked()
@@ -1908,7 +1908,7 @@ fn render_inline_online_browser(
                                             hit_tex.as_ref(),
                                             36.0,
                                             ACCENT_CYAN,
-                                            Icon3dKind::ModpackCrate,
+                                            Icon3dKind::for_content_kind(kind),
                                             false,
                                         );
                                         let content_max_w =
@@ -1941,7 +1941,7 @@ fn render_inline_online_browser(
                                             |ui| {
                                                 if primary_icon_button(
                                                     ui,
-                                                    VectorIcon::ArrowRight,
+                                                    VectorIcon::Versions,
                                                     app.i18n.tr("Chọn bản cài", "Select Version"),
                                                 )
                                                 .clicked()
@@ -1971,7 +1971,7 @@ fn render_inline_online_browser(
                         } else {
                             format!("Load More ({}/{})", hits.len(), app.home.online_total_hits)
                         };
-                        if secondary_icon_button(ui, VectorIcon::Download, more_lbl).clicked() {
+                        if secondary_icon_button(ui, VectorIcon::Plus, more_lbl).clicked() {
                             let next_page = app.home.online_page + 1;
                             app.search_inline_profile_content_page(kind, next_page, true);
                         }
@@ -2028,7 +2028,7 @@ fn render_tab_worlds(
                             world_tex.as_ref(),
                             40.0,
                             ACCENT_CYAN,
-                            Icon3dKind::HomePortal,
+                            Icon3dKind::WorldGlobe,
                             false,
                         );
                         ui.vertical(|ui| {
@@ -2083,7 +2083,7 @@ fn render_tab_files(
     standalone_scroll: bool,
 ) {
     ui.horizontal_wrapped(|ui| {
-        if secondary_icon_button(ui, VectorIcon::Folder, app.i18n.tr("Gốc (/)", "Root (/)"))
+        if secondary_icon_button(ui, VectorIcon::RootDir, app.i18n.tr("Gốc (/)", "Root (/)"))
             .clicked()
         {
             app.home.current_rel_dir.clear();
@@ -2091,7 +2091,7 @@ fn render_tab_files(
             app.refresh_selected_profile_tabs();
         }
         if !app.home.current_rel_dir.is_empty()
-            && secondary_icon_button(ui, VectorIcon::ArrowLeft, app.i18n.tr("Lên cấp trên", "Up"))
+            && secondary_icon_button(ui, VectorIcon::ArrowUp, app.i18n.tr("Lên cấp trên", "Up"))
                 .clicked()
         {
             let parent = app
@@ -2146,7 +2146,7 @@ fn render_tab_files(
         );
         if secondary_icon_button(
             ui,
-            VectorIcon::Cube,
+            VectorIcon::ZipCompress,
             app.i18n.tr("Nén .zip", "Compress .zip"),
         )
         .clicked()
@@ -2286,7 +2286,7 @@ fn render_tab_files(
                                 if low.ends_with(".zip")
                                     && secondary_icon_button(
                                         ui,
-                                        VectorIcon::Folder,
+                                        VectorIcon::ZipExtract,
                                         app.i18n.tr("Giải nén", "Extract"),
                                     )
                                     .clicked()
@@ -2296,7 +2296,7 @@ fn render_tab_files(
                                 if is_editable_profile_text_file(&low)
                                     && secondary_icon_button(
                                         ui,
-                                        VectorIcon::Wrench,
+                                        VectorIcon::Edit,
                                         app.i18n.tr("Sửa", "Edit"),
                                     )
                                     .clicked()
@@ -2348,7 +2348,7 @@ fn render_tab_bookmarks(app: &mut LauncherAppState, ui: &mut egui::Ui, standalon
         }
         if secondary_icon_button(
             ui,
-            VectorIcon::Refresh,
+            VectorIcon::PingSignal,
             app.i18n.tr("Ping tất cả", "Ping All"),
         )
         .clicked()

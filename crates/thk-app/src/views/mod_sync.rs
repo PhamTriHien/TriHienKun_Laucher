@@ -192,7 +192,7 @@ fn render_host_tab(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                             "Đang khởi tạo máy chủ chia sẻ và tạo Key...",
                             "Starting mod share host and generating key...",
                         ));
-                        if danger_icon_button(ui, VectorIcon::Stop, app.i18n.t("common.cancel"))
+                        if danger_icon_button(ui, VectorIcon::Close, app.i18n.t("common.cancel"))
                             .clicked()
                         {
                             stop_host = true;
@@ -277,7 +277,7 @@ fn render_host_tab(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                         }
                         if secondary_icon_button(
                             ui,
-                            VectorIcon::Refresh,
+                            VectorIcon::KeyRotate,
                             app.i18n.tr("Đổi Key mới", "Rotate Key"),
                         )
                         .clicked()
@@ -524,7 +524,7 @@ fn render_client_tab(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                         .insert(profile_id.clone(), key_buf.clone());
                 }
                 if !key_buf.is_empty()
-                    && secondary_icon_button(ui, VectorIcon::Trash, app.i18n.tr("Xóa", "Clear"))
+                    && secondary_icon_button(ui, VectorIcon::Close, app.i18n.tr("Xóa", "Clear"))
                         .clicked()
                 {
                     key_buf.clear();
@@ -592,7 +592,7 @@ fn render_client_tab(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                     ui.spinner();
                     if danger_icon_button(
                         ui,
-                        VectorIcon::Stop,
+                        VectorIcon::Close,
                         app.i18n.tr("Hủy đồng bộ", "Cancel Sync"),
                     )
                     .clicked()
@@ -626,7 +626,7 @@ fn render_client_tab(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                     && !is_syncing_any
                     && danger_icon_button(
                         ui,
-                        VectorIcon::Trash,
+                        VectorIcon::PowerExit,
                         app.i18n.tr("Gỡ liên kết", "Unlink"),
                     )
                     .clicked()

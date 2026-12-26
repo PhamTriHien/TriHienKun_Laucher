@@ -141,7 +141,7 @@ fn render_account_preview(
         ui.horizontal_wrapped(|ui| {
             if secondary_icon_button(
                 ui,
-                VectorIcon::Cube,
+                VectorIcon::Skin,
                 app.i18n.tr("Chính diện", "Front View"),
             )
             .clicked()
@@ -150,7 +150,7 @@ fn render_account_preview(
             }
             if secondary_icon_button(
                 ui,
-                VectorIcon::Shield,
+                VectorIcon::Cape,
                 app.i18n.tr("Áo choàng sau", "Back / Cape"),
             )
             .clicked()
@@ -159,7 +159,7 @@ fn render_account_preview(
             }
             if accent_icon_button(
                 ui,
-                VectorIcon::Sparkles,
+                VectorIcon::Cube,
                 app.i18n.tr("Góc Hero 3D", "3D Hero Angle"),
             )
             .clicked()
@@ -262,7 +262,7 @@ fn render_account_preview(
         ui.horizontal_wrapped(|ui| {
             if primary_icon_button(
                 ui,
-                VectorIcon::Upload,
+                VectorIcon::Skin,
                 app.i18n.tr("Skin (.png)", "Skin (.png)"),
             )
             .clicked()
@@ -271,7 +271,7 @@ fn render_account_preview(
             }
             if secondary_icon_button(
                 ui,
-                VectorIcon::Upload,
+                VectorIcon::Cape,
                 app.i18n.tr("Cape (.png)", "Cape (.png)"),
             )
             .clicked()
@@ -280,14 +280,14 @@ fn render_account_preview(
             }
             if secondary_icon_button(
                 ui,
-                VectorIcon::Upload,
+                VectorIcon::Elytra,
                 app.i18n.tr("Elytra (.png)", "Elytra (.png)"),
             )
             .clicked()
             {
                 app.pick_account_texture(TextureSlot::Elytra);
             }
-            if secondary_icon_button(ui, VectorIcon::Refresh, app.i18n.tr("Mặc định", "Reset"))
+            if secondary_icon_button(ui, VectorIcon::Reset, app.i18n.tr("Mặc định", "Reset"))
                 .clicked()
             {
                 app.reset_selected_account_textures();
@@ -370,7 +370,7 @@ fn render_account_list(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                             }
                             if secondary_icon_button(
                                 ui,
-                                VectorIcon::Globe,
+                                VectorIcon::ExternalLink,
                                 app.i18n.tr("Mở trang", "Open Browser"),
                             )
                             .clicked()
@@ -423,7 +423,7 @@ fn render_account_list(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                         );
                         if secondary_icon_button(
                             ui,
-                            VectorIcon::Key,
+                            VectorIcon::Shield,
                             app.i18n.tr("Mở cổng Loopback PKCE", "Start Loopback PKCE"),
                         )
                         .clicked()

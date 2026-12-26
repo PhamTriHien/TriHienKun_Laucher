@@ -103,7 +103,7 @@ fn paint_addon_thumbnail(
             StrokeKind::Inside,
         );
     } else {
-        paint_icon_3d(ui, size, Icon3dKind::ModpackCrate, false);
+        paint_icon_3d(ui, size, Icon3dKind::PluginPlug, false);
     }
 }
 
@@ -159,7 +159,7 @@ pub fn render_servers_view(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                     ui.add_space(4.0);
                     if tactile_button_3d(
                         ui,
-                        Some(VectorIcon::Globe),
+                        Some(VectorIcon::GitBranch),
                         app.i18n.t("server.clone_git_pack"),
                         ButtonStyle3d::SecondaryGlass,
                         vec2(btn_w, 32.0),
@@ -375,7 +375,7 @@ fn render_compact_server_bar(app: &mut LauncherAppState, ui: &mut egui::Ui) {
 
                 if secondary_icon_button(
                     ui,
-                    VectorIcon::Globe,
+                    VectorIcon::GitBranch,
                     app.i18n.tr("Clone Git", "Clone Git"),
                 )
                 .clicked()
@@ -882,7 +882,7 @@ fn render_server_tabs_bar(app: &mut LauncherAppState, ui: &mut egui::Ui) {
         ),
         (
             ServerTab::PluginsMods,
-            VectorIcon::Wrench,
+            VectorIcon::PluginPlug,
             app.i18n.t("server.plugins").to_string(),
         ),
         (
@@ -892,7 +892,7 @@ fn render_server_tabs_bar(app: &mut LauncherAppState, ui: &mut egui::Ui) {
         ),
         (
             ServerTab::AccessControl,
-            VectorIcon::Shield,
+            VectorIcon::Users,
             app.i18n
                 .tr("Người chơi & Quyền", "Players & Access")
                 .to_string(),
@@ -1119,7 +1119,7 @@ fn server_command_ui(ui: &mut egui::Ui, input: &mut String, i18n: &I18n) -> (boo
     let mut send = enter_send;
     let mut clear = false;
     ui.horizontal_wrapped(|ui| {
-        send |= primary_icon_button(ui, VectorIcon::Play, i18n.tr("Gửi lệnh", "Send")).clicked();
+        send |= primary_icon_button(ui, VectorIcon::Send, i18n.tr("Gửi lệnh", "Send")).clicked();
 
         clear = secondary_icon_button(ui, VectorIcon::Trash, i18n.tr("Xoá màn hình", "Clear"))
             .clicked();
@@ -1137,7 +1137,7 @@ fn render_tab_files(
     unified_scroll: bool,
 ) {
     ui.horizontal_wrapped(|ui| {
-        if secondary_icon_button(ui, VectorIcon::Folder, app.i18n.tr("Gốc (/)", "Root (/)"))
+        if secondary_icon_button(ui, VectorIcon::RootDir, app.i18n.tr("Gốc (/)", "Root (/)"))
             .clicked()
         {
             app.servers.current_rel_dir.clear();
@@ -1145,7 +1145,7 @@ fn render_tab_files(
             app.refresh_selected_server_tabs();
         }
         if !app.servers.current_rel_dir.is_empty()
-            && secondary_icon_button(ui, VectorIcon::ArrowLeft, app.i18n.tr("Lên cấp trên", "Up"))
+            && secondary_icon_button(ui, VectorIcon::ArrowUp, app.i18n.tr("Lên cấp trên", "Up"))
                 .clicked()
         {
             let parent = app
@@ -1200,7 +1200,7 @@ fn render_tab_files(
         );
         if secondary_icon_button(
             ui,
-            VectorIcon::Cube,
+            VectorIcon::ZipCompress,
             app.i18n.tr("Nén mục chọn", "Compress .zip"),
         )
         .clicked()
@@ -1347,7 +1347,7 @@ fn render_tab_files(
                                     if is_editable_text_filename(&low)
                                         && secondary_icon_button(
                                             ui,
-                                            VectorIcon::Wrench,
+                                            VectorIcon::Edit,
                                             app.i18n.tr("Sửa", "Edit"),
                                         )
                                         .clicked()
@@ -1357,7 +1357,7 @@ fn render_tab_files(
                                     if low.ends_with(".zip")
                                         && secondary_icon_button(
                                             ui,
-                                            VectorIcon::Folder,
+                                            VectorIcon::ZipExtract,
                                             app.i18n.tr("Giải nén", "Extract"),
                                         )
                                         .clicked()
@@ -1397,7 +1397,7 @@ fn render_tab_files(
                                             if low.ends_with(".zip")
                                                 && secondary_icon_button(
                                                     ui,
-                                                    VectorIcon::Folder,
+                                                    VectorIcon::ZipExtract,
                                                     app.i18n.tr("Giải nén", "Extract"),
                                                 )
                                                 .clicked()
@@ -1407,7 +1407,7 @@ fn render_tab_files(
                                             if is_editable_text_filename(&low)
                                                 && secondary_icon_button(
                                                     ui,
-                                                    VectorIcon::Wrench,
+                                                    VectorIcon::Edit,
                                                     app.i18n.tr("Sửa", "Edit"),
                                                 )
                                                 .clicked()
@@ -1516,7 +1516,7 @@ fn render_tab_plugins_mods(
                 if srv.engine.supports_plugins()
                     && secondary_icon_button(
                         ui,
-                        VectorIcon::Upload,
+                        VectorIcon::PluginPlug,
                         app.i18n.tr("+ .jar vào plugins/", "+ .jar to plugins/"),
                     )
                     .clicked()
@@ -1526,7 +1526,7 @@ fn render_tab_plugins_mods(
                 if srv.engine.supports_mods()
                     && secondary_icon_button(
                         ui,
-                        VectorIcon::Upload,
+                        VectorIcon::ModPuzzle,
                         app.i18n.tr("+ .jar vào mods/", "+ .jar to mods/"),
                     )
                     .clicked()
@@ -1536,7 +1536,7 @@ fn render_tab_plugins_mods(
                 if srv.engine.supports_mods()
                     && secondary_icon_button(
                         ui,
-                        VectorIcon::Globe,
+                        VectorIcon::FtpSync,
                         app.i18n.tr("Chia sẻ Mod FTP", "Share Mods via FTP"),
                     )
                     .clicked()
@@ -2046,7 +2046,7 @@ fn render_tab_plugins_mods(
                                 if hit.provider != ProviderSource::Spiget
                                     && secondary_icon_button(
                                         ui,
-                                        VectorIcon::Sliders,
+                                        VectorIcon::Versions,
                                         app.i18n.tr("Chọn bản", "Versions"),
                                     )
                                     .clicked()
@@ -2115,7 +2115,7 @@ fn render_tab_plugins_mods(
                                         if hit.provider != ProviderSource::Spiget
                                             && secondary_icon_button(
                                                 ui,
-                                                VectorIcon::Sliders,
+                                                VectorIcon::Versions,
                                                 app.i18n.tr("Chọn bản", "Versions"),
                                             )
                                             .clicked()
@@ -2142,7 +2142,7 @@ fn render_tab_plugins_mods(
                         app.servers.addon_total_hits
                     )
                 };
-                if secondary_icon_button(ui, VectorIcon::Download, more_lbl).clicked() {
+                if secondary_icon_button(ui, VectorIcon::Plus, more_lbl).clicked() {
                     let next_page = app.servers.addon_page + 1;
                     app.search_server_addons_page(next_page, true);
                 }
@@ -2355,7 +2355,7 @@ fn render_tab_properties(
                             if !app.servers.edit_draft.java_path_str.is_empty()
                                 && secondary_icon_button(
                                     ui,
-                                    VectorIcon::Refresh,
+                                    VectorIcon::Reset,
                                     app.i18n.tr("Mặc định", "Auto"),
                                 )
                                 .clicked()
@@ -2539,7 +2539,7 @@ fn render_tab_properties(
                                             if !app.servers.edit_draft.java_path_str.is_empty()
                                                 && secondary_icon_button(
                                                     ui,
-                                                    VectorIcon::Refresh,
+                                                    VectorIcon::Reset,
                                                     app.i18n.tr("Mặc định", "Auto"),
                                                 )
                                                 .clicked()
@@ -3604,7 +3604,7 @@ fn render_known_players_card(app: &mut LauncherAppState, ui: &mut egui::Ui, srv:
                                         toast,
                                     ));
                                 }
-                                if danger_icon_button(ui, VectorIcon::Stop, "Kick").clicked() {
+                                if danger_icon_button(ui, VectorIcon::Kick, "Kick").clicked() {
                                     let toast = if app.settings.language == Language::Vi {
                                         format!("Đã kick '{}' khỏi máy chủ.", row.name)
                                     } else {
@@ -3653,7 +3653,7 @@ fn render_known_players_card(app: &mut LauncherAppState, ui: &mut egui::Ui, srv:
                                     }
                                 } else if danger_icon_button(
                                     ui,
-                                    VectorIcon::Shield,
+                                    VectorIcon::Ban,
                                     app.i18n.tr("Cấm", "Ban"),
                                 )
                                 .clicked()
@@ -3778,7 +3778,7 @@ fn render_ops_card(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                     &mut app.servers.new_op_bypass_limit,
                     app.i18n.tr("Vượt giới hạn slot", "Bypass Slot Limit"),
                 );
-                if primary_icon_button(ui, VectorIcon::Plus, &add_lbl).clicked() {
+                if primary_icon_button(ui, VectorIcon::Shield, &add_lbl).clicked() {
                     ask_add = true;
                 }
             });
@@ -3872,7 +3872,7 @@ fn render_whitelist_card(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                         .hint_text(&player_hint)
                         .desired_width(wl_w),
                 );
-                if primary_icon_button(ui, VectorIcon::Plus, &add_lbl).clicked() {
+                if primary_icon_button(ui, VectorIcon::CheckCircle, &add_lbl).clicked() {
                     ask_add = true;
                 }
             });
@@ -3962,7 +3962,7 @@ fn render_banned_players_card(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                         .hint_text(&reason_hint)
                         .desired_width(145.0_f32.min(max_ban_w)),
                 );
-                if danger_icon_button(ui, VectorIcon::Shield, &ban_lbl).clicked() {
+                if danger_icon_button(ui, VectorIcon::Ban, &ban_lbl).clicked() {
                     ask_ban = true;
                 }
             });
@@ -3983,7 +3983,7 @@ fn render_banned_players_card(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(&item.name).strong());
-                            if secondary_icon_button(ui, VectorIcon::Refresh, &pardon_lbl).clicked()
+                            if secondary_icon_button(ui, VectorIcon::Pardon, &pardon_lbl).clicked()
                             {
                                 ask_pardon = Some(item.name.clone());
                             }
@@ -4053,7 +4053,7 @@ fn render_banned_ips_card(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                         .hint_text(&reason_hint)
                         .desired_width(145.0_f32.min(max_ip_w)),
                 );
-                if danger_icon_button(ui, VectorIcon::Shield, &ban_lbl).clicked() {
+                if danger_icon_button(ui, VectorIcon::Ban, &ban_lbl).clicked() {
                     ask_ban = true;
                 }
             });
@@ -4078,7 +4078,7 @@ fn render_banned_ips_card(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                                 RichText::new(&item.ip).monospace().strong(),
                                 ui.available_width(),
                             );
-                            if secondary_icon_button(ui, VectorIcon::Refresh, &pardon_lbl).clicked()
+                            if secondary_icon_button(ui, VectorIcon::Pardon, &pardon_lbl).clicked()
                             {
                                 ask_pardon = Some(item.ip.clone());
                             }
@@ -4372,7 +4372,7 @@ fn render_tab_network(
                         ui.horizontal_wrapped(|ui| {
                             if primary_icon_button(
                                 ui,
-                                VectorIcon::Globe,
+                                VectorIcon::RoomSignal,
                                 app.i18n.tr("Mở Phòng Online", "Open Online Room"),
                             )
                             .clicked()
@@ -4381,7 +4381,7 @@ fn render_tab_network(
                             }
                             if secondary_icon_button(
                                 ui,
-                                VectorIcon::Refresh,
+                                VectorIcon::KeyRotate,
                                 app.i18n.tr("Đổi mã mới", "New Code"),
                             )
                             .clicked()
@@ -4407,8 +4407,12 @@ fn render_tab_network(
                             } else {
                                 format!("Opening Online Room for port {local_port}...")
                             });
-                            if danger_icon_button(ui, VectorIcon::Stop, app.i18n.t("common.cancel"))
-                                .clicked()
+                            if danger_icon_button(
+                                ui,
+                                VectorIcon::Close,
+                                app.i18n.t("common.cancel"),
+                            )
+                            .clicked()
                             {
                                 ask_toggle_virtual_host = true;
                             }
@@ -4422,7 +4426,7 @@ fn render_tab_network(
                         ui.horizontal_wrapped(|ui| {
                             if danger_icon_button(
                                 ui,
-                                VectorIcon::Stop,
+                                VectorIcon::PowerExit,
                                 app.i18n.tr("Đóng Phòng", "Close Room"),
                             )
                             .clicked()
@@ -4431,7 +4435,7 @@ fn render_tab_network(
                             }
                             if secondary_icon_button(
                                 ui,
-                                VectorIcon::Refresh,
+                                VectorIcon::KeyRotate,
                                 app.i18n.tr("Đổi mã mới", "New Code"),
                             )
                             .clicked()
@@ -4460,7 +4464,7 @@ fn render_tab_network(
                             }
                             if secondary_icon_button(
                                 ui,
-                                VectorIcon::Refresh,
+                                VectorIcon::KeyRotate,
                                 app.i18n.tr("Đổi mã mới", "New Code"),
                             )
                             .clicked()
@@ -4636,7 +4640,7 @@ fn render_tab_network(
                     ui.horizontal_wrapped(|ui| {
                         if danger_icon_button(
                             ui,
-                            VectorIcon::Stop,
+                            VectorIcon::Close,
                             app.i18n.tr("Hủy tải lên", "Cancel Upload"),
                         )
                         .clicked()
@@ -4658,7 +4662,7 @@ fn render_tab_network(
                             }
                             if secondary_icon_button(
                                 ui,
-                                VectorIcon::Refresh,
+                                VectorIcon::PingSignal,
                                 app.i18n.tr("Kiểm tra kết nối", "Test Connection"),
                             )
                             .clicked()

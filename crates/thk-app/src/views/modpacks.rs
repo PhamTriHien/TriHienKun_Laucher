@@ -151,22 +151,22 @@ fn render_top_command_bar(app: &mut LauncherAppState, ui: &mut egui::Ui) {
     let prov_tabs = [
         (
             ProviderSource::Modrinth,
-            VectorIcon::Cube,
+            VectorIcon::Modrinth,
             ProviderSource::Modrinth.display_name().to_string(),
         ),
         (
             ProviderSource::CurseForge,
-            VectorIcon::Sparkles,
+            VectorIcon::CurseForge,
             ProviderSource::CurseForge.display_name().to_string(),
         ),
         (
             ProviderSource::Ftb,
-            VectorIcon::Shield,
+            VectorIcon::Ftb,
             ProviderSource::Ftb.display_name().to_string(),
         ),
         (
             ProviderSource::Technic,
-            VectorIcon::Globe,
+            VectorIcon::Technic,
             ProviderSource::Technic.display_name().to_string(),
         ),
     ];
@@ -257,7 +257,7 @@ fn render_top_command_bar(app: &mut LauncherAppState, ui: &mut egui::Ui) {
 
         if secondary_icon_button(
             ui,
-            VectorIcon::Upload,
+            VectorIcon::ImportPack,
             app.i18n.tr("Nhập .mrpack / .zip", "Import .mrpack / .zip"),
         )
         .clicked()
@@ -268,7 +268,7 @@ fn render_top_command_bar(app: &mut LauncherAppState, ui: &mut egui::Ui) {
 
         if secondary_icon_button(
             ui,
-            VectorIcon::Globe,
+            VectorIcon::GitBranch,
             app.i18n.tr("Clone Git Modpack", "Clone Git Modpack"),
         )
         .clicked()
@@ -284,7 +284,7 @@ fn render_top_command_bar(app: &mut LauncherAppState, ui: &mut egui::Ui) {
             .is_some_and(|m| m.installing && m.minimized)
             && accent_icon_button(
                 ui,
-                VectorIcon::Download,
+                VectorIcon::ModpacksNav,
                 app.i18n.tr("Đang cài đặt...", "Installing..."),
             )
             .clicked()
@@ -301,22 +301,22 @@ fn render_content_subtabs(app: &mut LauncherAppState, ui: &mut egui::Ui) {
     let sub_tabs = [
         (
             ContentKind::Modpack,
-            VectorIcon::Cube,
+            VectorIcon::ModpacksNav,
             app.i18n.tr("Modpack trọn gói", "Modpacks").to_string(),
         ),
         (
             ContentKind::Mod,
-            VectorIcon::Wrench,
+            VectorIcon::ModPuzzle,
             app.i18n.tr("Kho Mod lẻ", "Mods").to_string(),
         ),
         (
             ContentKind::Shader,
-            VectorIcon::Sparkles,
+            VectorIcon::ShaderPrism,
             app.i18n.tr("Gói Shader", "Shaders").to_string(),
         ),
         (
             ContentKind::ResourcePack,
-            VectorIcon::Image,
+            VectorIcon::ResourcePack,
             app.i18n.tr("Gói Tài nguyên", "Resource Packs").to_string(),
         ),
     ];
@@ -381,7 +381,7 @@ fn render_filter_sidebar(app: &mut LauncherAppState, ui: &mut egui::Ui, scrollab
             let mut render_body = |ui: &mut egui::Ui| {
                 ui.set_max_width(inner_w);
                 ui.horizontal(|ui| {
-                    let (ic_r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    let (ic_r, _) = ui.allocate_exact_size(vec2(17.0, 17.0), Sense::hover());
                     paint_vector_icon(ui.painter(), ic_r, VectorIcon::Sliders, p_col);
                     ui.label(
                         RichText::new(app.i18n.tr("Bộ lọc thông minh", "Smart Filters"))
@@ -400,7 +400,7 @@ fn render_filter_sidebar(app: &mut LauncherAppState, ui: &mut egui::Ui, scrollab
                     let w = ui.available_width();
                     if tactile_button_3d(
                         ui,
-                        Some(VectorIcon::Refresh),
+                        Some(VectorIcon::Reset),
                         app.i18n.tr("Đặt lại bộ lọc", "Reset filters"),
                         ButtonStyle3d::SecondaryGlass,
                         vec2(w, 28.0),
@@ -723,8 +723,8 @@ fn render_results_workspace(app: &mut LauncherAppState, ui: &mut egui::Ui) {
             |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    let (ic_r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                    paint_vector_icon(ui.painter(), ic_r, VectorIcon::Shield, ACCENT_RED);
+                    let (ic_r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                    paint_vector_icon(ui.painter(), ic_r, VectorIcon::ErrorCircle, ACCENT_RED);
                     ui.label(
                         RichText::new(format!(
                             "{}: {err_text}",
@@ -819,7 +819,7 @@ fn render_results_workspace(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                     ui.add_space(8.0);
                     if secondary_icon_button(
                         ui,
-                        VectorIcon::Refresh,
+                        VectorIcon::Reset,
                         app.i18n.tr("Đặt lại bộ lọc", "Reset filters"),
                     )
                     .clicked()
@@ -1405,7 +1405,7 @@ fn render_project_detail_view(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                 if let Some(ref src_url) = detail.source_url {
                     if secondary_icon_button(
                         ui,
-                        VectorIcon::Globe,
+                        VectorIcon::ExternalLink,
                         app.i18n.tr("Mở trang gốc", "Open Website"),
                     )
                     .clicked()
@@ -1556,12 +1556,12 @@ fn render_project_detail_view(app: &mut LauncherAppState, ui: &mut egui::Ui) {
             let detail_tabs = [
                 (
                     ModpackDetailTab::Overview,
-                    VectorIcon::Sparkles,
+                    VectorIcon::Document,
                     app.i18n.tr("Mô tả chi tiết", "Overview").to_string(),
                 ),
                 (
                     ModpackDetailTab::Versions,
-                    VectorIcon::Download,
+                    VectorIcon::Versions,
                     format!(
                         "{} ({})",
                         app.i18n.tr("Phiên bản", "Versions"),
@@ -2102,7 +2102,7 @@ fn render_gallery_lightbox_modal(app: &mut LauncherAppState, ctx: &egui::Context
 
                         if secondary_icon_button(
                             ui,
-                            VectorIcon::Globe,
+                            VectorIcon::ExternalLink,
                             app.i18n.tr("Mở ảnh gốc", "Open Original"),
                         )
                         .clicked()
@@ -2241,7 +2241,7 @@ fn render_install_studio_modal(app: &mut LauncherAppState, ctx: &egui::Context) 
                         ui.horizontal_wrapped(|ui| {
                             if secondary_icon_button(
                                 ui,
-                                VectorIcon::ArrowLeft,
+                                VectorIcon::Minimize,
                                 app.i18n.tr("Thu gọn xuống thanh dưới", "Minimize to Status Bar"),
                             )
                             .clicked()

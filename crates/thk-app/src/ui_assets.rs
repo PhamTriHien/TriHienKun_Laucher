@@ -28,24 +28,112 @@ impl UiButtonPlate {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum UiAssetIcon {
-    Brand,
-    Home,
-    Modpacks,
-    Servers,
-    Accounts,
-    Java,
-    Lan,
-    Settings,
-    Play,
-    MultiWindow,
-    Gamepad,
-    Rotate,
-    Folder,
-    Download,
-    Refresh,
-    Trash,
+macro_rules! define_ui_asset_icons {
+    ($($variant:ident => $file:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[repr(usize)]
+        pub enum UiAssetIcon {
+            $($variant,)+
+        }
+
+        impl UiAssetIcon {
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)+];
+
+            fn png_bytes(self) -> &'static [u8] {
+                match self {
+                    $(Self::$variant => include_bytes!(concat!("../../../assets/ui/", $file)),)+
+                }
+            }
+
+            fn texture_name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => concat!("thk_ui_", $file),)+
+                }
+            }
+        }
+    };
+}
+
+define_ui_asset_icons! {
+    Brand => "icon_brand.png",
+    Home => "icon_home.png",
+    Modpacks => "icon_modpacks.png",
+    Servers => "icon_servers.png",
+    Accounts => "icon_accounts.png",
+    Java => "icon_java.png",
+    Lan => "icon_lan.png",
+    Settings => "icon_settings.png",
+    Play => "icon_play.png",
+    MultiWindow => "icon_multiwindow.png",
+    Gamepad => "icon_gamepad.png",
+    Rotate => "icon_rotate.png",
+    Folder => "icon_folder.png",
+    Download => "icon_download.png",
+    Refresh => "icon_refresh.png",
+    Trash => "icon_trash.png",
+    Profile => "icon_profile.png",
+    World => "icon_world.png",
+    Git => "icon_git.png",
+    ArchiveImport => "icon_archive_import.png",
+    FtpSync => "icon_ftp_sync.png",
+    Eula => "icon_eula.png",
+    Mod => "icon_mod.png",
+    Plugin => "icon_plugin.png",
+    Shader => "icon_shader.png",
+    ResourcePack => "icon_resource_pack.png",
+    ProviderModrinth => "icon_provider_modrinth.png",
+    ProviderCurseForge => "icon_provider_curseforge.png",
+    ProviderFtb => "icon_provider_ftb.png",
+    ProviderTechnic => "icon_provider_technic.png",
+    Document => "icon_document.png",
+    Versions => "icon_versions.png",
+    Bookmark => "icon_bookmark.png",
+    RoomSignal => "icon_room_signal.png",
+    Copy => "icon_copy.png",
+    Paste => "icon_paste.png",
+    Duplicate => "icon_duplicate.png",
+    Edit => "icon_edit.png",
+    ZipCompress => "icon_zip_compress.png",
+    ZipExtract => "icon_zip_extract.png",
+    RootDir => "icon_root_dir.png",
+    ArrowUp => "icon_arrow_up.png",
+    ExternalLink => "icon_external_link.png",
+    Upload => "icon_upload.png",
+    Stop => "icon_stop.png",
+    Plus => "icon_plus.png",
+    Save => "icon_save.png",
+    Search => "icon_search.png",
+    Key => "icon_key.png",
+    RotateKey => "icon_rotate_key.png",
+    Reset => "icon_reset.png",
+    Minimize => "icon_minimize.png",
+    Close => "icon_close.png",
+    PowerExit => "icon_power_exit.png",
+    Send => "icon_send.png",
+    Ping => "icon_ping.png",
+    Skin => "icon_skin.png",
+    Cape => "icon_cape.png",
+    Elytra => "icon_elytra.png",
+    Users => "icon_users.png",
+    Ban => "icon_ban.png",
+    Kick => "icon_kick.png",
+    Pardon => "icon_pardon.png",
+    CheckCircle => "icon_check_circle.png",
+    ErrorCircle => "icon_error_circle.png",
+    InfoCircle => "icon_info_circle.png",
+    Terminal => "icon_terminal.png",
+    Sliders => "icon_sliders.png",
+    Wrench => "icon_wrench.png",
+    Chart => "icon_chart.png",
+    Image => "icon_image.png",
+    Sparkles => "icon_sparkles.png",
+    Globe => "icon_globe.png",
+    ArrowLeft => "icon_arrow_left.png",
+    ArrowRight => "icon_arrow_right.png",
+    Grid => "icon_grid.png",
+    List => "icon_list.png",
+    Shield => "icon_shield.png",
+    Cube => "icon_cube.png",
 }
 
 struct DecodedUiSprites {
@@ -55,22 +143,7 @@ struct DecodedUiSprites {
     btn_ruby: ColorImage,
     btn_cerulean: ColorImage,
     btn_violet: ColorImage,
-    icon_brand: ColorImage,
-    icon_home: ColorImage,
-    icon_modpacks: ColorImage,
-    icon_servers: ColorImage,
-    icon_accounts: ColorImage,
-    icon_java: ColorImage,
-    icon_lan: ColorImage,
-    icon_settings: ColorImage,
-    icon_play: ColorImage,
-    icon_multiwindow: ColorImage,
-    icon_gamepad: ColorImage,
-    icon_rotate: ColorImage,
-    icon_folder: ColorImage,
-    icon_download: ColorImage,
-    icon_refresh: ColorImage,
-    icon_trash: ColorImage,
+    icons: Vec<ColorImage>,
 }
 
 pub struct LoadedUiTextures {
@@ -80,22 +153,7 @@ pub struct LoadedUiTextures {
     btn_ruby: TextureHandle,
     btn_cerulean: TextureHandle,
     btn_violet: TextureHandle,
-    icon_brand: TextureHandle,
-    icon_home: TextureHandle,
-    icon_modpacks: TextureHandle,
-    icon_servers: TextureHandle,
-    icon_accounts: TextureHandle,
-    icon_java: TextureHandle,
-    icon_lan: TextureHandle,
-    icon_settings: TextureHandle,
-    icon_play: TextureHandle,
-    icon_multiwindow: TextureHandle,
-    icon_gamepad: TextureHandle,
-    icon_rotate: TextureHandle,
-    icon_folder: TextureHandle,
-    icon_download: TextureHandle,
-    icon_refresh: TextureHandle,
-    icon_trash: TextureHandle,
+    icons: Vec<TextureHandle>,
 }
 
 impl LoadedUiTextures {
@@ -111,24 +169,7 @@ impl LoadedUiTextures {
     }
 
     pub fn icon(&self, kind: UiAssetIcon) -> &TextureHandle {
-        match kind {
-            UiAssetIcon::Brand => &self.icon_brand,
-            UiAssetIcon::Home => &self.icon_home,
-            UiAssetIcon::Modpacks => &self.icon_modpacks,
-            UiAssetIcon::Servers => &self.icon_servers,
-            UiAssetIcon::Accounts => &self.icon_accounts,
-            UiAssetIcon::Java => &self.icon_java,
-            UiAssetIcon::Lan => &self.icon_lan,
-            UiAssetIcon::Settings => &self.icon_settings,
-            UiAssetIcon::Play => &self.icon_play,
-            UiAssetIcon::MultiWindow => &self.icon_multiwindow,
-            UiAssetIcon::Gamepad => &self.icon_gamepad,
-            UiAssetIcon::Rotate => &self.icon_rotate,
-            UiAssetIcon::Folder => &self.icon_folder,
-            UiAssetIcon::Download => &self.icon_download,
-            UiAssetIcon::Refresh => &self.icon_refresh,
-            UiAssetIcon::Trash => &self.icon_trash,
-        }
+        &self.icons[kind as usize]
     }
 }
 
@@ -152,29 +193,15 @@ fn decoded_sprites() -> &'static DecodedUiSprites {
         btn_ruby: decode_png_rgba(include_bytes!("../../../assets/ui/btn_ruby.png")),
         btn_cerulean: decode_png_rgba(include_bytes!("../../../assets/ui/btn_cerulean.png")),
         btn_violet: decode_png_rgba(include_bytes!("../../../assets/ui/btn_violet.png")),
-        icon_brand: decode_png_rgba(include_bytes!("../../../assets/ui/icon_brand.png")),
-        icon_home: decode_png_rgba(include_bytes!("../../../assets/ui/icon_home.png")),
-        icon_modpacks: decode_png_rgba(include_bytes!("../../../assets/ui/icon_modpacks.png")),
-        icon_servers: decode_png_rgba(include_bytes!("../../../assets/ui/icon_servers.png")),
-        icon_accounts: decode_png_rgba(include_bytes!("../../../assets/ui/icon_accounts.png")),
-        icon_java: decode_png_rgba(include_bytes!("../../../assets/ui/icon_java.png")),
-        icon_lan: decode_png_rgba(include_bytes!("../../../assets/ui/icon_lan.png")),
-        icon_settings: decode_png_rgba(include_bytes!("../../../assets/ui/icon_settings.png")),
-        icon_play: decode_png_rgba(include_bytes!("../../../assets/ui/icon_play.png")),
-        icon_multiwindow: decode_png_rgba(include_bytes!(
-            "../../../assets/ui/icon_multiwindow.png"
-        )),
-        icon_gamepad: decode_png_rgba(include_bytes!("../../../assets/ui/icon_gamepad.png")),
-        icon_rotate: decode_png_rgba(include_bytes!("../../../assets/ui/icon_rotate.png")),
-        icon_folder: decode_png_rgba(include_bytes!("../../../assets/ui/icon_folder.png")),
-        icon_download: decode_png_rgba(include_bytes!("../../../assets/ui/icon_download.png")),
-        icon_refresh: decode_png_rgba(include_bytes!("../../../assets/ui/icon_refresh.png")),
-        icon_trash: decode_png_rgba(include_bytes!("../../../assets/ui/icon_trash.png")),
+        icons: UiAssetIcon::ALL
+            .iter()
+            .map(|&icon| decode_png_rgba(icon.png_bytes()))
+            .collect(),
     })
 }
 
 pub fn ui_textures(ctx: &Context) -> Arc<LoadedUiTextures> {
-    let cache_id = Id::unique("thk_loaded_ui_textures_v1");
+    let cache_id = Id::unique("thk_loaded_ui_textures_v2");
     if let Some(existing) = ctx.data_mut(|d| d.get_temp::<Arc<LoadedUiTextures>>(cache_id)) {
         return existing;
     }
@@ -190,22 +217,11 @@ pub fn ui_textures(ctx: &Context) -> Arc<LoadedUiTextures> {
         btn_ruby: upload("thk_ui_btn_ruby", &s.btn_ruby),
         btn_cerulean: upload("thk_ui_btn_cerulean", &s.btn_cerulean),
         btn_violet: upload("thk_ui_btn_violet", &s.btn_violet),
-        icon_brand: upload("thk_ui_icon_brand", &s.icon_brand),
-        icon_home: upload("thk_ui_icon_home", &s.icon_home),
-        icon_modpacks: upload("thk_ui_icon_modpacks", &s.icon_modpacks),
-        icon_servers: upload("thk_ui_icon_servers", &s.icon_servers),
-        icon_accounts: upload("thk_ui_icon_accounts", &s.icon_accounts),
-        icon_java: upload("thk_ui_icon_java", &s.icon_java),
-        icon_lan: upload("thk_ui_icon_lan", &s.icon_lan),
-        icon_settings: upload("thk_ui_icon_settings", &s.icon_settings),
-        icon_play: upload("thk_ui_icon_play", &s.icon_play),
-        icon_multiwindow: upload("thk_ui_icon_multiwindow", &s.icon_multiwindow),
-        icon_gamepad: upload("thk_ui_icon_gamepad", &s.icon_gamepad),
-        icon_rotate: upload("thk_ui_icon_rotate", &s.icon_rotate),
-        icon_folder: upload("thk_ui_icon_folder", &s.icon_folder),
-        icon_download: upload("thk_ui_icon_download", &s.icon_download),
-        icon_refresh: upload("thk_ui_icon_refresh", &s.icon_refresh),
-        icon_trash: upload("thk_ui_icon_trash", &s.icon_trash),
+        icons: UiAssetIcon::ALL
+            .iter()
+            .zip(s.icons.iter())
+            .map(|(&icon, img)| upload(icon.texture_name(), img))
+            .collect(),
     });
 
     ctx.data_mut(|d| d.insert_temp(cache_id, loaded.clone()));
@@ -275,7 +291,7 @@ pub fn paint_nine_slice_button(
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Projects an AI-crafted stylized 3D icon onto a real-time 3D perspective-tilted quad with floating motion.
+/// Projects a stylized 3D icon onto a real-time 3D perspective-tilted quad with floating motion.
 pub fn paint_tilted_ai_icon(
     painter: &egui::Painter,
     rect: Rect,

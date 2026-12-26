@@ -34,7 +34,15 @@ pub enum Icon3dKind {
     JavaReactor,
     LanRadar,
     SettingsGyro,
-    LaunchPrism,
+    ProfileCard,
+    WorldGlobe,
+    GitBranch,
+    ArchiveImport,
+    EulaScroll,
+    ModPuzzle,
+    PluginPlug,
+    ShaderPrism,
+    ResourcePack,
     #[cfg_attr(target_os = "android", allow(dead_code))]
     MultiWindow,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -44,6 +52,40 @@ pub enum Icon3dKind {
 }
 
 impl Icon3dKind {
+    #[cfg(test)]
+    pub const ALL: &'static [Self] = &[
+        Self::BrandVoxelCore,
+        Self::HomePortal,
+        Self::ModpackCrate,
+        Self::ServerBladeTower,
+        Self::AccountCharacter,
+        Self::JavaReactor,
+        Self::LanRadar,
+        Self::SettingsGyro,
+        Self::ProfileCard,
+        Self::WorldGlobe,
+        Self::GitBranch,
+        Self::ArchiveImport,
+        Self::EulaScroll,
+        Self::ModPuzzle,
+        Self::PluginPlug,
+        Self::ShaderPrism,
+        Self::ResourcePack,
+        Self::MultiWindow,
+        Self::MobileGamepad,
+        Self::ScreenRotate,
+    ];
+
+    pub fn for_content_kind(kind: thk_core::models::ContentKind) -> Self {
+        match kind {
+            thk_core::models::ContentKind::Modpack => Self::ModpackCrate,
+            thk_core::models::ContentKind::Mod => Self::ModPuzzle,
+            thk_core::models::ContentKind::Plugin => Self::PluginPlug,
+            thk_core::models::ContentKind::Shader => Self::ShaderPrism,
+            thk_core::models::ContentKind::ResourcePack => Self::ResourcePack,
+        }
+    }
+
     pub fn ai_asset(self) -> UiAssetIcon {
         match self {
             Self::BrandVoxelCore => UiAssetIcon::Brand,
@@ -54,7 +96,15 @@ impl Icon3dKind {
             Self::JavaReactor => UiAssetIcon::Java,
             Self::LanRadar => UiAssetIcon::Lan,
             Self::SettingsGyro => UiAssetIcon::Settings,
-            Self::LaunchPrism => UiAssetIcon::Play,
+            Self::ProfileCard => UiAssetIcon::Profile,
+            Self::WorldGlobe => UiAssetIcon::World,
+            Self::GitBranch => UiAssetIcon::Git,
+            Self::ArchiveImport => UiAssetIcon::ArchiveImport,
+            Self::EulaScroll => UiAssetIcon::Eula,
+            Self::ModPuzzle => UiAssetIcon::Mod,
+            Self::PluginPlug => UiAssetIcon::Plugin,
+            Self::ShaderPrism => UiAssetIcon::Shader,
+            Self::ResourcePack => UiAssetIcon::ResourcePack,
             Self::MultiWindow => UiAssetIcon::MultiWindow,
             Self::MobileGamepad => UiAssetIcon::Gamepad,
             Self::ScreenRotate => UiAssetIcon::Rotate,
@@ -75,10 +125,59 @@ pub enum VectorIcon {
     Trash,
     Save,
     Copy,
+    Paste,
+    Duplicate,
+    Edit,
     Shield,
     Terminal,
     Globe,
     Key,
+    KeyRotate,
+    Reset,
+    Minimize,
+    PowerExit,
+    ZipCompress,
+    ZipExtract,
+    ArrowUp,
+    RootDir,
+    Send,
+    ExternalLink,
+    Bookmark,
+    RoomSignal,
+    PingSignal,
+    GitBranch,
+    ImportPack,
+    FtpSync,
+    World,
+    ModPuzzle,
+    PluginPlug,
+    ShaderPrism,
+    ResourcePack,
+    Document,
+    Versions,
+    Skin,
+    Cape,
+    Elytra,
+    Users,
+    Ban,
+    Kick,
+    Pardon,
+    CheckCircle,
+    ErrorCircle,
+    InfoCircle,
+    Modrinth,
+    CurseForge,
+    Ftb,
+    Technic,
+    HomeNav,
+    ModpacksNav,
+    ServersNav,
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    AccountsNav,
+    Java,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    Gamepad,
+    LanRadar,
     Sparkles,
     ArrowLeft,
     ArrowRight,
@@ -95,15 +194,160 @@ pub enum VectorIcon {
 }
 
 impl VectorIcon {
-    pub fn ai_asset(self) -> Option<UiAssetIcon> {
+    #[cfg(test)]
+    pub const ALL: &'static [Self] = &[
+        Self::Play,
+        Self::Stop,
+        Self::Plus,
+        Self::Download,
+        Self::Upload,
+        Self::Folder,
+        Self::Search,
+        Self::Refresh,
+        Self::Trash,
+        Self::Save,
+        Self::Copy,
+        Self::Paste,
+        Self::Duplicate,
+        Self::Edit,
+        Self::Shield,
+        Self::Terminal,
+        Self::Globe,
+        Self::Key,
+        Self::KeyRotate,
+        Self::Reset,
+        Self::Minimize,
+        Self::PowerExit,
+        Self::ZipCompress,
+        Self::ZipExtract,
+        Self::ArrowUp,
+        Self::RootDir,
+        Self::Send,
+        Self::ExternalLink,
+        Self::Bookmark,
+        Self::RoomSignal,
+        Self::PingSignal,
+        Self::GitBranch,
+        Self::ImportPack,
+        Self::FtpSync,
+        Self::World,
+        Self::ModPuzzle,
+        Self::PluginPlug,
+        Self::ShaderPrism,
+        Self::ResourcePack,
+        Self::Document,
+        Self::Versions,
+        Self::Skin,
+        Self::Cape,
+        Self::Elytra,
+        Self::Users,
+        Self::Ban,
+        Self::Kick,
+        Self::Pardon,
+        Self::CheckCircle,
+        Self::ErrorCircle,
+        Self::InfoCircle,
+        Self::Modrinth,
+        Self::CurseForge,
+        Self::Ftb,
+        Self::Technic,
+        Self::HomeNav,
+        Self::ModpacksNav,
+        Self::ServersNav,
+        Self::AccountsNav,
+        Self::Java,
+        Self::Gamepad,
+        Self::LanRadar,
+        Self::Sparkles,
+        Self::ArrowLeft,
+        Self::ArrowRight,
+        Self::Wrench,
+        Self::Sliders,
+        Self::Chart,
+        Self::Cube,
+        Self::Grid,
+        Self::List,
+        Self::Image,
+        Self::Close,
+        Self::MultiWindow,
+    ];
+
+    pub fn ai_asset(self) -> UiAssetIcon {
         match self {
-            Self::Play => Some(UiAssetIcon::Play),
-            Self::Download => Some(UiAssetIcon::Download),
-            Self::Folder => Some(UiAssetIcon::Folder),
-            Self::Refresh => Some(UiAssetIcon::Refresh),
-            Self::Trash => Some(UiAssetIcon::Trash),
-            Self::MultiWindow => Some(UiAssetIcon::MultiWindow),
-            _ => None,
+            Self::Play => UiAssetIcon::Play,
+            Self::Stop => UiAssetIcon::Stop,
+            Self::Plus => UiAssetIcon::Plus,
+            Self::Download => UiAssetIcon::Download,
+            Self::Upload => UiAssetIcon::Upload,
+            Self::Folder => UiAssetIcon::Folder,
+            Self::Search => UiAssetIcon::Search,
+            Self::Refresh => UiAssetIcon::Refresh,
+            Self::Trash => UiAssetIcon::Trash,
+            Self::Save => UiAssetIcon::Save,
+            Self::Copy => UiAssetIcon::Copy,
+            Self::Paste => UiAssetIcon::Paste,
+            Self::Duplicate => UiAssetIcon::Duplicate,
+            Self::Edit => UiAssetIcon::Edit,
+            Self::Shield => UiAssetIcon::Shield,
+            Self::Terminal => UiAssetIcon::Terminal,
+            Self::Globe => UiAssetIcon::Globe,
+            Self::Key => UiAssetIcon::Key,
+            Self::KeyRotate => UiAssetIcon::RotateKey,
+            Self::Reset => UiAssetIcon::Reset,
+            Self::Minimize => UiAssetIcon::Minimize,
+            Self::PowerExit => UiAssetIcon::PowerExit,
+            Self::ZipCompress => UiAssetIcon::ZipCompress,
+            Self::ZipExtract => UiAssetIcon::ZipExtract,
+            Self::ArrowUp => UiAssetIcon::ArrowUp,
+            Self::RootDir => UiAssetIcon::RootDir,
+            Self::Send => UiAssetIcon::Send,
+            Self::ExternalLink => UiAssetIcon::ExternalLink,
+            Self::Bookmark => UiAssetIcon::Bookmark,
+            Self::RoomSignal => UiAssetIcon::RoomSignal,
+            Self::PingSignal => UiAssetIcon::Ping,
+            Self::GitBranch => UiAssetIcon::Git,
+            Self::ImportPack => UiAssetIcon::ArchiveImport,
+            Self::FtpSync => UiAssetIcon::FtpSync,
+            Self::World => UiAssetIcon::World,
+            Self::ModPuzzle => UiAssetIcon::Mod,
+            Self::PluginPlug => UiAssetIcon::Plugin,
+            Self::ShaderPrism => UiAssetIcon::Shader,
+            Self::ResourcePack => UiAssetIcon::ResourcePack,
+            Self::Document => UiAssetIcon::Document,
+            Self::Versions => UiAssetIcon::Versions,
+            Self::Skin => UiAssetIcon::Skin,
+            Self::Cape => UiAssetIcon::Cape,
+            Self::Elytra => UiAssetIcon::Elytra,
+            Self::Users => UiAssetIcon::Users,
+            Self::Ban => UiAssetIcon::Ban,
+            Self::Kick => UiAssetIcon::Kick,
+            Self::Pardon => UiAssetIcon::Pardon,
+            Self::CheckCircle => UiAssetIcon::CheckCircle,
+            Self::ErrorCircle => UiAssetIcon::ErrorCircle,
+            Self::InfoCircle => UiAssetIcon::InfoCircle,
+            Self::Modrinth => UiAssetIcon::ProviderModrinth,
+            Self::CurseForge => UiAssetIcon::ProviderCurseForge,
+            Self::Ftb => UiAssetIcon::ProviderFtb,
+            Self::Technic => UiAssetIcon::ProviderTechnic,
+            Self::HomeNav => UiAssetIcon::Home,
+            Self::ModpacksNav => UiAssetIcon::Modpacks,
+            Self::ServersNav => UiAssetIcon::Servers,
+            Self::AccountsNav => UiAssetIcon::Accounts,
+            Self::Java => UiAssetIcon::Java,
+            Self::Gamepad => UiAssetIcon::Gamepad,
+            Self::LanRadar => UiAssetIcon::Lan,
+            Self::Sparkles => UiAssetIcon::Sparkles,
+            Self::ArrowLeft => UiAssetIcon::ArrowLeft,
+            Self::ArrowRight => UiAssetIcon::ArrowRight,
+            Self::Wrench => UiAssetIcon::Wrench,
+            Self::Sliders => UiAssetIcon::Sliders,
+            Self::Chart => UiAssetIcon::Chart,
+            Self::Cube => UiAssetIcon::Cube,
+            Self::Grid => UiAssetIcon::Grid,
+            Self::List => UiAssetIcon::List,
+            Self::Image => UiAssetIcon::Image,
+            Self::Close => UiAssetIcon::Close,
+            Self::MultiWindow => UiAssetIcon::MultiWindow,
         }
     }
 }
@@ -534,25 +778,31 @@ pub fn build_icon_3d_scene(rect: Rect, kind: Icon3dKind, t: f32) -> Poly3dBuffer
                 Color32::WHITE,
             );
         }
-        Icon3dKind::LaunchPrism => {
-            let pulse = (t * 3.4).sin() * 0.08;
-            let xf = Mat4::from_translation(Vec3::new(pulse, 0.0, 0.0))
-                * Mat4::from_rotation_z(-0.22)
-                * Mat4::from_rotation_x(t * 2.6)
-                * Mat4::from_rotation_y(0.52);
+        Icon3dKind::ProfileCard
+        | Icon3dKind::WorldGlobe
+        | Icon3dKind::GitBranch
+        | Icon3dKind::ArchiveImport
+        | Icon3dKind::EulaScroll
+        | Icon3dKind::ModPuzzle
+        | Icon3dKind::PluginPlug
+        | Icon3dKind::ShaderPrism
+        | Icon3dKind::ResourcePack => {
+            let pulse = (t * 2.4).sin() * 0.08;
+            let xf = Mat4::from_translation(Vec3::new(0.0, pulse, 0.0))
+                * Mat4::from_rotation_x(0.32)
+                * Mat4::from_rotation_y(t * 1.3);
             buf.push_cuboid(
                 xf,
                 Vec3::ZERO,
-                Vec3::new(1.18, 0.56, 0.56),
+                Vec3::new(1.06, 0.86, 0.42),
                 ACCENT_EMERALD,
                 Color32::WHITE,
             );
-            let trail_xf = Mat4::from_translation(Vec3::new(-0.68 - pulse, 0.0, -0.2))
-                * Mat4::from_rotation_x(-t * 2.0);
+            let badge_xf = xf * Mat4::from_translation(Vec3::new(0.0, 0.0, 0.28));
             buf.push_cuboid(
-                trail_xf,
+                badge_xf,
                 Vec3::ZERO,
-                Vec3::new(0.32, 0.36, 0.36),
+                Vec3::new(0.48, 0.48, 0.16),
                 ACCENT_CYAN,
                 Color32::WHITE,
             );
@@ -771,389 +1021,16 @@ pub fn paint_icon_3d(ui: &mut Ui, size: f32, kind: Icon3dKind, active: bool) -> 
     resp
 }
 
-pub fn paint_vector_icon(painter: &egui::Painter, rect: Rect, icon: VectorIcon, color: Color32) {
-    let c = rect.center();
-    let r = rect.width().min(rect.height()) * 0.38;
-    let st = Stroke::new(1.75, color);
-
-    match icon {
-        VectorIcon::Play => {
-            let pts = vec![
-                pos2(c.x - r * 0.55, c.y - r * 0.78),
-                pos2(c.x + r * 0.85, c.y),
-                pos2(c.x - r * 0.55, c.y + r * 0.78),
-            ];
-            painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
-        }
-        VectorIcon::Stop => {
-            let sq = Rect::from_center_size(c, Vec2::splat(r * 1.3));
-            painter.rect_filled(sq, CornerRadius::same(2), color);
-        }
-        VectorIcon::Plus => {
-            painter.line_segment([pos2(c.x - r, c.y), pos2(c.x + r, c.y)], st);
-            painter.line_segment([pos2(c.x, c.y - r), pos2(c.x, c.y + r)], st);
-        }
-        VectorIcon::Download => {
-            painter.line_segment([pos2(c.x, c.y - r * 0.9), pos2(c.x, c.y + r * 0.45)], st);
-            painter.line_segment(
-                [
-                    pos2(c.x - r * 0.55, c.y - r * 0.05),
-                    pos2(c.x, c.y + r * 0.5),
-                ],
-                st,
-            );
-            painter.line_segment(
-                [
-                    pos2(c.x + r * 0.55, c.y - r * 0.05),
-                    pos2(c.x, c.y + r * 0.5),
-                ],
-                st,
-            );
-            painter.line_segment(
-                [
-                    pos2(c.x - r * 0.85, c.y + r * 0.85),
-                    pos2(c.x + r * 0.85, c.y + r * 0.85),
-                ],
-                st,
-            );
-        }
-        VectorIcon::Upload => {
-            painter.line_segment([pos2(c.x, c.y + r * 0.6), pos2(c.x, c.y - r * 0.65)], st);
-            painter.line_segment(
-                [
-                    pos2(c.x - r * 0.55, c.y - r * 0.1),
-                    pos2(c.x, c.y - r * 0.68),
-                ],
-                st,
-            );
-            painter.line_segment(
-                [
-                    pos2(c.x + r * 0.55, c.y - r * 0.1),
-                    pos2(c.x, c.y - r * 0.68),
-                ],
-                st,
-            );
-            painter.line_segment(
-                [
-                    pos2(c.x - r * 0.85, c.y + r * 0.88),
-                    pos2(c.x + r * 0.85, c.y + r * 0.88),
-                ],
-                st,
-            );
-        }
-        VectorIcon::Folder => {
-            let body = Rect::from_min_max(
-                pos2(c.x - r * 0.95, c.y - r * 0.45),
-                pos2(c.x + r * 0.95, c.y + r * 0.78),
-            );
-            painter.rect_stroke(body, CornerRadius::same(2), st, StrokeKind::Inside);
-            painter.line_segment(
-                [
-                    pos2(c.x - r * 0.9, c.y - r * 0.45),
-                    pos2(c.x - r * 0.25, c.y - r * 0.78),
-                ],
-                st,
-            );
-            painter.line_segment(
-                [
-                    pos2(c.x - r * 0.25, c.y - r * 0.78),
-                    pos2(c.x + r * 0.2, c.y - r * 0.45),
-                ],
-                st,
-            );
-        }
-        VectorIcon::Search => {
-            let gc = pos2(c.x - r * 0.18, c.y - r * 0.18);
-            painter.circle_stroke(gc, r * 0.62, st);
-            painter.line_segment(
-                [
-                    pos2(gc.x + r * 0.44, gc.y + r * 0.44),
-                    pos2(c.x + r * 0.85, c.y + r * 0.85),
-                ],
-                st,
-            );
-        }
-        VectorIcon::Refresh => {
-            painter.circle_stroke(c, r * 0.75, st);
-            painter.add(Shape::convex_polygon(
-                vec![
-                    pos2(c.x + r * 0.42, c.y - r * 0.95),
-                    pos2(c.x + r * 0.98, c.y - r * 0.55),
-                    pos2(c.x + r * 0.40, c.y - r * 0.35),
-                ],
-                color,
-                Stroke::NONE,
-            ));
-        }
-        VectorIcon::Trash => {
-            painter.line_segment(
-                [
-                    pos2(c.x - r * 0.85, c.y - r * 0.55),
-                    pos2(c.x + r * 0.85, c.y - r * 0.55),
-                ],
-                st,
-            );
-            let bin = Rect::from_min_max(
-                pos2(c.x - r * 0.62, c.y - r * 0.55),
-                pos2(c.x + r * 0.62, c.y + r * 0.85),
-            );
-            painter.rect_stroke(bin, CornerRadius::same(2), st, StrokeKind::Inside);
-        }
-        VectorIcon::Save => {
-            let sq = Rect::from_center_size(c, Vec2::splat(r * 1.65));
-            painter.rect_stroke(sq, CornerRadius::same(2), st, StrokeKind::Inside);
-            let inner = Rect::from_min_max(
-                pos2(c.x - r * 0.45, c.y - r * 0.82),
-                pos2(c.x + r * 0.45, c.y - r * 0.22),
-            );
-            painter.rect_filled(inner, CornerRadius::same(1), color);
-        }
-        VectorIcon::Copy => {
-            let back = Rect::from_min_max(
-                pos2(c.x - r * 0.78, c.y - r * 0.78),
-                pos2(c.x + r * 0.35, c.y + r * 0.35),
-            );
-            let front = Rect::from_min_max(
-                pos2(c.x - r * 0.32, c.y - r * 0.32),
-                pos2(c.x + r * 0.82, c.y + r * 0.82),
-            );
-            painter.rect_stroke(back, CornerRadius::same(2), st, StrokeKind::Inside);
-            painter.rect_stroke(front, CornerRadius::same(2), st, StrokeKind::Inside);
-        }
-        VectorIcon::Shield => {
-            let pts = vec![
-                pos2(c.x, c.y - r * 0.92),
-                pos2(c.x + r * 0.80, c.y - r * 0.50),
-                pos2(c.x + r * 0.58, c.y + r * 0.42),
-                pos2(c.x, c.y + r * 0.92),
-                pos2(c.x - r * 0.58, c.y + r * 0.42),
-                pos2(c.x - r * 0.80, c.y - r * 0.50),
-            ];
-            painter.add(Shape::closed_line(pts, st));
-        }
-        VectorIcon::Terminal => {
-            painter.line_segment(
-                [
-                    pos2(c.x - r * 0.78, c.y - r * 0.48),
-                    pos2(c.x - r * 0.18, c.y),
-                ],
-                st,
-            );
-            painter.line_segment(
-                [
-                    pos2(c.x - r * 0.18, c.y),
-                    pos2(c.x - r * 0.78, c.y + r * 0.48),
-                ],
-                st,
-            );
-            painter.line_segment(
-                [
-                    pos2(c.x + r * 0.05, c.y + r * 0.52),
-                    pos2(c.x + r * 0.82, c.y + r * 0.52),
-                ],
-                st,
-            );
-        }
-        VectorIcon::Globe => {
-            painter.circle_stroke(c, r * 0.86, st);
-            painter.line_segment([pos2(c.x - r * 0.84, c.y), pos2(c.x + r * 0.84, c.y)], st);
-            painter.line_segment([pos2(c.x, c.y - r * 0.84), pos2(c.x, c.y + r * 0.84)], st);
-        }
-        VectorIcon::Key => {
-            let ring_c = pos2(c.x - r * 0.35, c.y);
-            painter.circle_stroke(ring_c, r * 0.45, st);
-            painter.line_segment(
-                [pos2(ring_c.x + r * 0.45, c.y), pos2(c.x + r * 0.88, c.y)],
-                st,
-            );
-            painter.line_segment(
-                [
-                    pos2(c.x + r * 0.62, c.y),
-                    pos2(c.x + r * 0.62, c.y + r * 0.36),
-                ],
-                st,
-            );
-        }
-        VectorIcon::Sparkles => {
-            let pts = vec![
-                pos2(c.x, c.y - r * 0.92),
-                pos2(c.x + r * 0.26, c.y - r * 0.26),
-                pos2(c.x + r * 0.92, c.y),
-                pos2(c.x + r * 0.26, c.y + r * 0.26),
-                pos2(c.x, c.y + r * 0.92),
-                pos2(c.x - r * 0.26, c.y + r * 0.26),
-                pos2(c.x - r * 0.92, c.y),
-                pos2(c.x - r * 0.26, c.y - r * 0.26),
-            ];
-            painter.add(Shape::closed_line(pts, st));
-        }
-        VectorIcon::ArrowLeft => {
-            painter.line_segment([pos2(c.x + r * 0.75, c.y), pos2(c.x - r * 0.68, c.y)], st);
-            painter.line_segment(
-                [
-                    pos2(c.x - r * 0.18, c.y - r * 0.55),
-                    pos2(c.x - r * 0.72, c.y),
-                ],
-                st,
-            );
-            painter.line_segment(
-                [
-                    pos2(c.x - r * 0.18, c.y + r * 0.55),
-                    pos2(c.x - r * 0.72, c.y),
-                ],
-                st,
-            );
-        }
-        VectorIcon::ArrowRight => {
-            painter.line_segment([pos2(c.x - r * 0.75, c.y), pos2(c.x + r * 0.68, c.y)], st);
-            painter.line_segment(
-                [
-                    pos2(c.x + r * 0.18, c.y - r * 0.55),
-                    pos2(c.x + r * 0.72, c.y),
-                ],
-                st,
-            );
-            painter.line_segment(
-                [
-                    pos2(c.x + r * 0.18, c.y + r * 0.55),
-                    pos2(c.x + r * 0.72, c.y),
-                ],
-                st,
-            );
-        }
-        VectorIcon::Wrench => {
-            painter.line_segment(
-                [
-                    pos2(c.x - r * 0.72, c.y + r * 0.72),
-                    pos2(c.x + r * 0.35, c.y - r * 0.35),
-                ],
-                Stroke::new(2.0, color),
-            );
-            painter.circle_stroke(pos2(c.x + r * 0.45, c.y - r * 0.45), r * 0.42, st);
-        }
-        VectorIcon::Sliders => {
-            for (idx, ox) in [-0.58f32, 0.0, 0.58].into_iter().enumerate() {
-                let x = c.x + r * ox;
-                painter.line_segment([pos2(x, c.y - r * 0.8), pos2(x, c.y + r * 0.8)], st);
-                let ky = if idx == 1 {
-                    c.y - r * 0.3
-                } else {
-                    c.y + r * 0.25
-                };
-                painter.circle_filled(pos2(x, ky), r * 0.24, color);
-            }
-        }
-        VectorIcon::Chart => {
-            for (ox, h) in [(-0.62f32, 0.45f32), (0.0, 0.85), (0.62, 0.68)] {
-                let x = c.x + r * ox;
-                let bar = Rect::from_min_max(
-                    pos2(x - r * 0.18, c.y + r * 0.8 - r * 1.6 * h),
-                    pos2(x + r * 0.18, c.y + r * 0.8),
-                );
-                painter.rect_filled(bar, CornerRadius::same(1), color);
-            }
-        }
-        VectorIcon::Cube => {
-            let top = vec![
-                pos2(c.x, c.y - r * 0.90),
-                pos2(c.x + r * 0.82, c.y - r * 0.42),
-                pos2(c.x, c.y + r * 0.06),
-                pos2(c.x - r * 0.82, c.y - r * 0.42),
-            ];
-            painter.add(Shape::closed_line(top, st));
-            painter.line_segment([pos2(c.x, c.y + r * 0.06), pos2(c.x, c.y + r * 0.92)], st);
-            painter.line_segment(
-                [
-                    pos2(c.x - r * 0.82, c.y - r * 0.42),
-                    pos2(c.x - r * 0.82, c.y + r * 0.45),
-                ],
-                st,
-            );
-            painter.line_segment(
-                [
-                    pos2(c.x + r * 0.82, c.y - r * 0.42),
-                    pos2(c.x + r * 0.82, c.y + r * 0.45),
-                ],
-                st,
-            );
-            painter.line_segment(
-                [
-                    pos2(c.x - r * 0.82, c.y + r * 0.45),
-                    pos2(c.x, c.y + r * 0.92),
-                ],
-                st,
-            );
-            painter.line_segment(
-                [
-                    pos2(c.x + r * 0.82, c.y + r * 0.45),
-                    pos2(c.x, c.y + r * 0.92),
-                ],
-                st,
-            );
-        }
-        VectorIcon::Grid => {
-            for gx in [-0.46f32, 0.46] {
-                for gy in [-0.46f32, 0.46] {
-                    let sq = Rect::from_center_size(
-                        pos2(c.x + r * gx, c.y + r * gy),
-                        Vec2::splat(r * 0.66),
-                    );
-                    painter.rect_stroke(sq, CornerRadius::same(1), st, StrokeKind::Inside);
-                }
-            }
-        }
-        VectorIcon::List => {
-            for gy in [-0.56f32, 0.0, 0.56] {
-                let y = c.y + r * gy;
-                painter.circle_filled(pos2(c.x - r * 0.72, y), r * 0.16, color);
-                painter.line_segment([pos2(c.x - r * 0.34, y), pos2(c.x + r * 0.85, y)], st);
-            }
-        }
-        VectorIcon::Image => {
-            let frame = Rect::from_min_max(
-                pos2(c.x - r * 0.90, c.y - r * 0.72),
-                pos2(c.x + r * 0.90, c.y + r * 0.72),
-            );
-            painter.rect_stroke(frame, CornerRadius::same(2), st, StrokeKind::Inside);
-            painter.circle_filled(pos2(c.x - r * 0.40, c.y - r * 0.28), r * 0.18, color);
-            let peaks = vec![
-                pos2(c.x - r * 0.75, c.y + r * 0.55),
-                pos2(c.x - r * 0.22, c.y - r * 0.02),
-                pos2(c.x + r * 0.14, c.y + r * 0.32),
-                pos2(c.x + r * 0.48, c.y - r * 0.12),
-                pos2(c.x + r * 0.78, c.y + r * 0.55),
-            ];
-            painter.add(Shape::line(peaks, st));
-        }
-        VectorIcon::Close => {
-            painter.line_segment(
-                [
-                    pos2(c.x - r * 0.68, c.y - r * 0.68),
-                    pos2(c.x + r * 0.68, c.y + r * 0.68),
-                ],
-                st,
-            );
-            painter.line_segment(
-                [
-                    pos2(c.x + r * 0.68, c.y - r * 0.68),
-                    pos2(c.x - r * 0.68, c.y + r * 0.68),
-                ],
-                st,
-            );
-        }
-        VectorIcon::MultiWindow => {
-            let back = Rect::from_min_max(
-                pos2(c.x - r * 0.85, c.y - r * 0.75),
-                pos2(c.x + r * 0.35, c.y + r * 0.25),
-            );
-            let front = Rect::from_min_max(
-                pos2(c.x - r * 0.30, c.y - r * 0.25),
-                pos2(c.x + r * 0.88, c.y + r * 0.78),
-            );
-            painter.rect_stroke(back, CornerRadius::same(2), st, StrokeKind::Inside);
-            painter.rect_stroke(front, CornerRadius::same(2), st, StrokeKind::Inside);
-        }
-    }
+pub fn paint_vector_icon(painter: &egui::Painter, rect: Rect, icon: VectorIcon, _color: Color32) {
+    paint_tilted_ai_icon(
+        painter,
+        rect,
+        icon.ai_asset(),
+        0.0,
+        0.0,
+        0.0,
+        Color32::WHITE,
+    );
 }
 
 pub fn paint_gaming_3d_backdrop(ui: &Ui, rect: Rect, dark_mode: bool, has_custom_bg: bool) {
@@ -1623,29 +1500,21 @@ pub fn tactile_button_3d(
         } else {
             draw_rect.center().x
         };
-        if let Some(ai_ic) = ic.ai_asset() {
-            let sz = match style {
-                ButtonStyle3d::HeroLaunch | ButtonStyle3d::HeroStop => 20.0,
-                _ => 17.0,
-            };
-            let ic_rect = Rect::from_center_size(pos2(ic_center_x, content_cy), Vec2::splat(sz));
-            let yaw = hover_t * 0.16;
-            paint_tilted_ai_icon(
-                &content_painter,
-                ic_rect,
-                ai_ic,
-                -hover_t * 0.08,
-                yaw,
-                0.0,
-                Color32::WHITE,
-            );
-        } else {
-            let ic_rect = Rect::from_center_size(pos2(ic_center_x, content_cy), Vec2::splat(15.0));
-            if let Some(sc) = shadow_col {
-                paint_vector_icon(&content_painter, ic_rect.translate(vec2(0.0, 1.0)), ic, sc);
-            }
-            paint_vector_icon(&content_painter, ic_rect, ic, text_col);
-        }
+        let sz = match style {
+            ButtonStyle3d::HeroLaunch | ButtonStyle3d::HeroStop => 20.0,
+            _ => 17.0,
+        };
+        let ic_rect = Rect::from_center_size(pos2(ic_center_x, content_cy), Vec2::splat(sz));
+        let yaw = hover_t * 0.16;
+        paint_tilted_ai_icon(
+            &content_painter,
+            ic_rect,
+            ic.ai_asset(),
+            -hover_t * 0.08,
+            yaw,
+            0.0,
+            Color32::WHITE,
+        );
         start_x + icon_space
     } else {
         start_x
@@ -1776,27 +1645,15 @@ pub fn sliding_pill_tabs<T: Copy + PartialEq>(
                     };
                     let ic_rect =
                         Rect::from_center_size(pos2(rect.left() + 14.0, cy), Vec2::splat(13.5));
-                    if let Some(ai_ic) = icon.ai_asset() {
-                        paint_tilted_ai_icon(
-                            ui.painter(),
-                            ic_rect.expand(1.5),
-                            ai_ic,
-                            0.0,
-                            0.0,
-                            0.0,
-                            Color32::WHITE,
-                        );
-                    } else {
-                        if is_sel {
-                            paint_vector_icon(
-                                ui.painter(),
-                                ic_rect.translate(vec2(0.0, 1.0)),
-                                icon,
-                                Color32::from_rgba_unmultiplied(12, 28, 44, 165),
-                            );
-                        }
-                        paint_vector_icon(ui.painter(), ic_rect, icon, fg);
-                    }
+                    paint_tilted_ai_icon(
+                        ui.painter(),
+                        ic_rect.expand(1.5),
+                        icon.ai_asset(),
+                        0.0,
+                        0.0,
+                        0.0,
+                        Color32::WHITE,
+                    );
                     let txt_painter = ui
                         .painter()
                         .with_clip_rect(ui.clip_rect().intersect(rect.shrink2(vec2(4.0, 0.0))));
