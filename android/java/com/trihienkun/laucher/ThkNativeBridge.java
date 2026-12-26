@@ -73,6 +73,15 @@ public final class ThkNativeBridge {
         String detail
     );
 
+    public static native void nativeSetPendingInstallApk(
+        String filesDir,
+        String apkPath
+    );
+
+    public static native String nativeTakePendingInstallApk(
+        String filesDir
+    );
+
     public static native void nativeReportClipboardText(
         String filesDir,
         String target,

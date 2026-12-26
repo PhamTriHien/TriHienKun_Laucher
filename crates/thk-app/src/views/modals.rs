@@ -2311,13 +2311,15 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
         .tr("Cài đặt Hệ thống & Cập nhật", "System Settings & Updates")
         .to_string();
     let safe_rect = crate::views::safe_content_rect(ctx);
+    let compact_portrait = crate::views::is_compact_portrait(safe_rect);
     let init_rect = centered_window_rect(ctx, vec2(650.0, 580.0));
     egui::Window::new(title)
         .id(egui::Id::unique("thk_modal_settings"))
         .default_rect(init_rect)
         .min_size(vec2(300.0, 290.0).min(init_rect.size()))
+        .max_size(safe_rect.size())
         .collapsible(false)
-        .resizable(true)
+        .resizable(!compact_portrait)
         .constrain_to(safe_rect)
         .open(&mut open)
         .show(ctx, |ui| {
@@ -2330,18 +2332,6 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.set_max_width(modal_w);
-                    ui.horizontal(|ui| {
-                        paint_icon_3d(ui, 36.0, Icon3dKind::SettingsGyro, true);
-                        ui.label(
-                            RichText::new(app.i18n.tr(
-                                "Trung tâm Tuỳ chỉnh Hệ thống",
-                                "System Control Center",
-                            ))
-                            .size(15.5)
-                            .strong(),
-                        );
-                    });
-                    ui.add_space(6.0);
                     let narrow_slider_cap = (modal_w - 155.0).clamp(56.0, 150.0);
                     if ui.spacing().slider_width > narrow_slider_cap {
                         ui.spacing_mut().slider_width = narrow_slider_cap;
@@ -2444,6 +2434,7 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                 }
                             });
 
+                            #[cfg(not(target_os = "android"))]
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(app.i18n.tr("Khi đóng cửa sổ:", "On Close:"));
                                 changed |= ui
@@ -2714,19 +2705,22 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                             .changed();
                             ui.add_space(4.0);
 
-                            let hide_lbl = app
-                                .i18n
-                                .tr(
-                                    "Ẩn Launcher khi vào game và tự hiện lại khi thoát game",
-                                    "Hide launcher while playing and restore on game exit",
+                            #[cfg(not(target_os = "android"))]
+                            {
+                                let hide_lbl = app
+                                    .i18n
+                                    .tr(
+                                        "Ẩn Launcher khi vào game và tự hiện lại khi thoát game",
+                                        "Hide launcher while playing and restore on game exit",
+                                    )
+                                    .to_string();
+                                changed |= crate::views::wrapped_checkbox(
+                                    ui,
+                                    &mut app.settings.hide_launcher_on_launch,
+                                    hide_lbl,
                                 )
-                                .to_string();
-                            changed |= crate::views::wrapped_checkbox(
-                                ui,
-                                &mut app.settings.hide_launcher_on_launch,
-                                hide_lbl,
-                            )
-                            .changed();
+                                .changed();
+                            }
 
                             let logs_lbl = app
                                 .i18n
@@ -2742,19 +2736,22 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                             )
                             .changed();
 
-                            let prio_lbl = app
-                                .i18n
-                                .tr(
-                                    "Tăng độ ưu tiên CPU cho tiến trình game",
-                                    "Boost game process CPU priority",
+                            #[cfg(not(target_os = "android"))]
+                            {
+                                let prio_lbl = app
+                                    .i18n
+                                    .tr(
+                                        "Tăng độ ưu tiên CPU cho tiến trình game",
+                                        "Boost game process CPU priority",
+                                    )
+                                    .to_string();
+                                changed |= crate::views::wrapped_checkbox(
+                                    ui,
+                                    &mut app.settings.high_process_priority,
+                                    prio_lbl,
                                 )
-                                .to_string();
-                            changed |= crate::views::wrapped_checkbox(
-                                ui,
-                                &mut app.settings.high_process_priority,
-                                prio_lbl,
-                            )
-                            .changed();
+                                .changed();
+                            }
 
                             ui.horizontal_wrapped(|ui| {
                                 let sfx_lbl = app
@@ -2811,48 +2808,51 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                 });
                             }
 
-                            let rpc_lbl = app
-                                .i18n
-                                .tr(
-                                    "Hiển thị trạng thái chơi trên Discord Rich Presence",
-                                    "Broadcast playing status via Discord Rich Presence",
+                            #[cfg(not(target_os = "android"))]
+                            {
+                                let rpc_lbl = app
+                                    .i18n
+                                    .tr(
+                                        "Hiển thị trạng thái chơi trên Discord Rich Presence",
+                                        "Broadcast playing status via Discord Rich Presence",
+                                    )
+                                    .to_string();
+                                changed |= crate::views::wrapped_checkbox(
+                                    ui,
+                                    &mut app.settings.discord_rpc_enabled,
+                                    rpc_lbl,
                                 )
-                                .to_string();
-                            changed |= crate::views::wrapped_checkbox(
-                                ui,
-                                &mut app.settings.discord_rpc_enabled,
-                                rpc_lbl,
-                            )
-                            .changed();
+                                .changed();
 
-                            if app.settings.discord_rpc_enabled {
-                                let mut cid_buf =
-                                    app.settings.discord_client_id.clone().unwrap_or_default();
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(app.i18n.tr(
-                                        "Discord App ID (tuỳ chọn):",
-                                        "Discord App ID (optional):",
-                                    ));
-                                    let cid_w =
-                                        220.0_f32.min((ui.max_rect().width() - 16.0).max(72.0));
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut cid_buf)
-                                                .hint_text(app.i18n.tr(
-                                                    "Mặc định tích hợp sẵn",
-                                                    "Built-in default",
-                                                ))
-                                                .desired_width(cid_w),
-                                        )
-                                        .changed()
-                                    {
-                                        app.settings.discord_client_id = (!cid_buf
-                                            .trim()
-                                            .is_empty())
-                                        .then(|| cid_buf.trim().to_string());
-                                        changed = true;
-                                    }
-                                });
+                                if app.settings.discord_rpc_enabled {
+                                    let mut cid_buf =
+                                        app.settings.discord_client_id.clone().unwrap_or_default();
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(app.i18n.tr(
+                                            "Discord App ID (tuỳ chọn):",
+                                            "Discord App ID (optional):",
+                                        ));
+                                        let cid_w =
+                                            220.0_f32.min((ui.max_rect().width() - 16.0).max(72.0));
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut cid_buf)
+                                                    .hint_text(app.i18n.tr(
+                                                        "Mặc định tích hợp sẵn",
+                                                        "Built-in default",
+                                                    ))
+                                                    .desired_width(cid_w),
+                                            )
+                                            .changed()
+                                        {
+                                            app.settings.discord_client_id = (!cid_buf
+                                                .trim()
+                                                .is_empty())
+                                            .then(|| cid_buf.trim().to_string());
+                                            changed = true;
+                                        }
+                                    });
+                                }
                             }
                         },
                     );
@@ -2874,6 +2874,9 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                 .size(14.5)
                                 .strong(),
                             );
+                            let cache_tasks_busy = !app.active_tasks.is_empty()
+                                || app.updater.downloading
+                                || app.updater.applying;
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(app.i18n.tr("Dung lượng cache tạm:", "Temporary Cache:"));
                                 badge(ui, &format_bytes(app.cached_dir_bytes), ACCENT_AMBER);
@@ -2887,31 +2890,36 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                     app.refresh_cache_size();
                                     app.refresh_recovery_artifacts(false);
                                 }
-                                if !app.confirm_clear_cache {
-                                    if danger_icon_button(
-                                        ui,
-                                        VectorIcon::Trash,
-                                        app.i18n.tr("Dọn sạch Cache", "Clear Cache"),
-                                    )
-                                    .clicked()
-                                    {
-                                        app.confirm_clear_cache = true;
+                                ui.add_enabled_ui(!cache_tasks_busy, |ui| {
+                                    if !app.confirm_clear_cache {
+                                        if danger_icon_button(
+                                            ui,
+                                            VectorIcon::Trash,
+                                            app.i18n.tr("Dọn sạch Cache", "Clear Cache"),
+                                        )
+                                        .clicked()
+                                        {
+                                            app.confirm_clear_cache = true;
+                                        }
+                                    } else {
+                                        if danger_icon_button(
+                                            ui,
+                                            VectorIcon::Trash,
+                                            app.i18n
+                                                .tr("Xác nhận xóa Cache", "Confirm Clear Cache"),
+                                        )
+                                        .clicked()
+                                        {
+                                            app.clear_app_cache();
+                                        }
+                                        if secondary_button(ui, app.i18n.t("common.cancel"))
+                                            .clicked()
+                                        {
+                                            app.confirm_clear_cache = false;
+                                        }
                                     }
-                                } else {
-                                    if danger_icon_button(
-                                        ui,
-                                        VectorIcon::Trash,
-                                        app.i18n
-                                            .tr("Xác nhận xóa Cache", "Confirm Clear Cache"),
-                                    )
-                                    .clicked()
-                                    {
-                                        app.clear_app_cache();
-                                    }
-                                    if secondary_button(ui, app.i18n.t("common.cancel")).clicked() {
-                                        app.confirm_clear_cache = false;
-                                    }
-                                }
+                                });
+                                #[cfg(not(target_os = "android"))]
                                 if secondary_icon_button(
                                     ui,
                                     VectorIcon::Folder,
@@ -2959,21 +2967,41 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                     );
                                 });
                                 let snapshot = app.recovery_artifacts.clone();
+                                let rec_name_w = (ui.available_width() - 24.0).max(120.0);
                                 for item in snapshot.iter().take(6) {
                                     let kind_lbl = match item.kind {
-                                        RecoveryArtifactKind::ModpackStaging => "Modpack Staging",
-                                        RecoveryArtifactKind::ContentBatchStaging => "Addon Staging",
-                                        RecoveryArtifactKind::UpdaterBackup => "Updater Backup",
-                                        RecoveryArtifactKind::UpdaterFailed => "Updater Failed",
-                                        RecoveryArtifactKind::UpdaterLock => "Updater Lock",
+                                        RecoveryArtifactKind::ModpackStaging => {
+                                            app.i18n.tr("Tạm Modpack", "Modpack Staging")
+                                        }
+                                        RecoveryArtifactKind::ContentBatchStaging => {
+                                            app.i18n.tr("Tạm Addon", "Addon Staging")
+                                        }
+                                        RecoveryArtifactKind::UpdaterBackup => {
+                                            app.i18n.tr("Sao lưu cập nhật", "Update Backup")
+                                        }
+                                        RecoveryArtifactKind::UpdaterFailed => {
+                                            app.i18n.tr("Cập nhật lỗi", "Failed Update")
+                                        }
+                                        RecoveryArtifactKind::UpdaterStaging => {
+                                            app.i18n.tr("Tệp cập nhật tạm", "Update Staging")
+                                        }
+                                        RecoveryArtifactKind::UpdaterLock => {
+                                            app.i18n.tr("Khóa cập nhật", "Update Lock")
+                                        }
                                     };
+                                    let display_name = item
+                                        .path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| item.path.display().to_string());
                                     ui.horizontal_wrapped(|ui| {
                                         badge(ui, kind_lbl, ACCENT_CYAN);
-                                        ui.label(
-                                            RichText::new(item.path.display().to_string())
-                                                .size(11.2)
-                                                .weak(),
+                                        crate::views::bounded_wrap_label(
+                                            ui,
+                                            RichText::new(display_name).size(11.2).weak(),
+                                            rec_name_w,
                                         );
+                                        #[cfg(not(target_os = "android"))]
                                         if secondary_icon_button(
                                             ui,
                                             VectorIcon::Folder,
@@ -3064,8 +3092,8 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                     egui::TextEdit::singleline(&mut cf_buf)
                                         .password(true)
                                         .hint_text(app.i18n.tr(
-                                            "$2a$10$... (Để trống nếu dùng chế độ mặc định)",
-                                            "$2a$10$... (Leave blank for default public access)",
+                                            "Để trống để dùng chế độ mặc định",
+                                            "Leave blank for default public access",
                                         ))
                                         .desired_width(f32::INFINITY),
                                 )
@@ -3086,25 +3114,30 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                         ACCENT_CYAN,
                         Margin::same(12),
                         |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new(app.i18n.tr(
-                                    "Cập nhật Tự động",
-                                    "Automatic Updates",
-                                ))
-                                .size(14.5)
-                                .strong(),
-                            );
+                            let card_w = ui.available_width();
+                            ui.set_width(card_w);
                             ui.horizontal_wrapped(|ui| {
-                                ui.label("GitHub Repo:");
-                                let repo_w =
-                                    230.0_f32.min((ui.max_rect().width() - 16.0).max(72.0));
-                                changed |= ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut app.settings.github_repo)
-                                            .desired_width(repo_w),
-                                    )
-                                    .changed();
+                                ui.label(
+                                    RichText::new(app.i18n.tr(
+                                        "Cập nhật Tự động",
+                                        "Automatic Updates",
+                                    ))
+                                    .size(14.5)
+                                    .strong(),
+                                );
+                                badge(
+                                    ui,
+                                    &format!("v{}", env!("CARGO_PKG_VERSION")),
+                                    ACCENT_BLUE,
+                                );
+                                if let Some(ref rel) = app.updater.available {
+                                    ui.label(RichText::new("→").size(12.5).strong());
+                                    badge(ui, &rel.tag_name, ACCENT_EMERALD);
+                                }
+                            });
+
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
                                 let auto_upd_lbl = app
                                     .i18n
                                     .tr("Tự kiểm tra khi mở", "Check on startup")
@@ -3115,9 +3148,6 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                     auto_upd_lbl,
                                 )
                                 .changed();
-                            });
-
-                            ui.horizontal_wrapped(|ui| {
                                 let auto_dl_lbl = app
                                     .i18n
                                     .tr(
@@ -3149,9 +3179,18 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                 }
                             });
 
-                            ui.horizontal(|ui| {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
                                 if app.updater.checking {
                                     ui.spinner();
+                                    ui.label(
+                                        RichText::new(app.i18n.tr(
+                                            "Đang kiểm tra bản cập nhật mới...",
+                                            "Checking for updates...",
+                                        ))
+                                        .size(12.0)
+                                        .weak(),
+                                    );
                                 } else if secondary_icon_button(
                                     ui,
                                     VectorIcon::Search,
@@ -3162,29 +3201,90 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                     app.check_app_updates();
                                 }
                             });
+
                             if let Some(ref st) = app.updater.status_line {
-                                ui.add_space(4.0);
-                                let st_col = if app.updater.last_error {
-                                    ACCENT_RED
-                                } else if app.updater.available.is_some() {
-                                    ACCENT_EMERALD
-                                } else {
-                                    ui.visuals().weak_text_color()
-                                };
-                                ui.label(RichText::new(st).size(12.0).color(st_col));
+                                if !app.updater.checking {
+                                    ui.add_space(4.0);
+                                    let st_col = if app.updater.last_error {
+                                        ACCENT_RED
+                                    } else if app.updater.downloaded_file.is_some()
+                                        || app.updater.available.is_some()
+                                    {
+                                        ACCENT_EMERALD
+                                    } else {
+                                        ui.visuals().weak_text_color()
+                                    };
+                                    crate::views::bounded_wrap_label(
+                                        ui,
+                                        RichText::new(st).size(12.0).color(st_col),
+                                        card_w,
+                                    );
+                                }
                             }
 
                             if let Some(rel) = app.updater.available.clone() {
-                                ui.add_space(4.0);
+                                ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
                                     badge(ui, &rel.tag_name, ACCENT_EMERALD);
-                                    ui.label(format!(
-                                        "{} ({})",
-                                        rel.asset_name,
-                                        format_bytes(rel.asset_size)
-                                    ));
-                                    if app.updater.downloading {
+                                    if rel.asset_size > 0 {
+                                        badge(ui, &format_bytes(rel.asset_size), ACCENT_CYAN);
+                                    }
+                                });
+
+                                if app.updater.downloading {
+                                    let task_prog =
+                                        app.active_tasks.get("app-update").map(|t| &t.progress);
+                                    let pct = task_prog.map(|p| p.percent).unwrap_or(0.0);
+                                    ui.add_space(6.0);
+                                    paint_glowing_progress_bar(
+                                        ui,
+                                        (pct / 100.0).clamp(0.0, 1.0),
+                                        (card_w - 4.0).max(96.0),
+                                        12.0,
+                                    );
+                                    let detail = if let Some(prog) = task_prog {
+                                        if prog.total_bytes > 0 {
+                                            format!(
+                                                "{:.0}% • {} / {} • {}/s",
+                                                pct.clamp(0.0, 100.0),
+                                                format_bytes(prog.downloaded_bytes),
+                                                format_bytes(prog.total_bytes),
+                                                format_bytes(prog.bytes_per_sec)
+                                            )
+                                        } else {
+                                            format!(
+                                                "{:.0}% • {}/s",
+                                                pct.clamp(0.0, 100.0),
+                                                format_bytes(prog.bytes_per_sec)
+                                            )
+                                        }
+                                    } else {
+                                        app.i18n
+                                            .tr("Đang kết nối tải xuống...", "Connecting...")
+                                            .to_string()
+                                    };
+                                    ui.add_space(2.0);
+                                    crate::views::bounded_wrap_label(
+                                        ui,
+                                        RichText::new(detail).size(11.5).weak(),
+                                        card_w,
+                                    );
+                                }
+
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if app.updater.applying {
                                         ui.spinner();
+                                        ui.label(
+                                            RichText::new(app.i18n.tr(
+                                                "Đang tiến hành cài đặt...",
+                                                "Installing update...",
+                                            ))
+                                            .size(12.2)
+                                            .strong()
+                                            .color(ACCENT_EMERALD),
+                                        );
+                                    } else if app.updater.downloading {
                                         if danger_icon_button(
                                             ui,
                                             VectorIcon::Close,
@@ -3194,77 +3294,152 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                         {
                                             app.cancel_app_update_download();
                                         }
+                                    } else if app.updater.downloaded_file.is_some() {
+                                        let apply_label = if cfg!(target_os = "android") {
+                                            app.i18n.tr("Cài đặt bản cập nhật", "Install Update")
+                                        } else {
+                                            app.i18n.tr(
+                                                "Áp dụng & Khởi động lại ngay",
+                                                "Apply & Restart Now",
+                                            )
+                                        };
+                                        if primary_icon_button(
+                                            ui,
+                                            VectorIcon::Sparkles,
+                                            apply_label,
+                                        )
+                                        .clicked()
+                                        {
+                                            app.apply_verified_app_update();
+                                        }
                                     } else if primary_icon_button(
                                         ui,
                                         VectorIcon::Download,
-                                        app.i18n.tr(
-                                            "Tải bản cập nhật",
-                                            "Download Update",
-                                        ),
+                                        app.i18n.tr("Tải bản cập nhật", "Download Update"),
                                     )
                                     .clicked()
                                     {
                                         app.download_verified_app_update();
                                     }
+
                                     if secondary_icon_button(
                                         ui,
                                         VectorIcon::ExternalLink,
-                                        app.i18n.tr("Xem Release", "Release Notes"),
+                                        app.i18n.tr("Xem chi tiết", "Release Notes"),
                                     )
                                     .clicked()
                                     {
-                                        let _ = crate::dialogs::open_external_url(&rel.html_url);
+                                        if let Err(err) =
+                                            crate::dialogs::open_external_url(&rel.html_url)
+                                        {
+                                            app.push_toast(
+                                                crate::state::ToastKind::Error,
+                                                err.to_string(),
+                                            );
+                                        }
+                                    }
+                                    #[cfg(not(target_os = "android"))]
+                                    if app.updater.downloaded_file.is_some()
+                                        && secondary_icon_button(
+                                            ui,
+                                            VectorIcon::Folder,
+                                            app.i18n.tr(
+                                                "Mở thư mục bản cập nhật",
+                                                "Open Update Folder",
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        app.open_updates_folder();
                                     }
                                 });
+
                                 if !rel.release_notes.is_empty() {
                                     let plain_notes =
                                         crate::updater::format_release_notes_plain(
                                             &rel.release_notes,
                                         );
                                     if !plain_notes.is_empty() {
-                                        ui.label(RichText::new(plain_notes).size(11.5).weak());
+                                        ui.add_space(6.0);
+                                        Frame::group(ui.style())
+                                            .corner_radius(egui::CornerRadius::same(8))
+                                            .inner_margin(Margin::symmetric(8, 6))
+                                            .show(ui, |ui| {
+                                                let notes_w = (card_w - 24.0).max(96.0);
+                                                ui.set_width(notes_w);
+                                                ScrollArea::vertical()
+                                                    .id_salt("settings_release_notes_scroll")
+                                                    .max_height(130.0)
+                                                    .auto_shrink([false, true])
+                                                    .show(ui, |ui| {
+                                                        crate::views::bounded_wrap_label(
+                                                            ui,
+                                                            RichText::new(plain_notes)
+                                                                .size(11.5)
+                                                                .weak(),
+                                                            notes_w,
+                                                        );
+                                                    });
+                                            });
                                     }
                                 }
-                            }
-
-                            if let Some(ref dl_file) = app.updater.downloaded_file.clone() {
+                            } else if app.updater.downloaded_file.is_some() {
                                 ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}: {}",
-                                        app.i18n.tr("Sẵn sàng cài đặt", "Verified & Ready"),
-                                        dl_file.path.display()
-                                    ))
-                                    .size(11.5)
-                                    .color(ACCENT_EMERALD),
-                                );
                                 ui.horizontal_wrapped(|ui| {
-                                    let apply_label = if cfg!(target_os = "android") {
-                                        app.i18n.tr("Cài đặt bản cập nhật", "Install Update")
+                                    if app.updater.applying {
+                                        ui.spinner();
                                     } else {
-                                        app.i18n.tr(
-                                            "Áp dụng & Khởi động lại ngay",
-                                            "Apply & Restart Now",
+                                        let apply_label = if cfg!(target_os = "android") {
+                                            app.i18n.tr("Cài đặt bản cập nhật", "Install Update")
+                                        } else {
+                                            app.i18n.tr(
+                                                "Áp dụng & Khởi động lại ngay",
+                                                "Apply & Restart Now",
+                                            )
+                                        };
+                                        if primary_icon_button(
+                                            ui,
+                                            VectorIcon::Sparkles,
+                                            apply_label,
                                         )
-                                    };
-                                    if primary_icon_button(ui, VectorIcon::Sparkles, apply_label)
                                         .clicked()
-                                    {
-                                        app.apply_verified_app_update();
-                                    }
-                                    #[cfg(not(target_os = "android"))]
-                                    if secondary_icon_button(
-                                        ui,
-                                        VectorIcon::Folder,
-                                        app.i18n
-                                            .tr("Mở thư mục bản cập nhật", "Open Update Folder"),
-                                    )
-                                    .clicked()
-                                    {
-                                        app.open_updates_folder();
+                                        {
+                                            app.apply_verified_app_update();
+                                        }
                                     }
                                 });
                             }
+
+                            ui.add_space(4.0);
+                            egui::CollapsingHeader::new(
+                                RichText::new(app.i18n.tr(
+                                    "Nguồn cập nhật (nâng cao)",
+                                    "Update source (advanced)",
+                                ))
+                                .size(11.8)
+                                .weak(),
+                            )
+                            .id_salt("settings_updater_repo_advanced")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(app.i18n.tr("Kho GitHub:", "GitHub Repo:"));
+                                    let repo_w =
+                                        230.0_f32.min((ui.max_rect().width() - 16.0).max(72.0));
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut app.settings.github_repo,
+                                            )
+                                            .desired_width(repo_w),
+                                        )
+                                        .changed()
+                                    {
+                                        app.invalidate_updater_state_for_repo_change();
+                                        changed = true;
+                                    }
+                                });
+                            });
                         },
                     );
                 });

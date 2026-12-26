@@ -19,7 +19,8 @@ use crate::overlay_engine::{
     overlay_reload_controls, overlay_set_ime_open, overlay_set_window_focus,
 };
 use crate::protocol::{
-    read_saved_orientation, resolve_launch_orientation, write_apk_install_event_atomic,
+    read_saved_orientation, resolve_launch_orientation, set_pending_install_apk_atomic,
+    take_pending_install_apk_if_fresh, write_apk_install_event_atomic,
     write_clipboard_read_event_atomic, write_focus_mode_atomic, AndroidPermissionSnapshot,
 };
 use jni_sys::{
@@ -241,6 +242,46 @@ pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_native
             write_apk_install_event_atomic(Path::new(dir.trim()), &status_str, &detail_str);
         }
     });
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_nativeSetPendingInstallApk(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    files_dir: jstring,
+    apk_path: jstring,
+) {
+    run_jni_void(env, || {
+        let dir = jstring_to_string(env, files_dir);
+        let path_str = jstring_to_string(env, apk_path);
+        if !dir.trim().is_empty() {
+            set_pending_install_apk_atomic(Path::new(dir.trim()), &path_str);
+        }
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_nativeTakePendingInstallApk(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    files_dir: jstring,
+) -> jstring {
+    if !is_env_valid(env) {
+        return std::ptr::null_mut();
+    }
+    let _ = clear_pending_exception(env);
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        let dir = jstring_to_string(env, files_dir);
+        let value = if dir.trim().is_empty() {
+            String::new()
+        } else {
+            take_pending_install_apk_if_fresh(Path::new(dir.trim()), 600).unwrap_or_default()
+        };
+        new_jni_string(env, &value)
+    }))
+    .unwrap_or(std::ptr::null_mut());
+    let _ = clear_pending_exception(env);
+    out
 }
 
 #[no_mangle]

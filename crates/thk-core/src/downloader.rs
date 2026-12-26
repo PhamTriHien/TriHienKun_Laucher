@@ -14,8 +14,17 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-pub const USER_AGENT: &str =
-    "TriHienKun-Laucher/1.0.0 (Pure-Rust; https://github.com/PhamTriHien/TriHienKun_Laucher)";
+pub const USER_AGENT: &str = concat!(
+    "TriHienKun-Laucher/",
+    env!("CARGO_PKG_VERSION"),
+    " (Pure-Rust; https://github.com/PhamTriHien/TriHienKun_Laucher)"
+);
+
+#[derive(Debug, Clone)]
+pub enum ConditionalJsonResponse<T> {
+    NotModified,
+    Modified { data: T, etag: Option<String> },
+}
 
 #[derive(Debug, Clone)]
 pub struct DownloadTask {
@@ -105,6 +114,29 @@ fn is_transient_reqwest_error(err: &reqwest::Error) -> bool {
         return is_transient_status(status);
     }
     err.is_timeout() || err.is_body()
+}
+
+fn is_github_rate_limited(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> bool {
+    if status != reqwest::StatusCode::FORBIDDEN {
+        return false;
+    }
+    headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "0")
+}
+
+fn parse_content_range_total(header_val: &str, expected_start: u64) -> Option<u64> {
+    let rest = header_val.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_str, _end_str) = range_part.split_once('-')?;
+    if start_str.trim().parse::<u64>().ok()? != expected_start {
+        return None;
+    }
+    total_part.trim().parse::<u64>().ok()
 }
 
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
@@ -239,6 +271,76 @@ impl DownloadManager {
         Ok(resp.json::<T>().await?)
     }
 
+    pub async fn get_json_conditional<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        if_none_match: Option<&str>,
+    ) -> ThkResult<ConditionalJsonResponse<T>> {
+        let mut last_status_err: Option<reqwest::Error> = None;
+        for backoff_ms in RETRY_BACKOFFS_MS
+            .iter()
+            .copied()
+            .map(Some)
+            .chain(std::iter::once(None))
+        {
+            let mut req = self.client.get(url).timeout(METADATA_REQUEST_TIMEOUT);
+            for &(k, v) in headers {
+                req = req.header(k, v);
+            }
+            if let Some(etag) = if_none_match.map(str::trim).filter(|e| !e.is_empty()) {
+                req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+            }
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status == reqwest::StatusCode::NOT_MODIFIED {
+                        return Ok(ConditionalJsonResponse::NotModified);
+                    }
+                    if is_github_rate_limited(status, resp.headers()) {
+                        return Err(ThkError::InvalidInput(
+                            "GitHub API rate limit exceeded; please retry later.".into(),
+                        ));
+                    }
+                    if status.is_success() {
+                        let etag = resp
+                            .headers()
+                            .get(reqwest::header::ETAG)
+                            .and_then(|v| v.to_str().ok())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let data = resp.json::<T>().await?;
+                        return Ok(ConditionalJsonResponse::Modified { data, etag });
+                    }
+                    let retry_after = parse_retry_after(resp.headers());
+                    let err = resp.error_for_status().unwrap_err();
+                    if let Some(ms) = backoff_ms.filter(|_| is_transient_status(status)) {
+                        last_status_err = Some(err);
+                        let delay = retry_after.unwrap_or_else(|| Duration::from_millis(ms));
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(err.into());
+                }
+                Err(err) => {
+                    if let Some(ms) = backoff_ms.filter(|_| is_transient_reqwest_error(&err)) {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        continue;
+                    }
+                    if err.status().is_none() {
+                        if let Some(prev) = last_status_err {
+                            return Err(prev.into());
+                        }
+                    }
+                    return Err(err.into());
+                }
+            }
+        }
+        Err(ThkError::InvalidInput(format!(
+            "Exhausted retries for {url}"
+        )))
+    }
+
     pub async fn needs_download(task: &DownloadTask) -> bool {
         if task.force_overwrite {
             return true;
@@ -343,6 +445,7 @@ impl DownloadManager {
         F: FnMut(u64, u64, u64),
     {
         let cancellation = cancel.cloned().unwrap_or_default();
+        let tmp_path = temp_part_path(&task.dest);
         let mut last_status_err: Option<ThkError> = None;
 
         for backoff_ms in RETRY_BACKOFFS_MS
@@ -352,19 +455,21 @@ impl DownloadManager {
             .chain(std::iter::once(None))
         {
             if cancellation.is_cancelled() {
+                let _ = fs::remove_file(&tmp_path).await;
                 return Err(ThkError::Cancelled);
             }
             match self
-                .download_from_url_once(url, task, &cancellation, on_chunk)
+                .download_from_url_once(url, task, &tmp_path, &cancellation, on_chunk)
                 .await
             {
                 Ok((written, _)) => return Ok(written),
-                Err((ThkError::Cancelled, _)) => return Err(ThkError::Cancelled),
+                Err((ThkError::Cancelled, _)) => {
+                    let _ = fs::remove_file(&tmp_path).await;
+                    return Err(ThkError::Cancelled);
+                }
                 Err((err, retry_hint)) => {
-                    let retryable = match &err {
-                        ThkError::Network(net_err) => is_transient_reqwest_error(net_err),
-                        _ => retry_hint.is_some(),
-                    };
+                    let retryable = retry_hint.is_some()
+                        || matches!(&err, ThkError::Network(net_err) if is_transient_reqwest_error(net_err));
                     if let ThkError::Network(ref net_err) = err {
                         if net_err.status().is_some() {
                             last_status_err = Some(ThkError::InvalidInput(net_err.to_string()));
@@ -379,10 +484,14 @@ impl DownloadManager {
                         }
                         tokio::select! {
                             biased;
-                            _ = cancellation.cancelled() => return Err(ThkError::Cancelled),
+                            _ = cancellation.cancelled() => {
+                                let _ = fs::remove_file(&tmp_path).await;
+                                return Err(ThkError::Cancelled);
+                            }
                             _ = tokio::time::sleep(delay) => continue,
                         }
                     }
+                    let _ = fs::remove_file(&tmp_path).await;
                     if let ThkError::Network(ref net_err) = err {
                         if net_err.status().is_none() {
                             if let Some(prev) = last_status_err {
@@ -394,6 +503,7 @@ impl DownloadManager {
                 }
             }
         }
+        let _ = fs::remove_file(&tmp_path).await;
         Err(last_status_err.unwrap_or_else(|| {
             ThkError::InvalidInput(format!("Download exhausted retries for '{}'", task.label))
         }))
@@ -403,6 +513,7 @@ impl DownloadManager {
         &self,
         url: &str,
         task: &DownloadTask,
+        tmp_path: &Path,
         cancellation: &CancellationToken,
         on_chunk: &mut F,
     ) -> Result<(u64, Option<Duration>), (ThkError, Option<Duration>)>
@@ -415,29 +526,91 @@ impl DownloadManager {
                 .map_err(|e| (ThkError::from(e), None))?;
         }
 
-        let tmp_path = temp_part_path(&task.dest);
+        let existing_len = fs::metadata(tmp_path).await.map(|m| m.len()).unwrap_or(0);
+        let attempt_resume = existing_len > 0
+            && task
+                .expected_size
+                .is_none_or(|expected| existing_len < expected);
+
+        let mut req = self.client.get(url);
+        if attempt_resume {
+            req = req.header(reqwest::header::RANGE, format!("bytes={existing_len}-"));
+        }
+
         let raw_resp = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err((ThkError::Cancelled, None)),
-            response = self.client.get(url).send() => response.map_err(|e| (ThkError::from(e), None))?,
+            response = req.send() => response.map_err(|e| (ThkError::from(e), None))?,
         };
         let status = raw_resp.status();
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && attempt_resume {
+            let _ = fs::remove_file(tmp_path).await;
+            on_chunk(0, 0, task.expected_size.unwrap_or(0));
+            return Err((
+                ThkError::InvalidInput(format!(
+                    "Range reset required while resuming '{}'",
+                    task.label
+                )),
+                Some(Duration::from_millis(50)),
+            ));
+        }
         if !status.is_success() {
             let retry_after = parse_retry_after(raw_resp.headers());
             let err = raw_resp.error_for_status().unwrap_err();
             return Err((ThkError::from(err), retry_after));
         }
-        let resp = raw_resp;
-        let total = resp.content_length().or(task.expected_size).unwrap_or(0);
 
-        let mut file = File::create(&tmp_path)
-            .await
-            .map_err(|e| (ThkError::from(e), None))?;
+        let resumed_total = if attempt_resume && status == reqwest::StatusCode::PARTIAL_CONTENT {
+            raw_resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| parse_content_range_total(v, existing_len))
+        } else {
+            None
+        };
+        let resumed = attempt_resume
+            && status == reqwest::StatusCode::PARTIAL_CONTENT
+            && resumed_total.is_some();
+
+        let resp = raw_resp;
+        let total = if resumed {
+            resumed_total
+                .or_else(|| resp.content_length().map(|rem| existing_len + rem))
+                .or(task.expected_size)
+                .unwrap_or(0)
+        } else {
+            resp.content_length().or(task.expected_size).unwrap_or(0)
+        };
+
+        let mut file = if resumed {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(tmp_path)
+                .await
+                .map_err(|e| (ThkError::from(e), None))?
+        } else {
+            if existing_len > 0 {
+                on_chunk(0, 0, total);
+            }
+            File::create(tmp_path)
+                .await
+                .map_err(|e| (ThkError::from(e), None))?
+        };
         let mut stream = resp.bytes_stream();
-        let mut sha1_hasher = task.expected_sha1.as_ref().map(|_| Sha1::new());
-        let mut sha256_hasher = task.expected_sha256.as_ref().map(|_| Sha256::new());
-        let mut sha512_hasher = task.expected_sha512.as_ref().map(|_| Sha512::new());
-        let mut downloaded = 0u64;
+        let mut sha1_hasher = (!resumed)
+            .then(|| task.expected_sha1.as_ref().map(|_| Sha1::new()))
+            .flatten();
+        let mut sha256_hasher = (!resumed)
+            .then(|| task.expected_sha256.as_ref().map(|_| Sha256::new()))
+            .flatten();
+        let mut sha512_hasher = (!resumed)
+            .then(|| task.expected_sha512.as_ref().map(|_| Sha512::new()))
+            .flatten();
+        let mut downloaded = if resumed { existing_len } else { 0u64 };
+        if resumed {
+            on_chunk(0, downloaded, total);
+        }
 
         let write_res: Result<(), (ThkError, Option<Duration>)> = async {
             loop {
@@ -458,7 +631,14 @@ impl DownloadManager {
                         }
                     }
                 };
-                let chunk = chunk_res.map_err(|e| (ThkError::from(e), None))?;
+                let chunk = chunk_res.map_err(|e| {
+                    let retry_hint = if e.is_body() || e.is_decode() || e.is_timeout() {
+                        Some(Duration::from_millis(RETRY_BACKOFFS_MS[0]))
+                    } else {
+                        None
+                    };
+                    (ThkError::from(e), retry_hint)
+                })?;
                 file.write_all(&chunk)
                     .await
                     .map_err(|e| (ThkError::from(e), None))?;
@@ -485,13 +665,15 @@ impl DownloadManager {
 
         drop(file);
         if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp_path).await;
+            if matches!(err.0, ThkError::Cancelled) {
+                let _ = fs::remove_file(tmp_path).await;
+            }
             return Err(err);
         }
 
         if let Some(expected) = task.expected_size {
             if downloaded != expected {
-                let _ = fs::remove_file(&tmp_path).await;
+                let _ = fs::remove_file(tmp_path).await;
                 return Err((
                     ThkError::InvalidInput(format!(
                         "Download size mismatch for '{}': expected {expected} bytes, received {downloaded}",
@@ -502,57 +684,104 @@ impl DownloadManager {
             }
         }
 
-        if let (Some(expected), Some(hasher)) = (&task.expected_sha1, sha1_hasher) {
-            let actual = hex::encode(hasher.finalize());
-            if !actual.eq_ignore_ascii_case(expected.trim()) {
-                let _ = fs::remove_file(&tmp_path).await;
-                return Err((
-                    ThkError::HashMismatch {
-                        file: task.label.clone(),
-                        expected: expected.trim().to_ascii_lowercase(),
-                        actual,
-                    },
-                    None,
-                ));
+        if resumed {
+            let verify_path = tmp_path.to_path_buf();
+            let exp_sha1 = task.expected_sha1.clone();
+            let exp_sha256 = task.expected_sha256.clone();
+            let exp_sha512 = task.expected_sha512.clone();
+            let label = task.label.clone();
+            let hash_res = tokio::task::spawn_blocking(move || -> ThkResult<()> {
+                if let Some(expected) = exp_sha1 {
+                    let actual = crate::hash::sha1_file(&verify_path)?;
+                    if !actual.eq_ignore_ascii_case(expected.trim()) {
+                        return Err(ThkError::HashMismatch {
+                            file: label,
+                            expected: expected.trim().to_ascii_lowercase(),
+                            actual,
+                        });
+                    }
+                }
+                if let Some(expected) = exp_sha256 {
+                    let actual = crate::hash::sha256_file(&verify_path)?;
+                    if !actual.eq_ignore_ascii_case(expected.trim()) {
+                        return Err(ThkError::HashMismatch {
+                            file: label,
+                            expected: expected.trim().to_ascii_lowercase(),
+                            actual,
+                        });
+                    }
+                }
+                if let Some(expected) = exp_sha512 {
+                    let actual = crate::hash::sha512_file(&verify_path)?;
+                    if !actual.eq_ignore_ascii_case(expected.trim()) {
+                        return Err(ThkError::HashMismatch {
+                            file: label,
+                            expected: expected.trim().to_ascii_lowercase(),
+                            actual,
+                        });
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| (ThkError::InvalidInput(e.to_string()), None))?;
+            if let Err(err) = hash_res {
+                let _ = fs::remove_file(tmp_path).await;
+                return Err((err, None));
             }
-        }
-
-        if let (Some(expected), Some(hasher)) = (&task.expected_sha256, sha256_hasher) {
-            let actual = hex::encode(hasher.finalize());
-            if !actual.eq_ignore_ascii_case(expected.trim()) {
-                let _ = fs::remove_file(&tmp_path).await;
-                return Err((
-                    ThkError::HashMismatch {
-                        file: task.label.clone(),
-                        expected: expected.trim().to_ascii_lowercase(),
-                        actual,
-                    },
-                    None,
-                ));
+        } else {
+            if let (Some(expected), Some(hasher)) = (&task.expected_sha1, sha1_hasher) {
+                let actual = hex::encode(hasher.finalize());
+                if !actual.eq_ignore_ascii_case(expected.trim()) {
+                    let _ = fs::remove_file(tmp_path).await;
+                    return Err((
+                        ThkError::HashMismatch {
+                            file: task.label.clone(),
+                            expected: expected.trim().to_ascii_lowercase(),
+                            actual,
+                        },
+                        None,
+                    ));
+                }
             }
-        }
 
-        if let (Some(expected), Some(hasher)) = (&task.expected_sha512, sha512_hasher) {
-            let actual = hex::encode(hasher.finalize());
-            if !actual.eq_ignore_ascii_case(expected.trim()) {
-                let _ = fs::remove_file(&tmp_path).await;
-                return Err((
-                    ThkError::HashMismatch {
-                        file: task.label.clone(),
-                        expected: expected.trim().to_ascii_lowercase(),
-                        actual,
-                    },
-                    None,
-                ));
+            if let (Some(expected), Some(hasher)) = (&task.expected_sha256, sha256_hasher) {
+                let actual = hex::encode(hasher.finalize());
+                if !actual.eq_ignore_ascii_case(expected.trim()) {
+                    let _ = fs::remove_file(tmp_path).await;
+                    return Err((
+                        ThkError::HashMismatch {
+                            file: task.label.clone(),
+                            expected: expected.trim().to_ascii_lowercase(),
+                            actual,
+                        },
+                        None,
+                    ));
+                }
+            }
+
+            if let (Some(expected), Some(hasher)) = (&task.expected_sha512, sha512_hasher) {
+                let actual = hex::encode(hasher.finalize());
+                if !actual.eq_ignore_ascii_case(expected.trim()) {
+                    let _ = fs::remove_file(tmp_path).await;
+                    return Err((
+                        ThkError::HashMismatch {
+                            file: task.label.clone(),
+                            expected: expected.trim().to_ascii_lowercase(),
+                            actual,
+                        },
+                        None,
+                    ));
+                }
             }
         }
 
         if cancellation.is_cancelled() {
-            let _ = fs::remove_file(&tmp_path).await;
+            let _ = fs::remove_file(tmp_path).await;
             return Err((ThkError::Cancelled, None));
         }
-        if let Err(err) = fs::rename(&tmp_path, &task.dest).await {
-            let _ = fs::remove_file(&tmp_path).await;
+        if let Err(err) = fs::rename(tmp_path, &task.dest).await {
+            let _ = fs::remove_file(tmp_path).await;
             return Err((err.into(), None));
         }
         Ok((downloaded, None))
@@ -575,9 +804,16 @@ impl DownloadManager {
         }
 
         let total_bytes_est: u64 = tasks.iter().filter_map(|t| t.expected_size).sum();
+        let total_bytes_atomic = Arc::new(AtomicU64::new(total_bytes_est));
         let completed_files = Arc::new(AtomicUsize::new(0));
         let downloaded_bytes = Arc::new(AtomicU64::new(0));
         let meter = Arc::new(SpeedMeter::new());
+        let last_emit = Arc::new(Mutex::new((
+            Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
+            0u64,
+        )));
         let phase_str = phase.to_string();
         let cb = Arc::new(on_progress);
         let worker_limit = concurrency
@@ -589,43 +825,99 @@ impl DownloadManager {
 
         let mut downloads = futures_util::stream::iter(tasks.into_iter().map(|task| {
             let mgr = self.clone();
+            let total_est = Arc::clone(&total_bytes_atomic);
             let completed = Arc::clone(&completed_files);
             let dl_bytes = Arc::clone(&downloaded_bytes);
             let meter = Arc::clone(&meter);
+            let last_emit = Arc::clone(&last_emit);
             let cb = Arc::clone(&cb);
             let phase_name = phase_str.clone();
             let cancel_tok = batch_cancel.clone();
 
             async move {
                 let label = task.label.clone();
+                let mut prev_file_dl = 0u64;
+                let mut dynamic_total_added = task.expected_size.is_some();
+                let mut emitted_first_chunk = false;
                 let res = mgr
-                    .download_single(&task, Some(&cancel_tok), |delta, _file_dl, _file_tot| {
-                        if delta > 0 {
-                            let cur_bytes = dl_bytes.fetch_add(delta, Ordering::Relaxed) + delta;
-                            let speed = meter.record_delta(delta);
-                            let done = completed.load(Ordering::Relaxed);
-                            let pct = if total_bytes_est > 0 {
-                                ((cur_bytes as f64 / total_bytes_est as f64) * 100.0).min(99.9)
-                                    as f32
+                    .download_single(&task, Some(&cancel_tok), |delta, file_dl, file_tot| {
+                        if !dynamic_total_added && file_tot > 0 {
+                            total_est.fetch_add(file_tot, Ordering::Relaxed);
+                            dynamic_total_added = true;
+                        }
+                        let cur_bytes = if file_dl >= prev_file_dl {
+                            let added = file_dl - prev_file_dl;
+                            prev_file_dl = file_dl;
+                            if added > 0 {
+                                dl_bytes.fetch_add(added, Ordering::Relaxed) + added
                             } else {
-                                ((done as f32 / total_files as f32) * 100.0).min(99.9)
+                                dl_bytes.load(Ordering::Relaxed)
+                            }
+                        } else {
+                            let rewound = prev_file_dl - file_dl;
+                            prev_file_dl = file_dl;
+                            loop {
+                                let cur = dl_bytes.load(Ordering::Relaxed);
+                                let next = cur.saturating_sub(rewound);
+                                if dl_bytes
+                                    .compare_exchange_weak(
+                                        cur,
+                                        next,
+                                        Ordering::Relaxed,
+                                        Ordering::Relaxed,
+                                    )
+                                    .is_ok()
+                                {
+                                    break next;
+                                }
+                            }
+                        };
+
+                        if delta > 0 {
+                            let speed = meter.record_delta(delta);
+                            let force_first = !emitted_first_chunk;
+                            emitted_first_chunk = true;
+                            let should_emit = {
+                                let mut guard = last_emit.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.1 = guard.1.saturating_add(delta);
+                                let now = Instant::now();
+                                if force_first
+                                    || now.duration_since(guard.0) >= Duration::from_millis(80)
+                                    || guard.1 >= 262_144
+                                {
+                                    guard.0 = now;
+                                    guard.1 = 0;
+                                    true
+                                } else {
+                                    false
+                                }
                             };
-                            cb(DownloadProgress {
-                                phase: phase_name.clone(),
-                                message: label.clone(),
-                                completed_files: done,
-                                total_files,
-                                downloaded_bytes: cur_bytes,
-                                total_bytes: total_bytes_est,
-                                bytes_per_sec: speed,
-                                percent: pct,
-                            });
+                            if should_emit {
+                                let done = completed.load(Ordering::Relaxed);
+                                let cur_total = total_est.load(Ordering::Relaxed);
+                                let pct = if cur_total > 0 {
+                                    ((cur_bytes as f64 / cur_total as f64) * 100.0).min(99.9) as f32
+                                } else {
+                                    ((done as f32 / total_files as f32) * 100.0).min(99.9)
+                                };
+                                cb(DownloadProgress {
+                                    phase: phase_name.clone(),
+                                    message: label.clone(),
+                                    completed_files: done,
+                                    total_files,
+                                    downloaded_bytes: cur_bytes,
+                                    total_bytes: cur_total,
+                                    bytes_per_sec: speed,
+                                    percent: pct,
+                                });
+                            }
                         }
                     })
                     .await?;
 
                 let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
                 let cur_bytes = dl_bytes.load(Ordering::Relaxed);
+                let cur_total = total_est.load(Ordering::Relaxed);
                 let speed = meter.record_delta(0);
                 let pct = (done as f32 / total_files as f32) * 100.0;
                 cb(DownloadProgress {
@@ -634,7 +926,7 @@ impl DownloadManager {
                     completed_files: done,
                     total_files,
                     downloaded_bytes: cur_bytes.max(res),
-                    total_bytes: total_bytes_est,
+                    total_bytes: cur_total.max(res),
                     bytes_per_sec: speed,
                     percent: pct,
                 });
@@ -877,6 +1169,103 @@ mod tests {
             .unwrap();
         assert_eq!(written, 7);
         assert_eq!(fs::read(&dest).await.unwrap(), b"updated");
+        server.await.unwrap();
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn range_resume_and_conditional_etag_work_without_double_counting() {
+        let root = std::env::temp_dir().join(format!("thk-resume-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).await.unwrap();
+        let dest = root.join("update.bin");
+        let payload = b"0123456789abcdef";
+        let expected_sha256 = hex::encode(Sha256::digest(payload));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/update.bin");
+        let server = tokio::spawn(async move {
+            // Attempt 1: send first 6 bytes then close mid-stream (incomplete body)
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut req1 = [0u8; 2048];
+            let _ = s1.read(&mut req1).await.unwrap();
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n012345",
+            )
+            .await
+            .unwrap();
+            drop(s1);
+
+            // Attempt 2: expect Range: bytes=6- and respond 206 Partial Content with tail
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let mut req2 = [0u8; 2048];
+            let n2 = s2.read(&mut req2).await.unwrap();
+            let req2_txt = String::from_utf8_lossy(&req2[..n2]).to_ascii_lowercase();
+            assert!(
+                req2_txt.contains("range: bytes=6-"),
+                "expected Range resume header, got: {req2_txt}"
+            );
+            s2.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-15/16\r\nContent-Length: 10\r\nConnection: close\r\n\r\n6789abcdef",
+            )
+            .await
+            .unwrap();
+            drop(s2);
+
+            // Conditional JSON test: 200 with ETag, then 304 Not Modified on If-None-Match
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let mut req3 = [0u8; 2048];
+            let _ = s3.read(&mut req3).await.unwrap();
+            s3.write_all(
+                b"HTTP/1.1 200 OK\r\nETag: \"v18-etag\"\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+            )
+            .await
+            .unwrap();
+            drop(s3);
+
+            let (mut s4, _) = listener.accept().await.unwrap();
+            let mut req4 = [0u8; 2048];
+            let n4 = s4.read(&mut req4).await.unwrap();
+            let req4_txt = String::from_utf8_lossy(&req4[..n4]).to_ascii_lowercase();
+            assert!(req4_txt.contains("if-none-match: \"v18-etag\""));
+            s4.write_all(b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let mut task = DownloadTask::new(url, dest.clone());
+        task.expected_sha256 = Some(expected_sha256);
+        let mgr = DownloadManager::new().unwrap();
+        let max_seen_bytes = Arc::new(AtomicU64::new(0));
+        let max_seen_total = Arc::new(AtomicU64::new(0));
+        let bytes_probe = Arc::clone(&max_seen_bytes);
+        let total_probe = Arc::clone(&max_seen_total);
+        mgr.download_batch("app-update", vec![task], 1, None, move |p| {
+            bytes_probe.fetch_max(p.downloaded_bytes, Ordering::Relaxed);
+            total_probe.fetch_max(p.total_bytes, Ordering::Relaxed);
+        })
+        .await
+        .unwrap();
+        assert_eq!(fs::read(&dest).await.unwrap(), payload);
+        assert_eq!(max_seen_bytes.load(Ordering::Relaxed), 16);
+        assert_eq!(max_seen_total.load(Ordering::Relaxed), 16);
+
+        let api_url = format!("http://{addr}/releases");
+        let first: ConditionalJsonResponse<Vec<serde_json::Value>> =
+            mgr.get_json_conditional(&api_url, &[], None).await.unwrap();
+        let etag = match first {
+            ConditionalJsonResponse::Modified { data, etag } => {
+                assert!(data.is_empty());
+                etag.expect("expected ETag header")
+            }
+            ConditionalJsonResponse::NotModified => panic!("expected Modified on first fetch"),
+        };
+        let second: ConditionalJsonResponse<Vec<serde_json::Value>> = mgr
+            .get_json_conditional(&api_url, &[], Some(&etag))
+            .await
+            .unwrap();
+        assert!(matches!(second, ConditionalJsonResponse::NotModified));
+
         server.await.unwrap();
         fs::remove_dir_all(root).await.unwrap();
     }

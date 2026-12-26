@@ -51,13 +51,33 @@ try {
         throw 'Staged update SHA-256 does not match the verified download.'
     }
 
-    [System.IO.File]::Replace($config.staged, $config.destination, $config.backup)
+    $replaceAttempt = 0
+    while ($true) {
+        try {
+            [System.IO.File]::Replace($config.staged, $config.destination, $config.backup)
+            break
+        } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+            $replaceAttempt++
+            if ($replaceAttempt -ge 8) {
+                throw
+            }
+            Start-Sleep -Milliseconds 200
+        }
+    }
     $staged = $false
     $replaced = $true
-    $process = Start-Process -FilePath $config.destination -WorkingDirectory ([System.IO.Path]::GetDirectoryName($config.destination)) -PassThru
+    $workDir = [System.IO.Path]::GetDirectoryName($config.destination)
+    $process = Start-Process -FilePath $config.destination -WorkingDirectory $workDir -PassThru
     $replaced = $false
     Write-UpdateLog "Update applied; started process $($process.Id). Backup: $($config.backup)"
     $process.Dispose()
+    try {
+        if (Test-Path -LiteralPath $config.source) {
+            [System.IO.File]::Delete($config.source)
+        }
+    } catch {
+        Write-UpdateLog "Could not remove downloaded source file: $($_.Exception.Message)"
+    }
     exit 0
 } catch {
     $failure = $_.Exception.Message

@@ -4,6 +4,8 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const GLFW_MOD_SHIFT: i32 = 0x1;
 pub const GLFW_MOD_CONTROL: i32 = 0x2;
@@ -57,6 +59,7 @@ pub struct NetworkSnapshotJson {
 pub struct BridgeCommandJson {
     pub op: String,
     pub enabled: bool,
+    pub hidden: bool,
     pub overlay: bool,
     pub status: String,
     pub session_id: String,
@@ -73,6 +76,13 @@ pub struct BridgeCommandJson {
 pub struct ApkInstallEventJson {
     pub status: String,
     pub detail: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct PendingInstallApkJson {
+    pub apk_path: String,
+    pub created_epoch_secs: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -386,6 +396,8 @@ pub fn write_focus_mode_atomic(files_dir: &Path, mode: &str) {
     );
 }
 
+static APK_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
 pub fn write_apk_install_event_atomic(files_dir: &Path, status: &str, detail: &str) {
     let payload = ApkInstallEventJson {
         status: status.trim().to_string(),
@@ -394,13 +406,73 @@ pub fn write_apk_install_event_atomic(files_dir: &Path, status: &str, detail: &s
     let Ok(bytes) = serde_json::to_vec(&payload) else {
         return;
     };
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let seq = APK_EVENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!("apk_install_event_{ts_ms:016}_{seq:06}.tmp");
+    let final_name = format!("apk_install_event_{ts_ms:016}_{seq:06}.json");
     let bridge_dir = files_dir.join(".thk_bridge");
+    let _ = write_atomic_bytes(&bridge_dir, &tmp_name, &final_name, &bytes);
+}
+
+pub fn set_pending_install_apk_atomic(files_dir: &Path, apk_path: &str) {
+    let bridge_dir = files_dir.join(".thk_bridge");
+    let dst = bridge_dir.join("pending_install_apk.json");
+    let trimmed = apk_path.trim();
+    if trimmed.is_empty() {
+        let _ = fs::remove_file(&dst);
+        return;
+    }
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let payload = PendingInstallApkJson {
+        apk_path: trimmed.to_string(),
+        created_epoch_secs: now_secs,
+    };
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
     let _ = write_atomic_bytes(
         &bridge_dir,
-        "apk_install_event.tmp",
-        "apk_install_event.json",
+        "pending_install_apk.tmp",
+        "pending_install_apk.json",
         &bytes,
     );
+}
+
+pub fn take_pending_install_apk_if_fresh(files_dir: &Path, max_age_secs: u64) -> Option<String> {
+    let dst = files_dir
+        .join(".thk_bridge")
+        .join("pending_install_apk.json");
+    let raw = fs::read_to_string(&dst).ok()?;
+    let _ = fs::remove_file(&dst);
+    let parsed = serde_json::from_str::<PendingInstallApkJson>(&raw).ok()?;
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if parsed.apk_path.trim().is_empty()
+        || now_secs.saturating_sub(parsed.created_epoch_secs) > max_age_secs
+    {
+        return None;
+    }
+    Some(parsed.apk_path)
+}
+
+pub fn purge_stale_bridge_commands(bridge_dir: &Path) {
+    let Ok(entries) = fs::read_dir(bridge_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("cmd_") && (name.ends_with(".json") || name.ends_with(".tmp")) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 pub fn write_clipboard_read_event_atomic(
@@ -816,16 +888,43 @@ mod tests {
         assert!(cmd.apk_path.ends_with("app.apk"));
 
         let dir = unique_temp_dir("apk-install");
+        write_apk_install_event_atomic(&dir, "needs_permission", "");
         write_apk_install_event_atomic(&dir, "conflict", "signature mismatch");
-        let raw = fs::read_to_string(dir.join(".thk_bridge/apk_install_event.json")).unwrap();
-        let parsed: ApkInstallEventJson = serde_json::from_str(&raw).unwrap();
+        let mut event_files: Vec<_> = fs::read_dir(dir.join(".thk_bridge"))
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n.starts_with("apk_install_event_") && n.ends_with(".json")
+            })
+            .map(|e| e.path())
+            .collect();
+        event_files.sort();
+        assert_eq!(event_files.len(), 2);
+        let first: ApkInstallEventJson =
+            serde_json::from_str(&fs::read_to_string(&event_files[0]).unwrap()).unwrap();
+        let second: ApkInstallEventJson =
+            serde_json::from_str(&fs::read_to_string(&event_files[1]).unwrap()).unwrap();
+        assert_eq!(first.status, "needs_permission");
         assert_eq!(
-            parsed,
+            second,
             ApkInstallEventJson {
                 status: "conflict".into(),
                 detail: "signature mismatch".into(),
             }
         );
+
+        set_pending_install_apk_atomic(&dir, "/tmp/update.apk");
+        assert_eq!(
+            take_pending_install_apk_if_fresh(&dir, 600).as_deref(),
+            Some("/tmp/update.apk")
+        );
+        assert!(take_pending_install_apk_if_fresh(&dir, 600).is_none());
+
+        let stale_cmd = dir.join(".thk_bridge/cmd_stale.json");
+        fs::write(&stale_cmd, b"{}").unwrap();
+        purge_stale_bridge_commands(&dir.join(".thk_bridge"));
+        assert!(!stale_cmd.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

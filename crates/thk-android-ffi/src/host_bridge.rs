@@ -42,6 +42,7 @@ struct HostJniCache {
     on_launch_game: jmethodID,
     on_stop_game: jmethodID,
     on_set_game_surface_front: jmethodID,
+    on_set_in_app_orb_hidden: jmethodID,
     on_refresh_host_state: jmethodID,
     on_install_apk: jmethodID,
     on_overlay_invalidate: jmethodID,
@@ -85,6 +86,7 @@ pub(crate) unsafe fn init_host(
     let apk_path = PathBuf::from(apk_source_dir.trim());
     let bridge_dir = files_path.join(".thk_bridge");
     let _ = fs::create_dir_all(&bridge_dir);
+    crate::protocol::purge_stale_bridge_commands(&bridge_dir);
 
     let resolved_soc = if !soc_hint.trim().is_empty() {
         soc_hint.trim().to_string()
@@ -170,6 +172,12 @@ pub(crate) unsafe fn init_host(
                 env,
                 activity_cls,
                 c"onBridgeSetGameSurfaceFront",
+                c"(Z)V",
+            )?,
+            on_set_in_app_orb_hidden: get_method_id(
+                env,
+                activity_cls,
+                c"onBridgeSetInAppOrbHidden",
                 c"(Z)V",
             )?,
             on_refresh_host_state: get_method_id(
@@ -651,6 +659,14 @@ unsafe fn dispatch_bridge_command(env: *mut JNIEnv, cache: &HostJniCache, cmd: B
                 &[jval_bool(cmd.enabled)],
             );
         }
+        "set_in_app_orb_hidden" => {
+            let _ = call_void_method(
+                env,
+                cache.activity_ref,
+                cache.on_set_in_app_orb_hidden,
+                &[jval_bool(cmd.hidden)],
+            );
+        }
         "reload_mobile_controls" => {
             crate::overlay_engine::overlay_reload_controls(None);
             let pending = crate::overlay_engine::overlay_take_pending_actions()
@@ -664,8 +680,21 @@ unsafe fn dispatch_bridge_command(env: *mut JNIEnv, cache: &HostJniCache, cmd: B
         }
         "install_apk" => {
             let apk = cmd.apk_path.trim();
-            if !apk.is_empty() {
-                call_single_string_method(env, cache.activity_ref, cache.on_install_apk, apk);
+            if apk.is_empty()
+                || !call_single_string_method(env, cache.activity_ref, cache.on_install_apk, apk)
+            {
+                let files_dir = host_state()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .files_dir
+                    .clone();
+                if !files_dir.as_os_str().is_empty() {
+                    crate::protocol::write_apk_install_event_atomic(
+                        &files_dir,
+                        "error",
+                        "Failed to dispatch Android APK install request",
+                    );
+                }
             }
         }
         "read_clipboard" => {
@@ -704,12 +733,14 @@ unsafe fn call_single_string_method(
     target: jobject,
     method: jmethodID,
     value: &str,
-) {
+) -> bool {
     let j_str = new_jni_string(env, value);
     if !j_str.is_null() {
-        let _ = call_void_method(env, target, method, &[jval_obj(j_str)]);
+        let ok = call_void_method(env, target, method, &[jval_obj(j_str)]);
         delete_local_ref(env, j_str);
+        return ok;
     }
+    false
 }
 
 fn read_utf8_and_delete(path: &Path) -> Option<String> {

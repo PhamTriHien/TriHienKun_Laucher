@@ -582,7 +582,9 @@ pub fn render_mobile_game_screen(app: &mut LauncherAppState, ui: &mut egui::Ui) 
             }
         });
 
-    render_mobile_floating_menu(app, &ctx);
+    if !app.has_open_modal() {
+        render_mobile_floating_menu(app, &ctx);
+    }
 
     let need_active_repaint = if cfg!(target_os = "android") {
         app.mobile_game.edit_mode || app.mobile_game.inline_log_open
@@ -3296,7 +3298,7 @@ pub fn render_mobile_floating_menu(app: &mut LauncherAppState, ctx: &egui::Conte
     let game_running = !app.instance_supervisor.running_keys().is_empty();
 
     egui::Area::new(Id::unique("thk_mobile_floating_hub_menu"))
-        .order(Order::Tooltip)
+        .order(Order::Foreground)
         .fixed_pos(draw_pos)
         .show(ctx, |ui| {
             let dark = ui.visuals().dark_mode;

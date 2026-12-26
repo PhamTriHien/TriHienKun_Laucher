@@ -1,10 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 use thk_core::models::DownloadProgress;
-use thk_core::{DownloadManager, DownloadTask, SafePath, ThkError, ThkResult};
+use thk_core::{
+    ConditionalJsonResponse, DownloadManager, DownloadTask, SafePath, ThkError, ThkResult,
+};
 
 #[derive(Debug, Clone)]
 pub struct VerifiedUpdate {
+    pub version: String,
     pub path: PathBuf,
     sha256: String,
 }
@@ -13,10 +17,19 @@ pub struct VerifiedUpdate {
 impl VerifiedUpdate {
     pub(crate) fn for_test(path: PathBuf, sha256: impl Into<String>) -> Self {
         Self {
+            version: String::new(),
             path,
             sha256: sha256.into(),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateCheckCache {
+    pub repo: String,
+    pub current_version: String,
+    pub etag: Option<String>,
+    pub outcome: UpdateCheckOutcome,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,11 +76,17 @@ struct GithubReleaseAsset {
     digest: Option<String>,
 }
 
-pub async fn check_latest_release(
+const GITHUB_API_HEADERS: [(&str, &str); 2] = [
+    ("Accept", "application/vnd.github+json"),
+    ("X-GitHub-Api-Version", "2022-11-28"),
+];
+
+pub async fn check_latest_release_cached(
     downloader: &DownloadManager,
     github_repo: &str,
     current_version: &str,
-) -> ThkResult<UpdateCheckOutcome> {
+    cache: Option<&UpdateCheckCache>,
+) -> ThkResult<(UpdateCheckOutcome, Option<UpdateCheckCache>)> {
     let repo = github_repo.trim().trim_matches('/');
     if repo.is_empty() || !repo.contains('/') {
         return Err(ThkError::InvalidInput(
@@ -75,30 +94,138 @@ pub async fn check_latest_release(
         ));
     }
 
+    let matching_cache =
+        cache.filter(|c| c.repo.eq_ignore_ascii_case(repo) && c.current_version == current_version);
+    let if_none_match = matching_cache.and_then(|c| c.etag.as_deref());
+
     let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
-    let releases: Vec<GithubLatestRelease> = downloader.get_json(&api_url).await?;
-    parse_releases_list(releases, current_version)
+    match downloader
+        .get_json_conditional::<Vec<GithubLatestRelease>>(
+            &api_url,
+            &GITHUB_API_HEADERS,
+            if_none_match,
+        )
+        .await?
+    {
+        ConditionalJsonResponse::NotModified => {
+            if let Some(cached) = matching_cache {
+                return Ok((cached.outcome.clone(), Some(cached.clone())));
+            }
+            let releases: Vec<GithubLatestRelease> = downloader
+                .get_json_with_headers(&api_url, &GITHUB_API_HEADERS)
+                .await?;
+            let outcome = parse_releases_list(releases, current_version)?;
+            Ok((
+                outcome.clone(),
+                Some(UpdateCheckCache {
+                    repo: repo.to_string(),
+                    current_version: current_version.to_string(),
+                    etag: None,
+                    outcome,
+                }),
+            ))
+        }
+        ConditionalJsonResponse::Modified {
+            data: releases,
+            etag,
+        } => {
+            let outcome = parse_releases_list(releases, current_version)?;
+            Ok((
+                outcome.clone(),
+                Some(UpdateCheckCache {
+                    repo: repo.to_string(),
+                    current_version: current_version.to_string(),
+                    etag,
+                    outcome,
+                }),
+            ))
+        }
+    }
 }
 
 fn parse_releases_list(
     releases: Vec<GithubLatestRelease>,
     current_version: &str,
 ) -> ThkResult<UpdateCheckOutcome> {
-    semver::Version::parse(current_version).map_err(|error| {
+    let local_ver = semver::Version::parse(current_version).map_err(|error| {
         ThkError::InvalidInput(format!(
             "Invalid update version '{current_version}': {error}"
         ))
     })?;
-    let Some(latest) = releases
+
+    let stable: Vec<GithubLatestRelease> = releases
         .into_iter()
-        .find(|rel| !rel.draft && !rel.prerelease)
-    else {
+        .filter(|rel| !rel.draft && !rel.prerelease)
+        .collect();
+    if stable.is_empty() {
         return Ok(UpdateCheckOutcome::NoPublishedReleases);
-    };
-    match parse_latest_release(latest, current_version)? {
-        Some(info) => Ok(UpdateCheckOutcome::Available(info)),
+    }
+
+    let mut parsed_valid: Vec<(semver::Version, GithubLatestRelease)> = Vec::new();
+    let mut first_invalid: Option<GithubLatestRelease> = None;
+    for rel in stable {
+        let clean_remote = rel.tag_name.trim().trim_start_matches(['v', 'V']);
+        match semver::Version::parse(clean_remote) {
+            Ok(ver) => parsed_valid.push((ver, rel)),
+            Err(_) => {
+                if first_invalid.is_none() {
+                    first_invalid = Some(rel);
+                }
+            }
+        }
+    }
+
+    if parsed_valid.is_empty() {
+        let bad = first_invalid.expect("stable list was non-empty");
+        let _ = parse_latest_release(bad, current_version)?;
+        return Ok(UpdateCheckOutcome::NoPublishedReleases);
+    }
+
+    parsed_valid.sort_by(|(a, _), (b, _)| b.cmp_precedence(a));
+    if !parsed_valid[0].0.cmp_precedence(&local_ver).is_gt() {
+        return Ok(UpdateCheckOutcome::UpToDate);
+    }
+
+    let mut first_newer_err: Option<ThkError> = None;
+    for (ver, rel) in parsed_valid {
+        if !ver.cmp_precedence(&local_ver).is_gt() {
+            break;
+        }
+        match parse_latest_release(rel, current_version) {
+            Ok(Some(info)) => return Ok(UpdateCheckOutcome::Available(info)),
+            Ok(None) => break,
+            Err(err) => {
+                if first_newer_err.is_none() {
+                    first_newer_err = Some(err);
+                }
+            }
+        }
+    }
+
+    match first_newer_err {
+        Some(err) => Err(err),
         None => Ok(UpdateCheckOutcome::UpToDate),
     }
+}
+
+fn select_sums_url(assets: &[GithubReleaseAsset], target_asset_name: &str) -> Option<String> {
+    if let Some(found) = assets.iter().find(|a| {
+        let low = a.name.to_ascii_lowercase();
+        low == "sha256sums.txt" || low == "sha256sums"
+    }) {
+        return Some(found.browser_download_url.clone());
+    }
+    let exact_sidecar = format!("{}.sha256", target_asset_name.to_ascii_lowercase());
+    if let Some(found) = assets
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase() == exact_sidecar)
+    {
+        return Some(found.browser_download_url.clone());
+    }
+    assets
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase().ends_with(".sha256"))
+        .map(|a| a.browser_download_url.clone())
 }
 
 fn parse_latest_release(
@@ -115,15 +242,6 @@ fn parse_latest_release(
         return Ok(None);
     }
 
-    let sums_url = rel
-        .assets
-        .iter()
-        .find(|a| {
-            let low = a.name.to_ascii_lowercase();
-            low == "sha256sums.txt" || low == "sha256sums" || low.ends_with(".sha256")
-        })
-        .map(|a| a.browser_download_url.clone());
-
     let target_asset = select_platform_asset(&rel.assets).ok_or_else(|| {
         ThkError::InvalidInput(format!(
             "Release {} has no update artifact for {} / {}",
@@ -132,6 +250,8 @@ fn parse_latest_release(
             std::env::consts::ARCH,
         ))
     })?;
+
+    let sums_url = select_sums_url(&rel.assets, &target_asset.name);
 
     let inline_sha256 = target_asset
         .digest
@@ -195,6 +315,7 @@ where
         .download_batch("app-update", vec![task], 1, cancel, on_progress)
         .await?;
     Ok(VerifiedUpdate {
+        version: release.version.clone(),
         path: dest_path,
         sha256: expected_sha256,
     })
@@ -206,16 +327,19 @@ pub fn extract_sha256_for_asset(sums_content: &str, asset_name: &str) -> Option<
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let mut parts = trimmed.split_whitespace();
-        let hash = parts.next()?;
+        let Some((hash, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
         if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
             continue;
         }
-        if let Some(file_part) = parts.next() {
-            let clean_file = file_part.trim_start_matches('*');
-            if clean_file.eq_ignore_ascii_case(asset_name) {
-                return Some(hash.to_ascii_lowercase());
-            }
+        let file_part = rest
+            .trim()
+            .trim_start_matches('*')
+            .trim_start_matches("./")
+            .trim_start_matches(".\\");
+        if file_part.eq_ignore_ascii_case(asset_name) {
+            return Some(hash.to_ascii_lowercase());
         }
     }
     None
@@ -276,7 +400,17 @@ pub fn apply_downloaded_update(update: &VerifiedUpdate) -> ThkResult<bool> {
 
         if is_portable_exe {
             let current_exe = std::env::current_exe()?;
-            if current_exe.as_path() != update_file.as_path() {
+            let current_canon = current_exe
+                .canonicalize()
+                .unwrap_or_else(|_| current_exe.clone());
+            let source_canon = update_file
+                .canonicalize()
+                .unwrap_or_else(|_| update_file.to_path_buf());
+            if current_canon != source_canon {
+                let exe_dir = current_canon.parent().ok_or_else(|| {
+                    ThkError::InvalidInput("Executable directory is missing.".into())
+                })?;
+                ensure_directory_writable(exe_dir)?;
                 let script_dir = update_file.parent().unwrap_or_else(|| Path::new("."));
                 let (script_path, config_path) =
                     prepare_windows_update(update, &current_exe, script_dir, std::process::id())?;
@@ -286,7 +420,7 @@ pub fn apply_downloaded_update(update: &VerifiedUpdate) -> ThkResult<bool> {
                     .open(config_path.with_extension("stderr.log"))?;
 
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                std::process::Command::new("powershell.exe")
+                std::process::Command::new(resolve_windows_powershell())
                     .env_remove("PSModulePath")
                     .args([
                         "-NoProfile",
@@ -330,53 +464,67 @@ pub fn apply_downloaded_update(update: &VerifiedUpdate) -> ThkResult<bool> {
 
         if is_portable_bin {
             std::fs::set_permissions(update_file, std::fs::Permissions::from_mode(0o755))?;
-            if let Ok(current_exe) = std::env::current_exe().and_then(|p| p.canonicalize()) {
-                let source_canon = update_file
-                    .canonicalize()
-                    .unwrap_or_else(|_| update_file.to_path_buf());
-                if current_exe != source_canon {
-                    if let Some(parent) = current_exe.parent() {
-                        let id = uuid::Uuid::new_v4();
-                        let name = current_exe
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy();
-                        let staged = parent.join(format!(".{name}.{id}.staged"));
-                        if std::fs::copy(&source_canon, &staged).is_ok() {
-                            let _ = std::fs::set_permissions(
-                                &staged,
-                                std::fs::Permissions::from_mode(0o755),
-                            );
-                            let staged_ok = thk_core::hash::sha256_file(&staged)
-                                .map(|h| h.eq_ignore_ascii_case(&update.sha256))
-                                .unwrap_or(false);
-                            if staged_ok && std::fs::rename(&staged, &current_exe).is_ok() {
-                                let _ = std::fs::remove_file(update_file);
-                                std::process::Command::new(&current_exe)
-                                    .stdin(std::process::Stdio::null())
-                                    .stdout(std::process::Stdio::null())
-                                    .stderr(std::process::Stdio::null())
-                                    .spawn()
-                                    .map_err(|e| {
-                                        ThkError::Process(format!(
-                                            "Updated binary installed, but relaunch failed: {e}"
-                                        ))
-                                    })?;
-                                return Ok(true);
-                            }
-                            let _ = std::fs::remove_file(&staged);
-                        }
-                    }
-                }
+            let current_exe = std::env::current_exe()?.canonicalize()?;
+            let source_canon = update_file
+                .canonicalize()
+                .unwrap_or_else(|_| update_file.to_path_buf());
+            if current_exe == source_canon {
+                return Err(ThkError::InvalidInput(
+                    "Update source is the running executable.".into(),
+                ));
+            }
+            let parent = current_exe
+                .parent()
+                .ok_or_else(|| ThkError::InvalidInput("Executable directory is missing.".into()))?;
+            ensure_directory_writable(parent)?;
+
+            let id = uuid::Uuid::new_v4();
+            let name = current_exe
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            let staged = parent.join(format!(".{name}.{id}.staged"));
+            let backup = parent.join(format!(".{name}.{id}.backup"));
+
+            std::fs::copy(&source_canon, &staged)?;
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+            if !thk_core::hash::sha256_file(&staged)?.eq_ignore_ascii_case(&update.sha256) {
+                let _ = std::fs::remove_file(&staged);
+                return Err(ThkError::InvalidInput(
+                    "Staged update SHA-256 verification failed.".into(),
+                ));
             }
 
-            std::process::Command::new(update_file)
+            if std::fs::hard_link(&current_exe, &backup).is_err() {
+                std::fs::copy(&current_exe, &backup)?;
+            }
+            if let Err(err) = std::fs::rename(&staged, &current_exe) {
+                let _ = std::fs::remove_file(&staged);
+                let _ = std::fs::remove_file(&backup);
+                return Err(ThkError::Process(format!(
+                    "Cannot replace executable in {}: {err}",
+                    parent.display()
+                )));
+            }
+
+            match std::process::Command::new(&current_exe)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
-                .map_err(|e| ThkError::Process(format!("Failed to launch updated binary: {e}")))?;
-            return Ok(true);
+            {
+                Ok(_) => {
+                    let _ = std::fs::remove_file(update_file);
+                    let _ = std::fs::remove_file(&backup);
+                    return Ok(true);
+                }
+                Err(err) => {
+                    let _ = std::fs::rename(&backup, &current_exe);
+                    return Err(ThkError::Process(format!(
+                        "Updated binary failed to start and was restored: {err}"
+                    )));
+                }
+            }
         }
     }
 
@@ -401,6 +549,7 @@ pub fn apply_downloaded_update(update: &VerifiedUpdate) -> ThkResult<bool> {
 
 pub fn format_release_notes_plain(raw: &str) -> String {
     let mut lines = Vec::new();
+    let mut prev_blank = false;
     for line in raw.lines() {
         let trimmed = line.trim();
         let after_heading = if let Some(rest) = trimmed.strip_prefix('#') {
@@ -415,15 +564,149 @@ pub fn format_release_notes_plain(raw: &str) -> String {
         };
         let normalized_bullet = after_heading
             .strip_prefix("* ")
+            .or_else(|| after_heading.strip_prefix("- "))
             .map(|rest| format!("• {rest}"))
             .unwrap_or_else(|| after_heading.to_string());
-        let cleaned = normalized_bullet
+        let unwrapped_links = unwrap_markdown_links(&normalized_bullet);
+        let cleaned = unwrapped_links
             .replace("**", "")
             .replace("__", "")
             .replace('`', "");
-        lines.push(cleaned);
+        if cleaned.is_empty() {
+            if !prev_blank && !lines.is_empty() {
+                lines.push(String::new());
+            }
+            prev_blank = true;
+        } else {
+            prev_blank = false;
+            lines.push(cleaned);
+        }
     }
     lines.join("\n").trim().to_string()
+}
+
+fn unwrap_markdown_links(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open_br) = rest.find('[') {
+        out.push_str(&rest[..open_br]);
+        let after_open = &rest[open_br + 1..];
+        let Some(close_br) = after_open.find("](") else {
+            out.push('[');
+            rest = after_open;
+            continue;
+        };
+        let label = &after_open[..close_br];
+        let after_mid = &after_open[close_br + 2..];
+        let Some(close_paren) = after_mid.find(')') else {
+            out.push('[');
+            rest = after_open;
+            continue;
+        };
+        let url = after_mid[..close_paren].trim();
+        if url.starts_with("http://") || url.starts_with("https://") {
+            if label.trim().is_empty() || label.trim() == url {
+                out.push_str(url);
+            } else {
+                out.push_str(label.trim());
+                out.push_str(" (");
+                out.push_str(url);
+                out.push(')');
+            }
+            rest = &after_mid[close_paren + 1..];
+        } else {
+            out.push('[');
+            rest = after_open;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn cleanup_stale_update_cache(updates_dir: &Path, current_exe: Option<&Path>) {
+    if !updates_dir.is_dir() {
+        return;
+    }
+    let has_active_lock = current_exe
+        .and_then(|exe| {
+            let parent = exe.parent()?;
+            let name = exe.file_name()?.to_str()?;
+            Some(parent.join(format!(".{name}.update-lock")).exists())
+        })
+        .unwrap_or(false);
+    if has_active_lock {
+        return;
+    }
+
+    let now = SystemTime::now();
+    let Ok(entries) = std::fs::read_dir(updates_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        let age = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|mt| now.duration_since(mt).ok())
+            .unwrap_or(Duration::ZERO);
+        if path.is_dir() && name.starts_with("apply-") && age >= Duration::from_secs(24 * 3600) {
+            let _ = std::fs::remove_dir_all(&path);
+        } else if path.is_file() && name.ends_with(".part") && age >= Duration::from_secs(3600) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn ensure_directory_writable(dir: &Path) -> ThkResult<()> {
+    let probe = dir.join(format!(
+        ".thk-write-probe-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(err) => Err(ThkError::InvalidInput(format!(
+            "Update directory is not writable ({}): {err}",
+            dir.display()
+        ))),
+    }
+}
+
+#[cfg(windows)]
+fn resolve_windows_powershell() -> PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let full = PathBuf::from(root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if full.is_file() {
+            return full;
+        }
+    }
+    PathBuf::from("powershell.exe")
+}
+
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(local) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(local)
+    } else {
+        path.to_path_buf()
+    }
 }
 
 #[cfg(windows)]
@@ -446,8 +729,8 @@ fn prepare_windows_update(
     script_dir: &Path,
     parent_id: u32,
 ) -> ThkResult<(PathBuf, PathBuf)> {
-    let destination = destination.canonicalize()?;
-    let source = update.path.canonicalize()?;
+    let destination = strip_verbatim_prefix(&destination.canonicalize()?);
+    let source = strip_verbatim_prefix(&update.path.canonicalize()?);
     if source == destination {
         return Err(ThkError::InvalidInput(
             "Update source is the running executable.".into(),
@@ -610,5 +893,91 @@ mod tests {
             formatted,
             "What's Changed\n• Fix Android update (v1.0.7)\nFull Changelog: https://github.com/PhamTriHien/TriHienKun_Laucher/compare/v1.0.6...v1.0.7"
         );
+
+        let md_dash = "- [Release v1.0.18](https://github.com/PhamTriHien/TriHienKun_Laucher/releases/tag/v1.0.18)\n\n\n- Second item";
+        let formatted_dash = format_release_notes_plain(md_dash);
+        assert_eq!(
+            formatted_dash,
+            "• Release v1.0.18 (https://github.com/PhamTriHien/TriHienKun_Laucher/releases/tag/v1.0.18)\n\n• Second item"
+        );
+    }
+
+    #[test]
+    fn releases_list_picks_highest_semver_and_prefers_sha256sums_over_other_sidecars() {
+        let Some(expected_asset) =
+            expected_asset_name_for(std::env::consts::OS, std::env::consts::ARCH)
+        else {
+            return;
+        };
+        let releases = vec![
+            GithubLatestRelease {
+                tag_name: "v1.0.9".into(),
+                html_url: "https://example.invalid/v1.0.9".into(),
+                draft: false,
+                prerelease: false,
+                body: None,
+                assets: vec![GithubReleaseAsset {
+                    name: expected_asset.into(),
+                    browser_download_url: "https://example.invalid/old".into(),
+                    size: 100,
+                    digest: None,
+                }],
+            },
+            GithubLatestRelease {
+                tag_name: "v1.0.18".into(),
+                html_url: "https://example.invalid/v1.0.18".into(),
+                draft: false,
+                prerelease: false,
+                body: Some("- Faster updates".into()),
+                assets: vec![
+                    GithubReleaseAsset {
+                        name: "unrelated-linux.sha256".into(),
+                        browser_download_url: "https://example.invalid/wrong.sha256".into(),
+                        size: 64,
+                        digest: None,
+                    },
+                    GithubReleaseAsset {
+                        name: expected_asset.into(),
+                        browser_download_url: "https://example.invalid/new".into(),
+                        size: 200,
+                        digest: None,
+                    },
+                    GithubReleaseAsset {
+                        name: "SHA256SUMS.txt".into(),
+                        browser_download_url: "https://example.invalid/SHA256SUMS.txt".into(),
+                        size: 256,
+                        digest: None,
+                    },
+                ],
+            },
+        ];
+
+        let outcome = parse_releases_list(releases, "1.0.17").unwrap();
+        let UpdateCheckOutcome::Available(info) = outcome else {
+            panic!("expected Available(v1.0.18)");
+        };
+        assert_eq!(info.version, "1.0.18");
+        assert_eq!(
+            info.sha256sums_url.as_deref(),
+            Some("https://example.invalid/SHA256SUMS.txt")
+        );
+
+        let sums = format!("{}  ./{}\n", "a".repeat(64), expected_asset);
+        assert_eq!(
+            extract_sha256_for_asset(&sums, expected_asset).as_deref(),
+            Some("a".repeat(64).as_str())
+        );
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                strip_verbatim_prefix(Path::new(r"\\?\C:\Apps\Launcher.exe")),
+                PathBuf::from(r"C:\Apps\Launcher.exe")
+            );
+            assert_eq!(
+                strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\Launcher.exe")),
+                PathBuf::from(r"\\server\share\Launcher.exe")
+            );
+        }
     }
 }

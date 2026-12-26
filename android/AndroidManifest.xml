@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.trihienkun.laucher"
-    android:versionCode="18"
-    android:versionName="1.0.17">
+    android:versionCode="19"
+    android:versionName="1.0.18">
 
     <uses-sdk
         android:minSdkVersion="28"
@@ -74,5 +74,8 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keep local Minecraft game, dedicated server, and network port hosting active when screen is off or in background" />
         </service>
+        <receiver
+            android:name="com.trihienkun.laucher.ApkInstallResultReceiver"
+            android:exported="false" />
     </application>
 </manifest>

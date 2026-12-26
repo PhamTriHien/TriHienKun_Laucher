@@ -11,15 +11,16 @@ pub mod models;
 pub mod paths;
 
 pub use db::Database;
-pub use downloader::{DownloadManager, DownloadTask};
+pub use downloader::{ConditionalJsonResponse, DownloadManager, DownloadTask};
 pub use error::{ThkError, ThkResult};
 pub use i18n::I18n;
 pub use paths::{
     android_bridge_dir, android_bridge_open_url, android_bridge_request_clipboard,
     android_bridge_send_cmd, android_bridge_set_clipboard, android_bridge_set_game_surface_front,
-    android_bridge_set_orientation, clear_directory_contents, compute_dir_size_bytes,
-    copy_profile_tree_selective, delete_sandboxed_secret, load_sandboxed_secret,
-    platform_data_root, poll_android_apk_install_event, poll_android_clipboard_read_event,
+    android_bridge_set_in_app_orb_hidden, android_bridge_set_orientation, clear_directory_contents,
+    compute_dir_size_bytes, copy_profile_tree_selective, delete_sandboxed_secret,
+    load_sandboxed_secret, platform_data_root, poll_android_apk_install_event,
+    poll_android_apk_install_event_in_dir, poll_android_clipboard_read_event,
     poll_android_focus_request, poll_android_keep_alive_stopped, read_android_permission_status,
     scan_recovery_artifacts, set_platform_data_root, store_sandboxed_secret,
     AndroidApkInstallEvent, AndroidClipboardReadEvent, AndroidPermissionStatus, AppPaths,
@@ -490,6 +491,38 @@ mod tests {
         assert!((loaded.mouse_sensitivity - 4.0).abs() < f32::EPSILON);
         assert!((loaded.buttons[0].scale - 2.2).abs() < f32::EPSILON);
         assert!((loaded.buttons[0].opacity - 0.15).abs() < f32::EPSILON);
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn poll_android_apk_install_event_reads_sequenced_fifo_and_legacy() {
+        let temp = std::env::temp_dir().join(format!("thk-apk-ev-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).unwrap();
+        std::fs::write(
+            temp.join("apk_install_event_0000000000000002_000002.json"),
+            r#"{"status":"conflict","detail":"sig"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            temp.join("apk_install_event_0000000000000001_000001.json"),
+            r#"{"status":"needs_permission","detail":""}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            temp.join("apk_install_event.json"),
+            r#"{"status":"success","detail":""}"#,
+        )
+        .unwrap();
+
+        let first = poll_android_apk_install_event_in_dir(&temp).unwrap();
+        assert_eq!(first.status, "needs_permission");
+        let second = poll_android_apk_install_event_in_dir(&temp).unwrap();
+        assert_eq!(second.status, "conflict");
+        assert_eq!(second.detail, "sig");
+        let third = poll_android_apk_install_event_in_dir(&temp).unwrap();
+        assert_eq!(third.status, "success");
+        assert!(poll_android_apk_install_event_in_dir(&temp).is_none());
 
         let _ = std::fs::remove_dir_all(&temp);
     }

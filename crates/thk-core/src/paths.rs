@@ -127,12 +127,50 @@ pub struct AndroidApkInstallEvent {
 
 pub fn poll_android_apk_install_event() -> Option<AndroidApkInstallEvent> {
     let dir = android_bridge_dir()?;
-    let path = dir.join("apk_install_event.json");
-    if !path.is_file() {
+    poll_android_apk_install_event_in_dir(&dir)
+}
+
+pub fn poll_android_apk_install_event_in_dir(dir: &Path) -> Option<AndroidApkInstallEvent> {
+    let mut sequenced: Vec<(String, PathBuf)> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            if path.is_file() && name.starts_with("apk_install_event_") && name.ends_with(".json") {
+                Some((name, path))
+            } else {
+                None
+            }
+        })
+        .collect();
+    sequenced.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (_, path) in sequenced {
+        let parsed = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<AndroidApkInstallEvent>(&raw).ok());
+        let _ = fs::remove_file(&path);
+        if parsed.is_some() {
+            return parsed;
+        }
+    }
+
+    let legacy = dir.join("apk_install_event.json");
+    if !legacy.is_file() {
         return None;
     }
-    let content = fs::read_to_string(&path).ok()?;
-    let _ = fs::remove_file(&path);
+    let claiming = dir.join(format!(
+        "apk_install_event.claim-{}.tmp",
+        Uuid::new_v4().simple()
+    ));
+    let read_path = if fs::rename(&legacy, &claiming).is_ok() {
+        claiming
+    } else {
+        legacy
+    };
+    let content = fs::read_to_string(&read_path).ok()?;
+    let _ = fs::remove_file(&read_path);
     serde_json::from_str::<AndroidApkInstallEvent>(&content).ok()
 }
 
@@ -157,6 +195,13 @@ pub fn android_bridge_set_game_surface_front(front: bool) -> ThkResult<()> {
     android_bridge_send_cmd(&serde_json::json!({
         "op": "set_game_surface_front",
         "enabled": front,
+    }))
+}
+
+pub fn android_bridge_set_in_app_orb_hidden(hidden: bool) -> ThkResult<()> {
+    android_bridge_send_cmd(&serde_json::json!({
+        "op": "set_in_app_orb_hidden",
+        "hidden": hidden,
     }))
 }
 
@@ -512,6 +557,7 @@ pub enum RecoveryArtifactKind {
     ContentBatchStaging,
     UpdaterBackup,
     UpdaterFailed,
+    UpdaterStaging,
     UpdaterLock,
 }
 
@@ -616,6 +662,8 @@ pub fn scan_recovery_artifacts(
                             push_unique(RecoveryArtifactKind::UpdaterBackup, p, false);
                         } else if fname.ends_with(".failed") {
                             push_unique(RecoveryArtifactKind::UpdaterFailed, p, false);
+                        } else if fname.ends_with(".staged") {
+                            push_unique(RecoveryArtifactKind::UpdaterStaging, p, false);
                         }
                     }
                 }

@@ -154,6 +154,19 @@ $CompiledResZip = Join-Path $StageDir "compiled_res.zip"
 $BaseApk = Join-Path $StageDir "base.unaligned.apk"
 $StagedManifest = Join-Path $StageDir "AndroidManifest.xml"
 $ManifestContent = Get-Content -Raw -Encoding UTF8 -Path (Join-Path $RepoRoot "android\AndroidManifest.xml")
+$CargoTomlContent = Get-Content -Raw -Encoding UTF8 -Path (Join-Path $RepoRoot "Cargo.toml")
+$CargoVerMatch = [regex]::Match($CargoTomlContent, '(?m)^\s*version\s*=\s*"([^"]+)"')
+$ManifestVerMatch = [regex]::Match($ManifestContent, 'android:versionName\s*=\s*"([^"]+)"')
+$ManifestCodeMatch = [regex]::Match($ManifestContent, 'android:versionCode\s*=\s*"(\d+)"')
+if (-not $CargoVerMatch.Success -or -not $ManifestVerMatch.Success -or -not $ManifestCodeMatch.Success) {
+    throw "Failed to parse version metadata from Cargo.toml or android\AndroidManifest.xml"
+}
+if ($CargoVerMatch.Groups[1].Value -ne $ManifestVerMatch.Groups[1].Value) {
+    throw "Version mismatch: Cargo.toml has '$($CargoVerMatch.Groups[1].Value)' while android\AndroidManifest.xml has android:versionName='$($ManifestVerMatch.Groups[1].Value)'"
+}
+if ([int]$ManifestCodeMatch.Groups[1].Value -le 0) {
+    throw "android:versionCode must be a positive integer"
+}
 if ($Profile -eq "debug" -and $ManifestContent -notmatch 'android:debuggable=') {
     $ManifestContent = $ManifestContent -replace '<application', '<application android:debuggable="true"'
 }

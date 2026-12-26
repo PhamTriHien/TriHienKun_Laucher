@@ -1507,9 +1507,15 @@ fn pasted_room_code_normalizes_clears_error_and_ignores_empty_clipboard() {
 #[test]
 fn auto_update_waits_for_active_online_room_and_unicode_paste_normalizes() {
     with_test_state(|app, _root| {
+        app.settings.setup_completed = true;
         assert!(app.is_idle_for_auto_update());
         assert!(!app.has_active_online_room());
         assert!(app.active_online_room_badge_text().is_none());
+
+        app.show_settings_modal = true;
+        assert!(!app.is_idle_for_auto_update());
+        app.show_settings_modal = false;
+        assert!(app.is_idle_for_auto_update());
 
         app.lan_modal.virtual_client_status =
             thk_network::VirtualPortClientStatus::Connecting { preferred_port: 0 };
@@ -1652,4 +1658,49 @@ fn custom_3d_model_import_replace_and_clear_roundtrips_cleanly() {
     drop(app);
     drop(rt);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn android_apk_install_event_updates_updater_state_and_cleans_apk_on_success() {
+    with_test_state(|app, root| {
+        app.settings.setup_completed = true;
+        let apk_path = root.join("cache/updates/update.apk");
+        std::fs::create_dir_all(apk_path.parent().unwrap()).unwrap();
+        std::fs::write(&apk_path, b"fake-apk-fixture").unwrap();
+        app.updater.downloaded_file = Some(crate::updater::VerifiedUpdate::for_test(
+            apk_path.clone(),
+            "a".repeat(64),
+        ));
+
+        app.apply_android_apk_install_event(&thk_core::AndroidApkInstallEvent {
+            status: "installing".into(),
+            detail: String::new(),
+        });
+        assert!(app.updater.applying);
+        assert!(!app.updater.last_error);
+
+        app.apply_android_apk_install_event(&thk_core::AndroidApkInstallEvent {
+            status: "confirming".into(),
+            detail: String::new(),
+        });
+        assert!(app.updater.applying);
+
+        app.apply_android_apk_install_event(&thk_core::AndroidApkInstallEvent {
+            status: "conflict".into(),
+            detail: String::new(),
+        });
+        assert!(!app.updater.applying);
+        assert!(app.updater.last_error);
+        assert!(apk_path.is_file());
+
+        app.updater.applying = true;
+        app.apply_android_apk_install_event(&thk_core::AndroidApkInstallEvent {
+            status: "success".into(),
+            detail: String::new(),
+        });
+        assert!(!app.updater.applying);
+        assert!(!app.updater.last_error);
+        assert!(app.updater.downloaded_file.is_none());
+        assert!(!apk_path.exists());
+    });
 }

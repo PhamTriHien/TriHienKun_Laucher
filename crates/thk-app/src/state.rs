@@ -1,8 +1,9 @@
 use crate::audio::{AudioEngine, SoundEffect};
 use crate::theme::{apply_font_scale, apply_theme};
 use crate::updater::{
-    apply_downloaded_update, check_latest_release, download_verified_update, UpdateCheckOutcome,
-    UpdateReleaseInfo, VerifiedUpdate,
+    apply_downloaded_update, check_latest_release_cached, cleanup_stale_update_cache,
+    download_verified_update, UpdateCheckCache, UpdateCheckOutcome, UpdateReleaseInfo,
+    VerifiedUpdate,
 };
 use chrono::Utc;
 use egui_commonmark::CommonMarkCache;
@@ -449,8 +450,9 @@ pub enum AppAsyncEvent {
         distro: JavaDistroKind,
         packages: Vec<DistroReleasePackage>,
     },
-    UpdateCheckCompleted(Result<UpdateCheckOutcome, String>),
+    UpdateCheckCompleted(Result<(UpdateCheckOutcome, Option<UpdateCheckCache>), String>),
     UpdateDownloaded {
+        version: String,
         result: Result<VerifiedUpdate, String>,
         cancelled: bool,
     },
@@ -1339,6 +1341,8 @@ pub struct UpdaterViewState {
     pub auto_apply_failed: bool,
     pub last_check_was_manual: bool,
     pub last_check_at: Option<Instant>,
+    pub android_install_started_at: Option<Instant>,
+    pub check_cache: Option<UpdateCheckCache>,
     pub download_cancel: Option<CancellationToken>,
     pub banner_dismissed_version: Option<String>,
     pub auto_apply_deadline: Option<Instant>,
@@ -1447,6 +1451,8 @@ pub struct LauncherAppState {
     pub pending_clipboard_paste: Option<(String, Instant)>,
     #[cfg(target_os = "android")]
     pub clipboard_paste_seq: u64,
+    #[cfg(target_os = "android")]
+    pub last_synced_in_app_orb_hidden: bool,
 }
 
 impl LauncherAppState {
@@ -1675,6 +1681,8 @@ impl LauncherAppState {
             pending_clipboard_paste: None,
             #[cfg(target_os = "android")]
             clipboard_paste_seq: 0,
+            #[cfg(target_os = "android")]
+            last_synced_in_app_orb_hidden: false,
         };
 
         #[cfg(target_os = "android")]
@@ -1703,6 +1711,13 @@ impl LauncherAppState {
         app.refresh_selected_server_tabs();
         app.refresh_cache_size();
         app.refresh_recovery_artifacts(true);
+        {
+            let stale_updates_dir = app.paths.cache_dir.join("updates");
+            let current_exe = std::env::current_exe().ok();
+            app.rt.spawn_blocking(move || {
+                cleanup_stale_update_cache(&stale_updates_dir, current_exe.as_deref());
+            });
+        }
         app.search_modpacks();
         if app.settings.auto_check_updates {
             app.check_app_updates_internal(false);
@@ -1711,27 +1726,83 @@ impl LauncherAppState {
         Ok(app)
     }
 
+    pub fn has_open_modal(&self) -> bool {
+        !self.settings.setup_completed
+            || self.show_new_profile_modal
+            || self.show_new_server_modal
+            || self.show_java_modal
+            || self.show_lan_modal
+            || self.show_mod_sync_modal
+            || self.show_settings_modal
+            || self.crash_modal.is_some()
+            || self.pending_eula_server_id.is_some()
+            || self.pending_delete_modal.is_some()
+            || self.disk_pack_modal.as_ref().is_some_and(|m| !m.minimized)
+            || self.git_pack_modal.as_ref().is_some_and(|m| !m.minimized)
+            || self.show_close_confirm_modal
+            || self.servers.confirm_regen_room_server_id.is_some()
+            || self.modpacks.lightbox_idx.is_some()
+            || self
+                .modpacks
+                .install_modal
+                .as_ref()
+                .is_some_and(|m| !m.minimized)
+    }
+
+    pub fn invalidate_updater_state_for_repo_change(&mut self) {
+        if self.updater.downloading {
+            self.cancel_app_update_download();
+        }
+        self.updater.check_cache = None;
+        self.updater.available = None;
+        self.updater.downloaded_file = None;
+        self.updater.banner_dismissed_version = None;
+        self.updater.auto_apply_deadline = None;
+        self.updater.auto_apply_failed = false;
+        self.updater.status_line = None;
+        self.updater.last_error = false;
+    }
+
     pub fn push_toast(&mut self, kind: ToastKind, text: impl Into<String>) {
-        let msg = text.into();
-        match kind {
-            ToastKind::Success => self
-                .audio
-                .play_sfx(self.settings.sfx_enabled, SoundEffect::Success),
+        let raw_msg = text.into();
+        let msg = match kind {
+            ToastKind::Success => {
+                self.audio
+                    .play_sfx(self.settings.sfx_enabled, SoundEffect::Success);
+                raw_msg
+            }
             ToastKind::Error => {
-                tracing::error!(notification = %msg, "Application error");
+                tracing::error!(notification = %raw_msg, "Application error");
                 self.audio
                     .play_sfx(self.settings.sfx_enabled, SoundEffect::Error);
+                format_user_facing_error(&raw_msg, self.settings.language)
             }
-            ToastKind::Info => {}
+            ToastKind::Info => raw_msg,
+        };
+        let ttl = if kind == ToastKind::Error {
+            Duration::from_secs(8)
+        } else {
+            Duration::from_secs(5)
+        };
+        let expires_at = Instant::now() + ttl;
+        if let Some(last) = self.toasts.back_mut() {
+            if last.kind == kind && last.text == msg {
+                last.expires_at = expires_at;
+                self.egui_ctx
+                    .request_repaint_after(ttl + Duration::from_millis(80));
+                return;
+            }
         }
-        if self.toasts.len() >= 5 {
+        while self.toasts.len() >= 3 {
             self.toasts.pop_front();
         }
         self.toasts.push_back(ToastMessage {
             kind,
             text: msg,
-            expires_at: Instant::now() + Duration::from_secs(5),
+            expires_at,
         });
+        self.egui_ctx
+            .request_repaint_after(ttl + Duration::from_millis(80));
     }
 
     pub fn click_sfx(&self) {
@@ -2235,6 +2306,18 @@ impl LauncherAppState {
     }
 
     pub fn clear_app_cache(&mut self) {
+        if !self.active_tasks.is_empty() || self.updater.downloading || self.updater.applying {
+            self.confirm_clear_cache = false;
+            let msg = self
+                .i18n
+                .tr(
+                    "Đang có tác vụ tải hoặc cập nhật hoạt động — hãy chờ hoàn tất trước khi dọn bộ nhớ đệm.",
+                    "A download or update is in progress — wait until it completes before clearing cache.",
+                )
+                .to_string();
+            self.push_toast(ToastKind::Info, msg);
+            return;
+        }
         let cache_dir = self.paths.cache_dir.clone();
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
@@ -9948,6 +10031,7 @@ impl LauncherAppState {
         let dl = self.downloader.clone();
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
+        let cache = self.updater.check_cache.clone();
         self.updater.checking = true;
         self.updater.last_error = false;
         self.updater.last_check_was_manual = manual;
@@ -9955,23 +10039,24 @@ impl LauncherAppState {
         self.updater.status_line = Some(
             self.i18n
                 .tr(
-                    "Đang kiểm tra bản phát hành mới trên GitHub...",
-                    "Checking GitHub Releases for updates...",
+                    "Đang kiểm tra bản cập nhật mới...",
+                    "Checking for updates...",
                 )
                 .to_string(),
         );
 
         self.rt.spawn(async move {
-            let result = check_latest_release(&dl, &repo, env!("CARGO_PKG_VERSION"))
-                .await
-                .map_err(|e| e.to_string());
+            let result =
+                check_latest_release_cached(&dl, &repo, env!("CARGO_PKG_VERSION"), cache.as_ref())
+                    .await
+                    .map_err(|e| e.to_string());
             let _ = tx.send(AppAsyncEvent::UpdateCheckCompleted(result));
             ctx.request_repaint();
         });
     }
 
     pub fn download_verified_app_update(&mut self) {
-        if self.updater.downloading {
+        if self.updater.downloading || self.updater.applying {
             return;
         }
         let Some(rel) = self.updater.available.clone() else {
@@ -9982,10 +10067,17 @@ impl LauncherAppState {
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
         let cancel = CancellationToken::new();
+        let target_version = rel.version.clone();
         self.updater.downloading = true;
+        self.updater.downloaded_file = None;
         self.updater.last_error = false;
         self.updater.auto_apply_failed = false;
         self.updater.download_cancel = Some(cancel.clone());
+        self.updater.status_line = Some(if self.settings.language == Language::Vi {
+            format!("Đang tải phiên bản v{target_version}...")
+        } else {
+            format!("Downloading version v{target_version}...")
+        });
 
         self.rt.spawn(async move {
             let tx_p = tx.clone();
@@ -10010,6 +10102,7 @@ impl LauncherAppState {
                 cancel: None,
             });
             let _ = tx.send(AppAsyncEvent::UpdateDownloaded {
+                version: target_version,
                 result: res.map_err(|e| e.to_string()),
                 cancelled,
             });
@@ -10048,6 +10141,7 @@ impl LauncherAppState {
             && !self.git_pack_modal.as_ref().is_some_and(|m| m.installing)
             && self.git_pack_syncing_id.is_none()
             && !self.updater.applying
+            && !self.has_open_modal()
     }
 
     pub fn open_mod_sync_modal_for_profile(&mut self, profile_id: String, tab: ModSyncUiTab) {
@@ -10699,9 +10793,24 @@ impl LauncherAppState {
             && self
                 .updater
                 .last_check_at
-                .is_some_and(|t| t.elapsed() >= Duration::from_secs(3600))
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(3600))
         {
             self.check_app_updates_internal(false);
+        }
+
+        #[cfg(target_os = "android")]
+        if self.updater.applying {
+            if self
+                .updater
+                .android_install_started_at
+                .is_some_and(|started| started.elapsed() >= Duration::from_secs(180))
+            {
+                self.updater.applying = false;
+                self.updater.android_install_started_at = None;
+            } else {
+                self.egui_ctx
+                    .request_repaint_after(Duration::from_millis(300));
+            }
         }
 
         #[cfg(not(target_os = "android"))]
@@ -10741,15 +10850,51 @@ impl LauncherAppState {
     }
 
     pub fn apply_verified_app_update(&mut self) {
-        if self.updater.applying {
+        if self.updater.applying || self.updater.downloading {
             return;
         }
         let Some(update) = self.updater.downloaded_file.clone() else {
             return;
         };
+        #[cfg(not(target_os = "android"))]
+        {
+            let any_server_running = self.servers.server_states.values().any(|s| {
+                matches!(
+                    s,
+                    ServerRuntimeState::Starting
+                        | ServerRuntimeState::Online
+                        | ServerRuntimeState::Stopping
+                )
+            });
+            if any_server_running || self.has_active_online_room() {
+                let msg = self
+                    .i18n
+                    .tr(
+                        "Hãy dừng máy chủ hoặc Phòng Online đang mở trước khi cài đặt bản cập nhật.",
+                        "Please stop active local servers or Online Rooms before installing the update.",
+                    )
+                    .to_string();
+                self.push_toast(ToastKind::Info, msg);
+                return;
+            }
+        }
+
         self.updater.applying = true;
+        self.updater.last_error = false;
         self.updater.auto_apply_failed = false;
         self.updater.auto_apply_deadline = None;
+        #[cfg(target_os = "android")]
+        {
+            self.updater.android_install_started_at = Some(Instant::now());
+            self.updater.status_line = Some(
+                self.i18n
+                    .tr(
+                        "Đang chuẩn bị cài đặt bản cập nhật...",
+                        "Preparing update installation...",
+                    )
+                    .to_string(),
+            );
+        }
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
@@ -10763,28 +10908,96 @@ impl LauncherAppState {
     }
 
     fn handle_update_apply_completed(&mut self, result: Result<bool, String>) {
-        self.updater.applying = false;
         match result {
             Ok(true) => {
+                self.updater.applying = false;
+                self.updater.android_install_started_at = None;
                 self.allow_immediate_quit = true;
                 self.egui_ctx
                     .send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Ok(false) => {
-                let msg = self
-                    .i18n
-                    .tr(
-                        "Đã mở trình cài đặt bản cập nhật.",
-                        "Launched update package.",
-                    )
-                    .to_string();
-                self.push_toast(ToastKind::Info, msg);
+                if cfg!(target_os = "android") {
+                    self.updater.status_line = Some(
+                        self.i18n
+                            .tr(
+                                "Đang mở trình cài đặt hệ thống Android...",
+                                "Opening Android package installer...",
+                            )
+                            .to_string(),
+                    );
+                    self.egui_ctx
+                        .request_repaint_after(Duration::from_millis(250));
+                } else {
+                    self.updater.applying = false;
+                    let msg = self
+                        .i18n
+                        .tr(
+                            "Đã mở trình cài đặt bản cập nhật.",
+                            "Launched update package.",
+                        )
+                        .to_string();
+                    self.push_toast(ToastKind::Info, msg);
+                }
             }
             Err(e) => {
+                self.updater.applying = false;
+                self.updater.android_install_started_at = None;
                 self.updater.auto_apply_failed = true;
+                self.updater.last_error = true;
+                let clean = format_user_facing_error(&e, self.settings.language);
+                self.updater.status_line = Some(clean.clone());
                 self.push_toast(ToastKind::Error, e);
             }
         }
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn apply_android_apk_install_event(
+        &mut self,
+        event: &thk_core::AndroidApkInstallEvent,
+    ) {
+        let status = event.status.trim();
+        if status == "installing" {
+            self.updater.applying = true;
+            self.updater.last_error = false;
+            self.updater.android_install_started_at = Some(Instant::now());
+            self.updater.status_line = Some(
+                self.i18n
+                    .tr(
+                        "Đang nạp gói cài đặt APK...",
+                        "Staging APK package for installation...",
+                    )
+                    .to_string(),
+            );
+            return;
+        }
+        if status == "confirming" {
+            self.updater.applying = true;
+            self.updater.last_error = false;
+            self.updater.android_install_started_at = Some(Instant::now());
+            self.updater.status_line = Some(
+                self.i18n
+                    .tr(
+                        "Vui lòng xác nhận cài đặt trên hộp thoại hệ thống.",
+                        "Please confirm the update in the system dialog.",
+                    )
+                    .to_string(),
+            );
+            return;
+        }
+
+        self.updater.applying = false;
+        self.updater.android_install_started_at = None;
+        let (kind, msg) = format_android_apk_install_toast(event, self.settings.language);
+        self.updater.last_error = kind == ToastKind::Error;
+        self.updater.status_line = Some(msg.clone());
+        if status == "success" {
+            if let Some(dl) = self.updater.downloaded_file.take() {
+                let _ = std::fs::remove_file(&dl.path);
+            }
+        }
+        self.push_toast(kind, msg);
     }
 
     #[cfg(not(target_os = "android"))]
@@ -10831,10 +11044,8 @@ impl LauncherAppState {
                 }
             }
             #[cfg(target_os = "android")]
-            if let Some(install_ev) = thk_core::poll_android_apk_install_event() {
-                let (kind, msg) =
-                    format_android_apk_install_toast(&install_ev, self.settings.language);
-                self.push_toast(kind, msg);
+            while let Some(install_ev) = thk_core::poll_android_apk_install_event() {
+                self.apply_android_apk_install_event(&install_ev);
             }
             #[cfg(target_os = "android")]
             if thk_core::poll_android_keep_alive_stopped() {
@@ -12225,11 +12436,15 @@ impl LauncherAppState {
                 AppAsyncEvent::UpdateCheckCompleted(res) => {
                     self.updater.checking = false;
                     match res {
-                        Ok(UpdateCheckOutcome::Available(info)) => {
+                        Ok((UpdateCheckOutcome::Available(info), next_cache)) => {
+                            self.updater.check_cache = next_cache;
                             let version_changed =
                                 self.updater.available.as_ref().map(|a| a.version.as_str())
                                     != Some(info.version.as_str());
                             if version_changed {
+                                if self.updater.downloading {
+                                    self.cancel_app_update_download();
+                                }
                                 self.updater.downloaded_file = None;
                                 self.updater.auto_apply_deadline = None;
                                 self.updater.auto_apply_failed = false;
@@ -12237,15 +12452,9 @@ impl LauncherAppState {
                             self.updater.last_error = false;
                             self.updater.status_line =
                                 Some(if self.settings.language == Language::Vi {
-                                    format!(
-                                        "Có phiên bản mới {} ({})",
-                                        info.version, info.asset_name
-                                    )
+                                    format!("Có bản cập nhật mới v{}", info.version)
                                 } else {
-                                    format!(
-                                        "New release available: {} ({})",
-                                        info.version, info.asset_name
-                                    )
+                                    format!("Update v{} is available", info.version)
                                 });
                             self.updater.available = Some(info.clone());
                             if self.settings.auto_download_updates
@@ -12253,7 +12462,7 @@ impl LauncherAppState {
                                 && self.updater.downloaded_file.is_none()
                             {
                                 self.download_verified_app_update();
-                            } else {
+                            } else if version_changed {
                                 let msg = if self.settings.language == Language::Vi {
                                     format!(
                                         "Phát hiện bản cập nhật mới TriHienKun Laucher v{}!",
@@ -12268,9 +12477,11 @@ impl LauncherAppState {
                                 self.push_toast(ToastKind::Info, msg);
                             }
                         }
-                        Ok(UpdateCheckOutcome::UpToDate) => {
+                        Ok((UpdateCheckOutcome::UpToDate, next_cache)) => {
+                            self.updater.check_cache = next_cache;
                             self.updater.last_error = false;
                             self.updater.available = None;
+                            self.updater.downloaded_file = None;
                             self.updater.auto_apply_deadline = None;
                             self.updater.status_line = Some(
                                 self.i18n
@@ -12281,9 +12492,11 @@ impl LauncherAppState {
                                     .to_string(),
                             );
                         }
-                        Ok(UpdateCheckOutcome::NoPublishedReleases) => {
+                        Ok((UpdateCheckOutcome::NoPublishedReleases, next_cache)) => {
+                            self.updater.check_cache = next_cache;
                             self.updater.last_error = false;
                             self.updater.available = None;
+                            self.updater.downloaded_file = None;
                             self.updater.auto_apply_deadline = None;
                             self.updater.status_line = Some(
                                 self.i18n
@@ -12296,19 +12509,38 @@ impl LauncherAppState {
                         }
                         Err(e) => {
                             self.updater.last_error = true;
-                            self.updater.available = None;
                             self.updater.auto_apply_deadline = None;
+                            let clean = format_user_facing_error(&e, self.settings.language);
                             self.updater.status_line = Some(format!(
-                                "{}: {e}",
+                                "{}: {clean}",
                                 self.i18n.tr("Lỗi kiểm tra cập nhật", "Update check failed")
                             ));
                         }
                     }
                 }
-                AppAsyncEvent::UpdateDownloaded { result, cancelled } => {
+                AppAsyncEvent::UpdateDownloaded {
+                    version,
+                    result,
+                    cancelled,
+                } => {
                     self.updater.downloading = false;
                     self.updater.download_cancel = None;
-                    if cancelled {
+                    let matches_current_target = self
+                        .updater
+                        .available
+                        .as_ref()
+                        .is_none_or(|cur| cur.version == version);
+                    if !matches_current_target {
+                        if let Ok(stale) = result {
+                            let _ = std::fs::remove_file(&stale.path);
+                        }
+                        if self.settings.auto_download_updates
+                            && self.updater.available.is_some()
+                            && self.updater.downloaded_file.is_none()
+                        {
+                            self.download_verified_app_update();
+                        }
+                    } else if cancelled {
                         self.updater.last_error = false;
                         self.updater.auto_apply_deadline = None;
                         self.updater.status_line = Some(
@@ -12326,14 +12558,19 @@ impl LauncherAppState {
                             Ok(update) => {
                                 self.updater.last_error = false;
                                 self.updater.auto_apply_failed = false;
-                                let path = update.path.clone();
+                                let ver_label = if update.version.is_empty() {
+                                    version.clone()
+                                } else {
+                                    update.version.clone()
+                                };
                                 self.updater.downloaded_file = Some(update);
-                                self.updater.status_line =
-                                    Some(if self.settings.language == Language::Vi {
-                                        format!("Đã sẵn sàng cài đặt: {}", path.display())
+                                self.updater.status_line = Some(
+                                    if self.settings.language == Language::Vi {
+                                        format!("Đã sẵn sàng cài đặt bản v{ver_label}.")
                                     } else {
-                                        format!("Verified & ready to install: {}", path.display())
-                                    });
+                                        format!("Version v{ver_label} is verified and ready to install.")
+                                    },
+                                );
                                 let dismissed = self
                                     .updater
                                     .available
@@ -12349,22 +12586,17 @@ impl LauncherAppState {
                                         Some(Instant::now() + Duration::from_secs(10));
                                 } else {
                                     let msg = if self.settings.language == Language::Vi {
-                                        format!(
-                                            "Đã tải bản cập nhật sẵn sàng cài: {}",
-                                            path.file_name().unwrap_or_default().to_string_lossy()
-                                        )
+                                        format!("Bản cập nhật v{ver_label} đã sẵn sàng cài đặt.")
                                     } else {
-                                        format!(
-                                            "Update downloaded and ready: {}",
-                                            path.file_name().unwrap_or_default().to_string_lossy()
-                                        )
+                                        format!("Update v{ver_label} is ready to install.")
                                     };
                                     self.push_toast(ToastKind::Success, msg);
                                 }
                             }
                             Err(e) => {
                                 self.updater.last_error = true;
-                                self.updater.status_line = Some(e.clone());
+                                let clean = format_user_facing_error(&e, self.settings.language);
+                                self.updater.status_line = Some(clean);
                                 self.push_toast(ToastKind::Error, e);
                             }
                         }
@@ -12571,6 +12803,7 @@ impl LauncherAppState {
                         .is_some_and(|u| !u.path.is_file())
                     {
                         self.updater.downloaded_file = None;
+                        self.updater.auto_apply_deadline = None;
                         self.updater.status_line = None;
                     }
                     match res {
@@ -13877,6 +14110,57 @@ where
     res
 }
 
+pub(crate) fn format_user_facing_error(raw: &str, lang: Language) -> String {
+    let mut text = raw.trim();
+    const TECHNICAL_PREFIXES: [&str; 8] = [
+        "Process execution error:",
+        "Invalid input:",
+        "I/O error:",
+        "Network request failed:",
+        "Database error:",
+        "JSON serialization error:",
+        "Archive error:",
+        "Sandbox:",
+    ];
+    loop {
+        let mut stripped = false;
+        for prefix in TECHNICAL_PREFIXES {
+            if let Some(rest) = text.strip_prefix(prefix) {
+                text = rest.trim();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+
+    let cleaned = strip_android_sandbox_prefix(text);
+    if cleaned.is_empty() {
+        return if lang == Language::Vi {
+            "Đã xảy ra lỗi không xác định.".to_string()
+        } else {
+            "An unexpected error occurred.".to_string()
+        };
+    }
+    cleaned
+}
+
+fn strip_android_sandbox_prefix(input: &str) -> String {
+    const MARKERS: [&str; 2] = [
+        "/data/user/0/com.trihienkun.laucher/files/.TriHienKunLaucher/",
+        "/data/data/com.trihienkun.laucher/files/.TriHienKunLaucher/",
+    ];
+    let mut out = input.to_string();
+    for marker in MARKERS {
+        if out.contains(marker) {
+            out = out.replace(marker, "");
+        }
+    }
+    out.trim().to_string()
+}
+
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn format_android_apk_install_toast(
     event: &thk_core::AndroidApkInstallEvent,
@@ -13988,5 +14272,20 @@ mod tests {
         let (kind, msg) = format_android_apk_install_toast(&ev("error", "disk I/O"), Language::Vi);
         assert_eq!(kind, ToastKind::Error);
         assert!(msg.contains("disk I/O"));
+    }
+
+    #[test]
+    fn format_user_facing_error_strips_technical_prefixes_and_android_sandbox_paths() {
+        let raw = "Process execution error: Gói APK bị lỗi tại /data/user/0/com.trihienkun.laucher/files/.TriHienKunLaucher/cache/updates/app.apk";
+        let cleaned = format_user_facing_error(raw, Language::Vi);
+        assert!(!cleaned.contains("Process execution error:"));
+        assert!(!cleaned.contains("/data/user/0/"));
+        assert!(cleaned.contains("cache/updates/app.apk"));
+
+        let slug = format_user_facing_error(
+            "Invalid input: Invalid GitHub repository slug (expected owner/repo)",
+            Language::En,
+        );
+        assert_eq!(slug, "Invalid GitHub repository slug (expected owner/repo)");
     }
 }

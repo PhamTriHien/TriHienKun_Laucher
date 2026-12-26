@@ -127,6 +127,16 @@ pub fn render_root_ui(
     ui.ctx()
         .data_mut(|d| d.insert_temp(safe_area_temp_id(), insets));
 
+    let modal_open = app.has_open_modal();
+    #[cfg(target_os = "android")]
+    if modal_open != app.last_synced_in_app_orb_hidden {
+        app.last_synced_in_app_orb_hidden = modal_open;
+        let _ = thk_core::android_bridge_set_in_app_orb_hidden(modal_open);
+    }
+    if modal_open {
+        app.mobile_game.floating_menu_expanded = false;
+    }
+
     if app.mobile_game.screen_open && !app.mobile_game.hub_visible_over_game {
         if let Some(vp) = app.accounts.skin_viewport.as_mut() {
             vp.release_offscreen_target(render_state);
@@ -134,7 +144,7 @@ pub fn render_root_ui(
         app.accounts.loaded_viewport_key.clear();
         mobile_game::render_mobile_game_screen(app, ui);
         modals::render_all_modals(app, ui.ctx());
-        render_toast_overlay(app, ui.ctx());
+        render_toast_overlay(app, ui.ctx(), false, false);
         return;
     }
 
@@ -230,13 +240,15 @@ pub fn render_root_ui(
             }
         });
 
-    if !cfg!(target_os = "android") && app.mobile_game.screen_open {
+    if !cfg!(target_os = "android") && app.mobile_game.screen_open && !modal_open {
         mobile_game::render_mobile_floating_menu(app, ui.ctx());
     }
 
     modals::render_all_modals(app, ui.ctx());
-    render_auto_update_banner(app, ui.ctx(), compact_portrait);
-    render_toast_overlay(app, ui.ctx());
+    if !app.has_open_modal() {
+        render_auto_update_banner(app, ui.ctx(), compact_portrait);
+    }
+    render_toast_overlay(app, ui.ctx(), compact_portrait, status_bar_visible);
 }
 
 pub(super) fn section_navigation_card(
@@ -1298,18 +1310,29 @@ fn render_bottom_status_bar(
                     let bar_w = (full_w * 0.28).clamp(88.0, 240.0);
                     paint_glowing_progress_bar(ui, frac, bar_w, 18.0);
                     ui.add_space(6.0);
-                    badge(ui, &prog.phase, ACCENT_CYAN);
+                    let display_phase = if prog.phase == "app-update" {
+                        app.i18n.tr("Cập nhật", "Update").to_string()
+                    } else {
+                        prog.phase.clone()
+                    };
+                    badge(ui, &display_phase, ACCENT_CYAN);
                     if extra_tasks > 0 {
                         badge(ui, &format!("+{extra_tasks}"), ACCENT_AMBER);
                     }
-                    ui.label(
-                        RichText::new(format!(
+                    let summary = if prog.phase == "app-update" && prog.total_bytes > 0 {
+                        format!(
+                            "{} / {} ({:.0}%)",
+                            format_bytes(prog.downloaded_bytes),
+                            format_bytes(prog.total_bytes),
+                            prog.percent.clamp(0.0, 100.0)
+                        )
+                    } else {
+                        format!(
                             "{} ({}/{})",
                             prog.message, prog.completed_files, prog.total_files
-                        ))
-                        .size(12.2)
-                        .strong(),
-                    );
+                        )
+                    };
+                    ui.label(RichText::new(summary).size(12.2).strong());
                     badge(ui, &speed, ACCENT_EMERALD);
                 } else if let Some(ref msg) = app.busy_message {
                     ui.spinner();
@@ -1532,11 +1555,8 @@ pub(crate) fn render_auto_update_banner(
                             );
                         });
                     } else if app.updater.downloading {
-                        let pct = app
-                            .active_tasks
-                            .get("app-update")
-                            .map(|t| t.progress.percent)
-                            .unwrap_or(0.0);
+                        let task_prog = app.active_tasks.get("app-update").map(|t| &t.progress);
+                        let pct = task_prog.map(|p| p.percent).unwrap_or(0.0);
                         let msg = if app.settings.language == thk_core::models::Language::Vi {
                             format!("Đang tải bản cập nhật v{}... ({pct:.0}%)", rel.version)
                         } else {
@@ -1550,6 +1570,35 @@ pub(crate) fn render_auto_update_banner(
                                 (inner_w - 28.0).max(80.0),
                             );
                         });
+                        ui.add_space(4.0);
+                        paint_glowing_progress_bar(
+                            ui,
+                            (pct / 100.0).clamp(0.0, 1.0),
+                            inner_w.max(96.0),
+                            10.0,
+                        );
+                        if let Some(prog) = task_prog {
+                            let bytes_line = if prog.total_bytes > 0 {
+                                format!(
+                                    "{} / {} • {}/s",
+                                    format_bytes(prog.downloaded_bytes),
+                                    format_bytes(prog.total_bytes),
+                                    format_bytes(prog.bytes_per_sec)
+                                )
+                            } else if prog.bytes_per_sec > 0 {
+                                format!("{}/s", format_bytes(prog.bytes_per_sec))
+                            } else {
+                                String::new()
+                            };
+                            if !bytes_line.is_empty() {
+                                ui.add_space(2.0);
+                                bounded_wrap_label(
+                                    ui,
+                                    RichText::new(bytes_line).size(11.0).weak(),
+                                    inner_w,
+                                );
+                            }
+                        }
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             if danger_icon_button(
@@ -1624,50 +1673,98 @@ pub(crate) fn render_auto_update_banner(
         });
 }
 
-fn render_toast_overlay(app: &LauncherAppState, ctx: &egui::Context) {
+fn render_toast_overlay(
+    app: &mut LauncherAppState,
+    ctx: &egui::Context,
+    compact_portrait: bool,
+    status_bar_visible: bool,
+) {
     if app.toasts.is_empty() {
         return;
     }
     let insets = current_safe_area_insets(ctx);
-    let max_toast_w = (safe_content_rect(ctx).width() - 28.0).max(120.0);
+    let safe_w = safe_content_rect(ctx).width();
+    let max_toast_w = 380.0_f32.min((safe_w - 24.0).max(120.0));
+    let bottom_offset = if compact_portrait {
+        68.0 + if status_bar_visible { 56.0 } else { 0.0 } + insets.bottom
+    } else {
+        (if status_bar_visible { 62.0 } else { 18.0 }) + insets.bottom
+    };
+    let right_offset = if compact_portrait {
+        12.0 + insets.right
+    } else {
+        18.0 + insets.right
+    };
 
+    let mut dismiss_idx: Option<usize> = None;
+    let mut hovered_idx: Option<usize> = None;
     egui::Area::new(egui::Id::unique("thk_toasts_overlay"))
         .anchor(
             Align2::RIGHT_BOTTOM,
-            Vec2::new(-(18.0 + insets.right), -(58.0 + insets.bottom)),
+            Vec2::new(-right_offset, -bottom_offset),
         )
         .order(egui::Order::Foreground)
-        .interactable(false)
+        .interactable(true)
         .show(ctx, |ui| {
             ui.set_max_width(max_toast_w);
+            ui.spacing_mut().item_spacing.y = 6.0;
             ui.vertical(|ui| {
-                for toast in &app.toasts {
+                let inner_w = (max_toast_w - 24.0).max(96.0);
+                let text_w = (inner_w - 48.0).max(60.0);
+                for (idx, toast) in app.toasts.iter().enumerate() {
                     let (border_col, v_icon) = match toast.kind {
                         ToastKind::Success => (ACCENT_EMERALD, VectorIcon::CheckCircle),
                         ToastKind::Error => (ACCENT_RED, VectorIcon::ErrorCircle),
                         ToastKind::Info => (ACCENT_CYAN, VectorIcon::InfoCircle),
                     };
-                    Frame::popup(ui.style())
+                    let frame_resp = Frame::popup(ui.style())
                         .stroke(Stroke::new(1.5, border_col))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::symmetric(12, 9))
                         .show(ui, |ui| {
-                            ui.set_max_width((max_toast_w - 24.0).max(96.0));
+                            ui.set_max_width(inner_w);
                             ui.horizontal(|ui| {
                                 let (ic_rect, _) =
                                     ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                                 paint_vector_icon(ui.painter(), ic_rect, v_icon, border_col);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&toast.text).size(12.5).strong(),
-                                    )
-                                    .wrap(),
+                                bounded_wrap_label(
+                                    ui,
+                                    RichText::new(&toast.text).size(12.2).strong(),
+                                    text_w,
                                 );
+                                let (close_rect, close_resp) =
+                                    ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                                let close_col = if close_resp.hovered() {
+                                    border_col
+                                } else {
+                                    ui.visuals().weak_text_color()
+                                };
+                                paint_vector_icon(
+                                    ui.painter(),
+                                    close_rect.shrink(3.0),
+                                    VectorIcon::Close,
+                                    close_col,
+                                );
+                                if close_resp.clicked() {
+                                    dismiss_idx = Some(idx);
+                                }
                             });
                         });
+                    if frame_resp.response.hovered() {
+                        hovered_idx = Some(idx);
+                    }
                 }
             });
         });
+
+    if let Some(idx) = dismiss_idx {
+        app.toasts.remove(idx);
+    } else if let Some(idx) = hovered_idx {
+        if let Some(toast) = app.toasts.get_mut(idx) {
+            toast.expires_at = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        }
+    }
 }
 
 pub fn primary_button(ui: &mut egui::Ui, label: impl Into<String>) -> egui::Response {

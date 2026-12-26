@@ -23,6 +23,7 @@ impl HelperCase {
         std::fs::write(&source, b"invalid executable test fixture").unwrap();
         std::fs::write(&destination, b"original executable test fixture").unwrap();
         let update = VerifiedUpdate {
+            version: "1.0.99".into(),
             sha256: thk_core::hash::sha256_file(&source).unwrap(),
             path: source,
         };

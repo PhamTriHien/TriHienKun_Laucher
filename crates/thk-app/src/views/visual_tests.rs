@@ -6065,3 +6065,100 @@ fn lan_modal_error_states_keep_inputs_editable_and_running_client_exposes_quick_
         });
     }
 }
+
+#[test]
+fn settings_modal_hides_floating_orb_and_update_banner_and_fits_portrait_393() {
+    use crate::state::ToastKind;
+    use crate::updater::{UpdateReleaseInfo, VerifiedUpdate};
+    use egui_kittest::kittest::Queryable;
+
+    fn assert_nodes_within_x(node: egui_kittest::Node<'_>, max_x: f32) {
+        if let Some(bb) = node.accesskit_node().bounding_box() {
+            let x0 = bb.x0 as f32;
+            let x1 = bb.x1 as f32;
+            if x0.is_finite() && x1.is_finite() && (x1 - x0) > 0.5 && (bb.y1 - bb.y0) > 0.5 {
+                let label = node.accesskit_node().label().unwrap_or_default();
+                assert!(
+                    x0 >= -3.0 && x1 <= max_x + 3.0,
+                    "horizontal overflow in portrait_393 settings_updater_and_toast: label={label:?} x=[{x0:.1}, {x1:.1}]"
+                );
+            }
+        }
+        for child in node.children() {
+            assert_nodes_within_x(child, max_x);
+        }
+    }
+
+    let _render_guard = VISUAL_RENDER_LOCK.lock().expect("visual renderer lock");
+    with_isolated_app(Language::Vi, |app| {
+        app.settings.setup_completed = true;
+        app.settings.theme = ThemeMode::Light;
+        app.mobile_game.screen_open = true;
+        app.mobile_game.hub_visible_over_game = true;
+        app.mobile_game.floating_menu_expanded = true;
+        app.show_settings_modal = true;
+        app.updater.available = Some(UpdateReleaseInfo {
+            version: "1.9.9".into(),
+            tag_name: "v1.9.9".into(),
+            html_url: "https://github.com/PhamTriHien/TriHienKun_Laucher/releases/tag/v1.9.9"
+                .into(),
+            release_notes: "## What's Changed\n- Fix Android PackageInstaller\n**Full Changelog**: https://github.com/PhamTriHien/TriHienKun_Laucher/compare/v1.0.17...v1.9.9"
+                .into(),
+            asset_name: "trihienkun-laucher-android-arm64.apk".into(),
+            asset_url: "https://example.invalid/app.apk".into(),
+            asset_size: 64_100_000,
+            sha256: Some("a".repeat(64)),
+            sha256sums_url: None,
+        });
+        app.updater.downloaded_file = Some(VerifiedUpdate::for_test(
+            app.paths
+                .cache_dir
+                .join("updates/trihienkun-laucher-android-arm64.apk"),
+            "a".repeat(64),
+        ));
+        app.updater.status_line = Some("Đã sẵn sàng cài đặt bản v1.9.9.".into());
+        app.push_toast(
+            ToastKind::Error,
+            "Process execution error: /data/user/0/com.trihienkun.laucher/files/.TriHienKunLaucher/cache/updates/trihienkun-laucher-android-arm64.apk",
+        );
+
+        assert!(app.has_open_modal());
+        assert!(!app.is_idle_for_auto_update());
+
+        let h = harness_scaled(393.0, 852.0, 1.0, ThemeMode::Light, |ui| {
+            crate::views::render_root_ui(app, ui, None);
+        });
+        assert!(
+            h.query_by_role_and_label(egui::Role::Button, "Menu nhanh")
+                .is_none(),
+            "floating grass-block orb must not render over open Settings modal"
+        );
+        assert!(
+            h.query_by_label("Bản cập nhật v1.9.9 đã sẵn sàng cài đặt")
+                .is_none(),
+            "floating auto-update banner must not overlap open Settings modal"
+        );
+        assert!(
+            h.query_by_role_and_label(egui::Role::Button, "Tải bản cập nhật")
+                .is_none(),
+            "Download button must not duplicate Install button once update is downloaded"
+        );
+        assert_nodes_within_x(h.root(), 393.0);
+        drop(h);
+        assert!(!app.mobile_game.floating_menu_expanded);
+
+        app.updater.applying = true;
+        app.apply_android_apk_install_event(&thk_core::AndroidApkInstallEvent {
+            status: "conflict".into(),
+            detail: String::new(),
+        });
+        assert!(!app.updater.applying);
+        assert!(app.updater.last_error);
+        assert!(app
+            .updater
+            .status_line
+            .as_deref()
+            .unwrap_or("")
+            .contains("Chữ ký"));
+    });
+}
