@@ -22,9 +22,9 @@ use thk_core::hash::sha1_bytes;
 #[cfg(any(target_os = "android", test))]
 use thk_core::models::MobileOrientationMode;
 use thk_core::models::{
-    Account, AccountType, AppSettings, ContentKind, DailyPlayStat, DownloadProgress, GameProfile,
-    JavaRuntimeMode, Language, LoaderType, ManagedServer, ProviderSource, ServerBookmark,
-    ServerEngine, SkinVariant,
+    Account, AccountType, AppSettings, ContentKind, CustomModelEngine, DailyPlayStat,
+    DownloadProgress, GameProfile, JavaRuntimeMode, Language, LoaderType, ManagedServer,
+    ProviderSource, ServerBookmark, ServerEngine, SkinVariant,
 };
 use thk_core::{
     clear_directory_contents, compute_dir_size_bytes, copy_profile_tree_selective,
@@ -71,9 +71,9 @@ use thk_network::{
     VirtualPortHostStatus,
 };
 use thk_renderer3d::{
-    detect_skin_variant, extract_vanilla_steve_skin, load_and_normalize_cape_file,
-    load_and_normalize_cape_png, load_and_normalize_skin_file, load_and_normalize_skin_png,
-    BackEquipmentMode, SkinPreviewViewport,
+    detect_skin_variant, extract_vanilla_steve_skin, inspect_and_load_custom_model,
+    load_and_normalize_cape_file, load_and_normalize_cape_png, load_and_normalize_skin_file,
+    load_and_normalize_skin_png, BackEquipmentMode, SkinPreviewViewport,
 };
 use thk_server::{
     add_banned_ip, add_banned_player, compress_server_entries, delete_player_data,
@@ -432,6 +432,11 @@ pub enum AppAsyncEvent {
     AccountTextureSaved {
         account: Account,
         slot: TextureSlot,
+    },
+    AccountCustomModelSaved {
+        account: Account,
+        engine: CustomModelEngine,
+        display_name: String,
     },
     AccountProfileSynced {
         account: Account,
@@ -8985,6 +8990,76 @@ impl LauncherAppState {
         });
     }
 
+    pub fn pick_account_custom_model(&mut self) {
+        let Some(acct) = self.selected_account().cloned() else {
+            return;
+        };
+        let env = TextureUploadEnv {
+            paths: self.paths.clone(),
+            cid: None,
+            lang: self.settings.language,
+            db: Arc::clone(&self.db),
+            tx: self.ui_tx.clone(),
+            ctx: self.egui_ctx.clone(),
+        };
+
+        self.rt.spawn(async move {
+            let Some(file_path) = crate::dialogs::pick_file_async(
+                tr_lang(
+                    env.lang,
+                    "Chọn Model 3D (.bbmodel, .cpmmodel, .ysm, .zip)",
+                    "Select 3D Player Model (.bbmodel, .cpmmodel, .ysm, .zip)",
+                ),
+                Some("3D Player Model"),
+                &["bbmodel", "cpmmodel", "ysm", "zip"],
+            )
+            .await
+            else {
+                return;
+            };
+            process_and_save_account_custom_model(acct, file_path, env).await;
+        });
+    }
+
+    pub fn apply_account_custom_model_from_path(&mut self, src_path: PathBuf) {
+        let Some(acct) = self.selected_account().cloned() else {
+            return;
+        };
+        let env = TextureUploadEnv {
+            paths: self.paths.clone(),
+            cid: None,
+            lang: self.settings.language,
+            db: Arc::clone(&self.db),
+            tx: self.ui_tx.clone(),
+            ctx: self.egui_ctx.clone(),
+        };
+
+        self.rt.spawn(async move {
+            process_and_save_account_custom_model(acct, src_path, env).await;
+        });
+    }
+
+    pub fn clear_selected_account_custom_model(&mut self) {
+        let Some(mut acct) = self.selected_account().cloned() else {
+            return;
+        };
+        if let Some(p) = acct.custom_model_path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+        acct.custom_model_engine = None;
+        let _ = self.db.upsert_account(&acct);
+        self.accounts.accounts = self.db.list_accounts().unwrap_or_default();
+        self.accounts.loaded_viewport_key.clear();
+        if let Some(vp) = self.accounts.skin_viewport.as_mut() {
+            vp.mark_dirty();
+        }
+        let msg = self
+            .i18n
+            .tr("Đã gỡ Model 3D tùy chỉnh.", "Removed custom 3D model.")
+            .to_string();
+        self.push_toast(ToastKind::Info, msg);
+    }
+
     pub fn reset_selected_account_textures(&mut self) {
         let Some(mut acct) = self.selected_account().cloned() else {
             return;
@@ -8998,6 +9073,10 @@ impl LauncherAppState {
         if let Some(p) = acct.custom_elytra_path.take() {
             let _ = std::fs::remove_file(p);
         }
+        if let Some(p) = acct.custom_model_path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+        acct.custom_model_engine = None;
         let _ = self.db.upsert_account(&acct);
         self.accounts.accounts = self.db.list_accounts().unwrap_or_default();
         self.accounts.loaded_viewport_key.clear();
@@ -9202,6 +9281,14 @@ impl LauncherAppState {
                     .filter(|p| p.is_file())
             });
         let effective_elytra = acct.custom_elytra_path.clone().filter(|p| p.is_file());
+        let effective_model = acct.custom_model_path.clone().filter(|p| p.is_file());
+        let effective_model_stamp = effective_model
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
 
         if self.accounts.last_back_mode_account_id.as_deref() != Some(&acct.id) {
             self.accounts.last_back_mode_account_id = Some(acct.id.clone());
@@ -9225,13 +9312,16 @@ impl LauncherAppState {
             .unwrap_or(BackEquipmentMode::None);
 
         let key = format!(
-            "{}:{}:{:?}:{:?}:{:?}:{:?}",
+            "{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{}:{:?}",
             acct.id,
             acct.skin_variant.as_str(),
             back_mode,
             effective_skin,
             effective_cape,
-            effective_elytra
+            effective_elytra,
+            effective_model,
+            effective_model_stamp,
+            acct.custom_model_engine
         );
         if self.accounts.loaded_viewport_key == key {
             return;
@@ -9261,6 +9351,11 @@ impl LauncherAppState {
                 Some(img) => vp.set_cape_rgba(rs, &img),
                 None => vp.reset_default_cape(rs),
             }
+            let custom_preview = effective_model
+                .as_deref()
+                .and_then(|p| inspect_and_load_custom_model(p).ok())
+                .and_then(|info| info.preview);
+            vp.set_custom_model(rs, custom_preview);
         }
     }
 
@@ -12035,6 +12130,10 @@ impl LauncherAppState {
                         if acct.custom_elytra_path.is_none() {
                             acct.custom_elytra_path = prev.custom_elytra_path.clone();
                         }
+                        if acct.custom_model_path.is_none() {
+                            acct.custom_model_path = prev.custom_model_path.clone();
+                            acct.custom_model_engine = prev.custom_model_engine;
+                        }
                     }
                     let _ = self.db.upsert_account(&acct);
                     let id = acct.id.clone();
@@ -12075,6 +12174,34 @@ impl LauncherAppState {
                         format!("Đã cập nhật giao diện 3D cho '{}'!", account.username)
                     } else {
                         format!("Updated 3D Skin/Cape for '{}'!", account.username)
+                    };
+                    self.push_toast(ToastKind::Success, msg);
+                }
+                AppAsyncEvent::AccountCustomModelSaved {
+                    account,
+                    engine,
+                    display_name,
+                } => {
+                    self.accounts.accounts = self.db.list_accounts().unwrap_or_default();
+                    self.accounts.loaded_viewport_key.clear();
+                    if let Some(vp) = self.accounts.skin_viewport.as_mut() {
+                        vp.mark_dirty();
+                    }
+                    let is_vi = self.settings.language == Language::Vi;
+                    let msg = if is_vi {
+                        format!(
+                            "Đã lưu Model 3D '{}' ({}) cho '{}'. Sẽ tự động cài mod & nhúng khi vào game!",
+                            display_name,
+                            engine.display_name(),
+                            account.username
+                        )
+                    } else {
+                        format!(
+                            "Saved 3D Model '{}' ({}) for '{}'. Mod & model will auto-inject on launch!",
+                            display_name,
+                            engine.display_name(),
+                            account.username
+                        )
                     };
                     self.push_toast(ToastKind::Success, msg);
                 }
@@ -12955,6 +13082,96 @@ async fn process_and_save_account_texture(
         let _ = env.tx.send(AppAsyncEvent::AccountTextureSaved {
             account: acct,
             slot,
+        });
+    }
+    env.ctx.request_repaint();
+}
+
+async fn process_and_save_account_custom_model(
+    mut acct: Account,
+    src_path: PathBuf,
+    env: TextureUploadEnv,
+) {
+    let inspect_path = src_path.clone();
+    let inspected =
+        match tokio::task::spawn_blocking(move || inspect_and_load_custom_model(&inspect_path))
+            .await
+        {
+            Ok(Ok(info)) => info,
+            Ok(Err(e)) => {
+                let _ = env.tx.send(AppAsyncEvent::Toast {
+                    kind: ToastKind::Error,
+                    text: e,
+                });
+                env.ctx.request_repaint();
+                return;
+            }
+            Err(e) => {
+                let _ = env.tx.send(AppAsyncEvent::Toast {
+                    kind: ToastKind::Error,
+                    text: e.to_string(),
+                });
+                env.ctx.request_repaint();
+                return;
+            }
+        };
+
+    let ext = src_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|e| matches!(e.as_str(), "bbmodel" | "cpmmodel" | "ysm" | "zip"))
+        .unwrap_or_else(|| match inspected.engine {
+            CustomModelEngine::Cpm => "cpmmodel".to_string(),
+            CustomModelEngine::Figura => "bbmodel".to_string(),
+            CustomModelEngine::Ysm => "ysm".to_string(),
+        });
+
+    let stem_raw = src_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    let fname = format!(
+        "{}_{}.{}",
+        SafePath::slugify_dir_name(&acct.id),
+        SafePath::slugify_dir_name(stem_raw),
+        ext
+    );
+    let _ = tokio::fs::create_dir_all(&env.paths.models_dir).await;
+    let Ok(dest) = SafePath::resolve_child(&env.paths.models_dir, &fname) else {
+        return;
+    };
+
+    if let Some(prev) = acct.custom_model_path.as_ref() {
+        if prev != &dest && prev.starts_with(&env.paths.models_dir) {
+            let _ = tokio::fs::remove_file(prev).await;
+        }
+    }
+
+    if let Err(e) = tokio::fs::copy(&src_path, &dest).await {
+        let _ = env.tx.send(AppAsyncEvent::Toast {
+            kind: ToastKind::Error,
+            text: format!(
+                "{}: {e}",
+                tr_lang(
+                    env.lang,
+                    "Không thể lưu tệp Model 3D",
+                    "Failed to save 3D Model file"
+                )
+            ),
+        });
+        env.ctx.request_repaint();
+        return;
+    }
+
+    acct.custom_model_path = Some(dest);
+    acct.custom_model_engine = Some(inspected.engine);
+
+    if env.db.upsert_account(&acct).is_ok() {
+        let _ = env.tx.send(AppAsyncEvent::AccountCustomModelSaved {
+            account: acct,
+            engine: inspected.engine,
+            display_name: inspected.display_name,
         });
     }
     env.ctx.request_repaint();

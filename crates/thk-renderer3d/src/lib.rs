@@ -1,9 +1,11 @@
 #![deny(unsafe_code)]
 
+pub mod custom_model;
 pub mod geometry;
 pub mod pipeline;
 pub mod skin_image;
 
+pub use custom_model::{inspect_and_load_custom_model, CustomModelMeshData, InspectedCustomModel};
 pub use geometry::{
     build_character_meshes, build_stage_pedestal_meshes, BackEquipmentMode, CharacterMeshBatch,
     SkinVertex, StageMeshBatch, StageVertex,

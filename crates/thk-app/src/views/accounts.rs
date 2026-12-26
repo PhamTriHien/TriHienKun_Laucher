@@ -87,12 +87,20 @@ fn render_account_preview(
     });
     ui.add_space(6.0);
 
-    let hovered_png = ui.ctx().input(|i| {
+    let is_model_ext = |p: &std::path::Path| {
+        p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            e.eq_ignore_ascii_case("bbmodel")
+                || e.eq_ignore_ascii_case("cpmmodel")
+                || e.eq_ignore_ascii_case("ysm")
+                || e.eq_ignore_ascii_case("zip")
+        })
+    };
+
+    let hovered_supported = ui.ctx().input(|i| {
         i.raw.hovered_files.iter().any(|f| {
-            f.path
-                .as_ref()
-                .and_then(|p| p.extension())
-                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            f.path.as_ref().is_some_and(|p| {
+                p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) || is_model_ext(p)
+            })
         })
     });
     let dropped_png = ui.ctx().input(|i| {
@@ -101,6 +109,13 @@ fn render_account_preview(
             .iter()
             .map(|f| f.path().to_path_buf())
             .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")))
+    });
+    let dropped_model = ui.ctx().input(|i| {
+        i.raw
+            .dropped_files
+            .iter()
+            .map(|f| f.path().to_path_buf())
+            .find(|p| is_model_ext(p))
     });
 
     let has_selected_acct = app.selected_account().is_some();
@@ -112,7 +127,7 @@ fn render_account_preview(
         vp.show(ui, rs, Vec2::new(canvas_w, canvas_h));
         let vp_rect = egui::Rect::from_min_size(before_top, Vec2::new(canvas_w, canvas_h));
 
-        if hovered_png && has_selected_acct {
+        if hovered_supported && has_selected_acct {
             let painter = ui.painter();
             painter.rect(
                 vp_rect,
@@ -125,10 +140,10 @@ fn render_account_preview(
                 vp_rect.center(),
                 Align2::CENTER_CENTER,
                 app.i18n.tr(
-                    "Thả tệp .PNG vào đây để cập nhật Skin 3D",
-                    "Drop .PNG here to apply 3D Skin",
+                    "Thả tệp Skin (.png) hoặc Model 3D (.bbmodel / .cpmmodel / .ysm / .zip)",
+                    "Drop Skin (.png) or 3D Model (.bbmodel / .cpmmodel / .ysm / .zip)",
                 ),
-                FontId::proportional(14.5),
+                FontId::proportional(13.5),
                 if ui.visuals().dark_mode {
                     Color32::WHITE
                 } else {
@@ -221,7 +236,11 @@ fn render_account_preview(
         );
     }
 
-    if let Some(png_path) = dropped_png {
+    if let Some(model_path) = dropped_model {
+        if app.selected_account().is_some() {
+            app.apply_account_custom_model_from_path(model_path);
+        }
+    } else if let Some(png_path) = dropped_png {
         if app.selected_account().is_some() {
             app.apply_account_texture_from_path(TextureSlot::Skin, png_path);
         }
@@ -287,12 +306,55 @@ fn render_account_preview(
             {
                 app.pick_account_texture(TextureSlot::Elytra);
             }
+            if accent_icon_button(ui, VectorIcon::Cube, app.i18n.tr("Model 3D", "3D Model"))
+                .clicked()
+            {
+                app.pick_account_custom_model();
+            }
             if secondary_icon_button(ui, VectorIcon::Reset, app.i18n.tr("Mặc định", "Reset"))
                 .clicked()
             {
                 app.reset_selected_account_textures();
             }
         });
+
+        if let Some(ref model_path) = sel_acct.custom_model_path {
+            ui.add_space(4.0);
+            let engine = sel_acct.custom_model_engine;
+            let file_label = model_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("custom_model");
+            let short_label = if file_label.chars().count() > 26 {
+                let mut s: String = file_label.chars().take(23).collect();
+                s.push_str("...");
+                s
+            } else {
+                file_label.to_string()
+            };
+            let is_vi = app.settings.language == thk_core::models::Language::Vi;
+            ui.horizontal_wrapped(|ui| {
+                badge(
+                    ui,
+                    engine.map(|e| e.display_name()).unwrap_or("3D"),
+                    ACCENT_CYAN,
+                );
+                ui.label(RichText::new(short_label).size(12.0).strong())
+                    .on_hover_text(file_label);
+                if danger_icon_button(ui, VectorIcon::Trash, app.i18n.tr("Gỡ Model", "Remove"))
+                    .clicked()
+                {
+                    app.clear_selected_account_custom_model();
+                }
+            });
+            if let Some(eng) = engine {
+                ui.label(
+                    RichText::new(eng.in_game_activation_hint(is_vi))
+                        .size(11.5)
+                        .weak(),
+                );
+            }
+        }
     }
 }
 
@@ -599,6 +661,15 @@ pub(super) fn saved_account_card_ui(
                         badge(ui, acct.skin_variant.as_str(), ACCENT_BLUE);
                         if acct.cape_url.is_some() || acct.custom_cape_path.is_some() {
                             badge(ui, "Cape", ACCENT_VIOLET);
+                        }
+                        if acct.custom_model_path.is_some() {
+                            badge(
+                                ui,
+                                acct.custom_model_engine
+                                    .map(|e| e.display_name())
+                                    .unwrap_or("3D"),
+                                ACCENT_CYAN,
+                            );
                         }
                     });
                     ui.label(

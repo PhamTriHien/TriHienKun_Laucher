@@ -93,6 +93,8 @@ impl Database {
                 custom_skin_path    TEXT,
                 custom_cape_path    TEXT,
                 custom_elytra_path  TEXT,
+                custom_model_path   TEXT,
+                custom_model_engine TEXT,
                 token_expires_at    INTEGER,
                 oauth_client_id     TEXT,
                 created_at          INTEGER NOT NULL
@@ -160,6 +162,8 @@ impl Database {
         )?;
         ensure_column(&conn, "accounts", "cape_url", "TEXT")?;
         ensure_column(&conn, "accounts", "oauth_client_id", "TEXT")?;
+        ensure_column(&conn, "accounts", "custom_model_path", "TEXT")?;
+        ensure_column(&conn, "accounts", "custom_model_engine", "TEXT")?;
         Ok(())
     }
 
@@ -351,6 +355,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, username, uuid, account_type, skin_variant, skin_url, cape_url,
                     custom_skin_path, custom_cape_path, custom_elytra_path,
+                    custom_model_path, custom_model_engine,
                     token_expires_at, oauth_client_id, created_at
              FROM accounts
              ORDER BY created_at ASC",
@@ -365,6 +370,7 @@ impl Database {
             .query_row(
                 "SELECT id, username, uuid, account_type, skin_variant, skin_url, cape_url,
                         custom_skin_path, custom_cape_path, custom_elytra_path,
+                        custom_model_path, custom_model_engine,
                         token_expires_at, oauth_client_id, created_at
                  FROM accounts WHERE id = ?1",
                 params![id],
@@ -379,8 +385,9 @@ impl Database {
             "INSERT INTO accounts (
                 id, username, uuid, account_type, skin_variant, skin_url, cape_url,
                 custom_skin_path, custom_cape_path, custom_elytra_path,
+                custom_model_path, custom_model_engine,
                 token_expires_at, oauth_client_id, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
                 username = excluded.username,
                 uuid = excluded.uuid,
@@ -391,6 +398,8 @@ impl Database {
                 custom_skin_path = excluded.custom_skin_path,
                 custom_cape_path = excluded.custom_cape_path,
                 custom_elytra_path = excluded.custom_elytra_path,
+                custom_model_path = excluded.custom_model_path,
+                custom_model_engine = excluded.custom_model_engine,
                 token_expires_at = excluded.token_expires_at,
                 oauth_client_id = excluded.oauth_client_id",
             params![
@@ -410,6 +419,10 @@ impl Database {
                 a.custom_elytra_path
                     .as_ref()
                     .map(|p| p.to_string_lossy().to_string()),
+                a.custom_model_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+                a.custom_model_engine.map(|e| e.as_str().to_string()),
                 a.token_expires_at,
                 a.oauth_client_id,
                 a.created_at,
@@ -821,6 +834,8 @@ fn map_account_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
     let skin_p: Option<String> = r.get(7)?;
     let cape_p: Option<String> = r.get(8)?;
     let elytra_p: Option<String> = r.get(9)?;
+    let model_p: Option<String> = r.get(10)?;
+    let model_eng: Option<String> = r.get(11)?;
     Ok(Account {
         id: r.get(0)?,
         username: r.get(1)?,
@@ -832,9 +847,13 @@ fn map_account_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         custom_skin_path: skin_p.map(PathBuf::from),
         custom_cape_path: cape_p.map(PathBuf::from),
         custom_elytra_path: elytra_p.map(PathBuf::from),
-        token_expires_at: r.get(10)?,
-        oauth_client_id: r.get(11)?,
-        created_at: r.get(12)?,
+        custom_model_path: model_p.map(PathBuf::from),
+        custom_model_engine: model_eng
+            .as_deref()
+            .and_then(crate::models::CustomModelEngine::from_str_opt),
+        token_expires_at: r.get(12)?,
+        oauth_client_id: r.get(13)?,
+        created_at: r.get(14)?,
     })
 }
 

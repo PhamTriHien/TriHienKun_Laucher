@@ -1,3 +1,6 @@
+use crate::custom_model::{
+    CustomModelMeshData, MAX_CUSTOM_MODEL_INDICES, MAX_CUSTOM_MODEL_VERTICES,
+};
 use crate::geometry::{
     build_character_meshes, build_stage_pedestal_meshes, BackEquipmentMode, SkinVertex, StageVertex,
 };
@@ -237,6 +240,10 @@ pub struct SkinPreviewViewport {
 
     skin_bg: wgpu::BindGroup,
     cape_bg: wgpu::BindGroup,
+    custom_vbuf: Option<wgpu::Buffer>,
+    custom_ibuf: Option<wgpu::Buffer>,
+    custom_index_count: u32,
+    custom_bg: Option<wgpu::BindGroup>,
     target: Option<OffscreenTarget>,
 }
 
@@ -446,6 +453,10 @@ impl SkinPreviewViewport {
             stage_ibuf,
             skin_bg,
             cape_bg,
+            custom_vbuf: None,
+            custom_ibuf: None,
+            custom_index_count: 0,
+            custom_bg: None,
             target: None,
         }
     }
@@ -490,6 +501,56 @@ impl SkinPreviewViewport {
     pub fn reset_default_cape(&mut self, render_state: &RenderState) {
         let img = generate_default_brand_cape();
         self.set_cape_rgba(render_state, &img);
+    }
+
+    pub fn set_custom_model(
+        &mut self,
+        render_state: &RenderState,
+        model: Option<CustomModelMeshData>,
+    ) {
+        if let Some(mesh) = model {
+            let v_cnt = mesh.vertices.len().min(MAX_CUSTOM_MODEL_VERTICES);
+            let i_cnt = mesh.indices.len().min(MAX_CUSTOM_MODEL_INDICES);
+            if v_cnt > 0 && i_cnt > 0 {
+                let device = &render_state.device;
+                let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("thk_custom3d_vbuf"),
+                    contents: bytemuck::cast_slice(&mesh.vertices[..v_cnt]),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("thk_custom3d_ibuf"),
+                    contents: bytemuck::cast_slice(&mesh.indices[..i_cnt]),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+                let bg = upload_rgba_bind_group(
+                    device,
+                    &render_state.queue,
+                    &self.tex_bind_layout,
+                    &self.nearest_sampler,
+                    &mesh.texture,
+                    "thk_custom3d_tex",
+                );
+                self.custom_vbuf = Some(vbuf);
+                self.custom_ibuf = Some(ibuf);
+                self.custom_index_count = i_cnt as u32;
+                self.custom_bg = Some(bg);
+                self.dirty = true;
+                return;
+            }
+        }
+        self.custom_vbuf = None;
+        self.custom_ibuf = None;
+        self.custom_index_count = 0;
+        self.custom_bg = None;
+        self.dirty = true;
+    }
+
+    pub fn has_custom_model(&self) -> bool {
+        self.custom_index_count > 0
+            && self.custom_vbuf.is_some()
+            && self.custom_ibuf.is_some()
+            && self.custom_bg.is_some()
     }
 
     pub fn mark_dirty(&mut self) {
@@ -780,42 +841,48 @@ impl SkinPreviewViewport {
             .queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
-        let batch = build_character_meshes(
-            self.variant,
-            self.show_outer_layer,
-            self.back_mode,
-            self.anim_phase,
-        );
+        let use_custom = self.has_custom_model();
+        let (skin_i_cnt, back_i_cnt) = if use_custom {
+            (0usize, 0usize)
+        } else {
+            let batch = build_character_meshes(
+                self.variant,
+                self.show_outer_layer,
+                self.back_mode,
+                self.anim_phase,
+            );
 
-        let skin_v_cnt = batch.skin_vertices.len().min(MAX_VERTICES);
-        let skin_i_cnt = batch.skin_indices.len().min(MAX_INDICES);
-        if skin_v_cnt > 0 && skin_i_cnt > 0 {
-            render_state.queue.write_buffer(
-                &self.skin_vbuf,
-                0,
-                bytemuck::cast_slice(&batch.skin_vertices[..skin_v_cnt]),
-            );
-            render_state.queue.write_buffer(
-                &self.skin_ibuf,
-                0,
-                bytemuck::cast_slice(&batch.skin_indices[..skin_i_cnt]),
-            );
-        }
+            let skin_v_cnt = batch.skin_vertices.len().min(MAX_VERTICES);
+            let skin_i_cnt = batch.skin_indices.len().min(MAX_INDICES);
+            if skin_v_cnt > 0 && skin_i_cnt > 0 {
+                render_state.queue.write_buffer(
+                    &self.skin_vbuf,
+                    0,
+                    bytemuck::cast_slice(&batch.skin_vertices[..skin_v_cnt]),
+                );
+                render_state.queue.write_buffer(
+                    &self.skin_ibuf,
+                    0,
+                    bytemuck::cast_slice(&batch.skin_indices[..skin_i_cnt]),
+                );
+            }
 
-        let back_v_cnt = batch.back_vertices.len().min(MAX_VERTICES);
-        let back_i_cnt = batch.back_indices.len().min(MAX_INDICES);
-        if back_v_cnt > 0 && back_i_cnt > 0 {
-            render_state.queue.write_buffer(
-                &self.back_vbuf,
-                0,
-                bytemuck::cast_slice(&batch.back_vertices[..back_v_cnt]),
-            );
-            render_state.queue.write_buffer(
-                &self.back_ibuf,
-                0,
-                bytemuck::cast_slice(&batch.back_indices[..back_i_cnt]),
-            );
-        }
+            let back_v_cnt = batch.back_vertices.len().min(MAX_VERTICES);
+            let back_i_cnt = batch.back_indices.len().min(MAX_INDICES);
+            if back_v_cnt > 0 && back_i_cnt > 0 {
+                render_state.queue.write_buffer(
+                    &self.back_vbuf,
+                    0,
+                    bytemuck::cast_slice(&batch.back_vertices[..back_v_cnt]),
+                );
+                render_state.queue.write_buffer(
+                    &self.back_ibuf,
+                    0,
+                    bytemuck::cast_slice(&batch.back_indices[..back_i_cnt]),
+                );
+            }
+            (skin_i_cnt, back_i_cnt)
+        };
 
         let (stage_v_cnt, stage_i_cnt) = if self.show_stage {
             let st = build_stage_pedestal_meshes(self.stage_time);
@@ -894,36 +961,58 @@ impl SkinPreviewViewport {
                 rpass.draw_indexed(0..stage_i_cnt as u32, 0, 0..1);
             }
 
-            // Pass 1: Opaque + Alpha-Cutout Character & Back Equipment
+            // Pass 1: Opaque + Alpha-Cutout Character & Back Equipment (or Custom 3D Model)
             rpass.set_pipeline(&self.cutout_pipeline);
             rpass.set_bind_group(0, &self.uniform_bg, &[]);
-            if skin_i_cnt > 0 {
-                rpass.set_bind_group(1, &self.skin_bg, &[]);
-                rpass.set_vertex_buffer(0, self.skin_vbuf.slice(..));
-                rpass.set_index_buffer(self.skin_ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                rpass.draw_indexed(0..skin_i_cnt as u32, 0, 0..1);
-            }
-            if back_i_cnt > 0 {
-                rpass.set_bind_group(1, &self.cape_bg, &[]);
-                rpass.set_vertex_buffer(0, self.back_vbuf.slice(..));
-                rpass.set_index_buffer(self.back_ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                rpass.draw_indexed(0..back_i_cnt as u32, 0, 0..1);
+            if use_custom {
+                if let (Some(vb), Some(ib), Some(bg)) =
+                    (&self.custom_vbuf, &self.custom_ibuf, &self.custom_bg)
+                {
+                    rpass.set_bind_group(1, bg, &[]);
+                    rpass.set_vertex_buffer(0, vb.slice(..));
+                    rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..self.custom_index_count, 0, 0..1);
+                }
+            } else {
+                if skin_i_cnt > 0 {
+                    rpass.set_bind_group(1, &self.skin_bg, &[]);
+                    rpass.set_vertex_buffer(0, self.skin_vbuf.slice(..));
+                    rpass.set_index_buffer(self.skin_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..skin_i_cnt as u32, 0, 0..1);
+                }
+                if back_i_cnt > 0 {
+                    rpass.set_bind_group(1, &self.cape_bg, &[]);
+                    rpass.set_vertex_buffer(0, self.back_vbuf.slice(..));
+                    rpass.set_index_buffer(self.back_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..back_i_cnt as u32, 0, 0..1);
+                }
             }
 
             // Pass 2: Semi-transparent overlay pixels (visors, tinted glasses, translucent capes)
             rpass.set_pipeline(&self.translucent_pipeline);
             rpass.set_bind_group(0, &self.uniform_bg, &[]);
-            if skin_i_cnt > 0 {
-                rpass.set_bind_group(1, &self.skin_bg, &[]);
-                rpass.set_vertex_buffer(0, self.skin_vbuf.slice(..));
-                rpass.set_index_buffer(self.skin_ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                rpass.draw_indexed(0..skin_i_cnt as u32, 0, 0..1);
-            }
-            if back_i_cnt > 0 {
-                rpass.set_bind_group(1, &self.cape_bg, &[]);
-                rpass.set_vertex_buffer(0, self.back_vbuf.slice(..));
-                rpass.set_index_buffer(self.back_ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                rpass.draw_indexed(0..back_i_cnt as u32, 0, 0..1);
+            if use_custom {
+                if let (Some(vb), Some(ib), Some(bg)) =
+                    (&self.custom_vbuf, &self.custom_ibuf, &self.custom_bg)
+                {
+                    rpass.set_bind_group(1, bg, &[]);
+                    rpass.set_vertex_buffer(0, vb.slice(..));
+                    rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..self.custom_index_count, 0, 0..1);
+                }
+            } else {
+                if skin_i_cnt > 0 {
+                    rpass.set_bind_group(1, &self.skin_bg, &[]);
+                    rpass.set_vertex_buffer(0, self.skin_vbuf.slice(..));
+                    rpass.set_index_buffer(self.skin_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..skin_i_cnt as u32, 0, 0..1);
+                }
+                if back_i_cnt > 0 {
+                    rpass.set_bind_group(1, &self.cape_bg, &[]);
+                    rpass.set_vertex_buffer(0, self.back_vbuf.slice(..));
+                    rpass.set_index_buffer(self.back_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..back_i_cnt as u32, 0, 0..1);
+                }
             }
         }
 

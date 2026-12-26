@@ -2372,7 +2372,7 @@ fn render_virtual_keyboard_panel(
                                     send_vk_key_press(app, session, kc, Some(c_lo), Some(c_hi));
                                 }
                             }
-                            if vk_key_button(ui, kw * 1.3, row_h, "⌫", false, dark).clicked() {
+                            if vk_key_button(ui, kw * 1.3, row_h, "BKSP", false, dark).clicked() {
                                 send_vk_key_press(app, session, GLFW_KEY_BACKSPACE, None, None);
                             }
                         });
@@ -2462,7 +2462,7 @@ fn render_virtual_keyboard_panel(
                                     send_vk_combo(app, session, m, k);
                                 }
                             }
-                            if vk_key_button(ui, kw, row_h, "⌫", false, dark).clicked() {
+                            if vk_key_button(ui, kw, row_h, "BKSP", false, dark).clicked() {
                                 send_vk_key_press(app, session, GLFW_KEY_BACKSPACE, None, None);
                             }
                         });

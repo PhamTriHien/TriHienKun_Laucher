@@ -141,6 +141,8 @@ CREATE TABLE IF NOT EXISTS accounts (
     custom_skin_path    TEXT,
     custom_cape_path    TEXT,
     custom_elytra_path  TEXT,
+    custom_model_path   TEXT,
+    custom_model_engine TEXT,                        -- 'cpm' | 'figura' | 'ysm'
     token_expires_at    INTEGER,                     -- Unix timestamp hết hạn của Minecraft access token
     oauth_client_id     TEXT,                        -- Azure Client ID riêng nếu đăng nhập qua Loopback PKCE (NULL: Live Public Client)
     created_at          INTEGER NOT NULL

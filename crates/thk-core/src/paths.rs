@@ -257,6 +257,7 @@ pub struct AppPaths {
     pub skins_dir: PathBuf,
     pub capes_dir: PathBuf,
     pub elytras_dir: PathBuf,
+    pub models_dir: PathBuf,
     pub backgrounds_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub authlib_jar: PathBuf,
@@ -292,6 +293,7 @@ impl AppPaths {
             skins_dir: root.join("account_skins"),
             capes_dir: root.join("account_capes"),
             elytras_dir: root.join("account_elytras"),
+            models_dir: root.join("account_models"),
             backgrounds_dir: root.join("backgrounds"),
             cache_dir: root.join("cache"),
             authlib_jar: root.join("authlib-injector.jar"),
@@ -314,6 +316,7 @@ impl AppPaths {
             &self.skins_dir,
             &self.capes_dir,
             &self.elytras_dir,
+            &self.models_dir,
             &self.backgrounds_dir,
             &self.cache_dir,
         ] {

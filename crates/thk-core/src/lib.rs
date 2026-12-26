@@ -304,6 +304,34 @@ mod tests {
         assert_eq!(cloned_items.len(), 1);
         assert_eq!(cloned_items[0].title, "Sodium");
 
+        let acct = crate::models::Account {
+            id: "acc-legacy-model".into(),
+            username: "ModelTester".into(),
+            uuid: "00000000-0000-0000-0000-000000000099".into(),
+            account_type: crate::models::AccountType::Offline,
+            skin_variant: crate::models::SkinVariant::Wide,
+            skin_url: None,
+            cape_url: None,
+            custom_skin_path: None,
+            custom_cape_path: None,
+            custom_elytra_path: None,
+            custom_model_path: Some(temp.join("hero.cpmmodel")),
+            custom_model_engine: Some(crate::models::CustomModelEngine::Cpm),
+            token_expires_at: None,
+            oauth_client_id: None,
+            created_at: 1_700_000_000,
+        };
+        db.upsert_account(&acct).unwrap();
+        let loaded_acct = db.get_account("acc-legacy-model").unwrap().unwrap();
+        assert_eq!(
+            loaded_acct.custom_model_path,
+            Some(temp.join("hero.cpmmodel"))
+        );
+        assert_eq!(
+            loaded_acct.custom_model_engine,
+            Some(crate::models::CustomModelEngine::Cpm)
+        );
+
         drop(db);
         let _ = std::fs::remove_dir_all(&temp);
     }

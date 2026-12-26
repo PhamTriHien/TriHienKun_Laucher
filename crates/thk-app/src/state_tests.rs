@@ -1078,6 +1078,8 @@ fn startup_reconciles_legacy_slim_skin_variant_once_and_preserves_manual_overrid
         custom_skin_path: Some(skin_path),
         custom_cape_path: None,
         custom_elytra_path: None,
+        custom_model_path: None,
+        custom_model_engine: None,
         token_expires_at: None,
         oauth_client_id: None,
         created_at: 0,
@@ -1531,4 +1533,123 @@ fn auto_update_waits_for_active_online_room_and_unicode_paste_normalizes() {
         app.apply_pasted_lan_join_room_code(&with_zwsp);
         assert_eq!(app.lan_modal.virtual_join_code_input, expected);
     });
+}
+
+#[test]
+fn custom_3d_model_import_replace_and_clear_roundtrips_cleanly() {
+    let root = std::env::temp_dir().join(format!("thk-model-state-{}", Uuid::new_v4()));
+    let paths = AppPaths::from_root(root.clone()).unwrap();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let mut settings = db.load_settings().unwrap();
+    settings.language = Language::Vi;
+    settings.auto_check_updates = false;
+    settings.music_enabled = false;
+    settings.discord_rpc_enabled = false;
+    db.save_settings(&settings).unwrap();
+
+    let acct =
+        thk_auth::create_offline_account("ModelHero", thk_core::models::SkinVariant::Wide).unwrap();
+    db.upsert_account(&acct).unwrap();
+    db.set_kv("selected_account_id", Some(&acct.id)).unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut app = LauncherAppState::initialize(
+        rt.handle().clone(),
+        egui::Context::default(),
+        paths.clone(),
+        db.clone(),
+        None,
+    )
+    .unwrap();
+
+    // 1. Import valid .bbmodel -> detects Figura and persists in account_models/
+    let bb_src = root.join("Knight.bbmodel");
+    let bb_json = serde_json::json!({
+        "name": "KnightModel",
+        "resolution": { "width": 64, "height": 64 },
+        "elements": [
+            { "uuid": "c1", "from": [-4, 0, -2], "to": [4, 24, 2], "uv_offset": [0, 0] }
+        ]
+    });
+    std::fs::write(&bb_src, bb_json.to_string()).unwrap();
+
+    app.apply_account_custom_model_from_path(bb_src);
+    for _ in 0..80 {
+        app.drain_async_events();
+        if app
+            .selected_account()
+            .and_then(|a| a.custom_model_path.as_ref())
+            .is_some()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let after_bb = app.selected_account().cloned().unwrap();
+    assert_eq!(
+        after_bb.custom_model_engine,
+        Some(thk_core::models::CustomModelEngine::Figura)
+    );
+    let saved_bb = after_bb.custom_model_path.clone().expect("saved bbmodel");
+    assert!(saved_bb.is_file());
+    assert!(saved_bb.starts_with(&paths.models_dir));
+
+    // 2. Replace with valid .cpmmodel -> removes previous file, switches engine to CPM
+    let cpm_src = root.join("Dragon.cpmmodel");
+    std::fs::write(
+        &cpm_src,
+        [0x53u8, 0x00, 0x06, b'D', b'r', b'a', b'g', b'o', b'n', 0x01],
+    )
+    .unwrap();
+    app.apply_account_custom_model_from_path(cpm_src);
+    for _ in 0..80 {
+        app.drain_async_events();
+        if app.selected_account().and_then(|a| a.custom_model_engine)
+            == Some(thk_core::models::CustomModelEngine::Cpm)
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let after_cpm = app.selected_account().cloned().unwrap();
+    assert_eq!(
+        after_cpm.custom_model_engine,
+        Some(thk_core::models::CustomModelEngine::Cpm)
+    );
+    let saved_cpm = after_cpm.custom_model_path.clone().expect("saved cpmmodel");
+    assert!(saved_cpm.is_file());
+    assert!(!saved_bb.exists(), "old model file should be cleaned up");
+
+    // 3. Reject invalid .cpmmodel without clobbering existing model
+    let bad_cpm = root.join("Corrupt.cpmmodel");
+    std::fs::write(&bad_cpm, [0x00u8, 0x01, 0x02, 0x03]).unwrap();
+    let prev_toast_count = app.toasts.len();
+    app.apply_account_custom_model_from_path(bad_cpm);
+    for _ in 0..40 {
+        app.drain_async_events();
+        if app.toasts.len() > prev_toast_count {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(
+        app.selected_account().and_then(|a| a.custom_model_engine),
+        Some(thk_core::models::CustomModelEngine::Cpm)
+    );
+
+    // 4. Clear custom model removes file & resets DB columns
+    app.clear_selected_account_custom_model();
+    let cleared = db.get_account(&acct.id).unwrap().unwrap();
+    assert!(cleared.custom_model_path.is_none());
+    assert!(cleared.custom_model_engine.is_none());
+    assert!(!saved_cpm.exists());
+
+    app.audio.shutdown();
+    drop(app);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(root);
 }

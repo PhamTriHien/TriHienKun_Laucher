@@ -3,6 +3,7 @@
 pub mod crash;
 pub mod loaders;
 pub mod mobile_jvm;
+pub mod player_model;
 pub mod supervisor;
 pub mod vanilla;
 
@@ -15,6 +16,10 @@ pub use loaders::{
     LoaderVersionEntry,
 };
 pub use mobile_jvm::{MobileInputEvent, MobileLaunchSpec, MobileSessionHandle};
+pub use player_model::{
+    deploy_custom_model_into_instance, detect_custom_model_engine,
+    prepare_and_inject_custom_player_model, CustomModelInjectionOutcome,
+};
 pub use supervisor::{
     InstanceKey, InstanceSupervisor, LaunchRequest, LauncherEvent, RunningInstanceSnapshot,
 };
@@ -238,6 +243,8 @@ mod tests {
             custom_skin_path: None,
             custom_cape_path: None,
             custom_elytra_path: None,
+            custom_model_path: None,
+            custom_model_engine: None,
             oauth_client_id: None,
             token_expires_at: None,
             created_at: 0,
@@ -399,6 +406,8 @@ mod tests {
             custom_skin_path: None,
             custom_cape_path: None,
             custom_elytra_path: None,
+            custom_model_path: None,
+            custom_model_engine: None,
             oauth_client_id: None,
             token_expires_at: None,
             created_at: 0,

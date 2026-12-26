@@ -46,6 +46,8 @@ pub fn create_offline_account(
         custom_skin_path: None,
         custom_cape_path: None,
         custom_elytra_path: None,
+        custom_model_path: None,
+        custom_model_engine: None,
         token_expires_at: None,
         oauth_client_id: None,
         created_at: Utc::now().timestamp(),

@@ -537,6 +537,8 @@ pub async fn force_refresh_account_session(
     refreshed.account.custom_skin_path = account.custom_skin_path.clone();
     refreshed.account.custom_cape_path = account.custom_cape_path.clone();
     refreshed.account.custom_elytra_path = account.custom_elytra_path.clone();
+    refreshed.account.custom_model_path = account.custom_model_path.clone();
+    refreshed.account.custom_model_engine = account.custom_model_engine;
     persist_tokens_in_keyring(&refreshed)?;
     Ok(refreshed)
 }
@@ -810,6 +812,8 @@ async fn exchange_ms_tokens_to_minecraft(
         custom_skin_path: None,
         custom_cape_path: None,
         custom_elytra_path: None,
+        custom_model_path: None,
+        custom_model_engine: None,
         token_expires_at: Some(now + expires_in),
         oauth_client_id,
         created_at: now,

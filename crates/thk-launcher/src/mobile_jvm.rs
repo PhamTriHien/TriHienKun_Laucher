@@ -1445,6 +1445,8 @@ mod tests {
             custom_skin_path: None,
             custom_cape_path: None,
             custom_elytra_path: None,
+            custom_model_path: None,
+            custom_model_engine: None,
             oauth_client_id: None,
             token_expires_at: None,
             created_at: 0,

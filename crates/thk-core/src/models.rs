@@ -126,6 +126,68 @@ impl SkinVariant {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CustomModelEngine {
+    Cpm,
+    Figura,
+    Ysm,
+}
+
+impl CustomModelEngine {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Cpm => "cpm",
+            Self::Figura => "figura",
+            Self::Ysm => "ysm",
+        }
+    }
+
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cpm" | "custom-player-models" | "cpmmodel" => Some(Self::Cpm),
+            "figura" | "bbmodel" => Some(Self::Figura),
+            "ysm" | "yes-steve-model" | "yes_steve_model" => Some(Self::Ysm),
+            _ => None,
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Cpm => "CPM",
+            Self::Figura => "Figura",
+            Self::Ysm => "YSM",
+        }
+    }
+
+    pub fn modrinth_project_id(&self) -> &'static str {
+        match self {
+            Self::Cpm => "h1E7sQNL",
+            Self::Figura => "s9gIPDom",
+            Self::Ysm => "86xjpqqS",
+        }
+    }
+
+    pub fn mod_display_title(&self) -> &'static str {
+        match self {
+            Self::Cpm => "Customizable Player Models",
+            Self::Figura => "Figura",
+            Self::Ysm => "Yes Steve Model",
+        }
+    }
+
+    pub fn in_game_activation_hint(&self, is_vi: bool) -> &'static str {
+        match (self, is_vi) {
+            (Self::Cpm, true) => "Tự động áp dụng khi vào game (nhấn G để tùy chỉnh)",
+            (Self::Cpm, false) => "Auto-applied on launch (press G to customize)",
+            (Self::Figura, true) => "Nhấn ESC -> Figura để bật avatar đã nhúng",
+            (Self::Figura, false) => "Open ESC -> Figura to select the injected avatar",
+            (Self::Ysm, true) => "Nhấn Alt + Y trong game để chọn model đã nhúng",
+            (Self::Ysm, false) => "Press Alt + Y in-game to select the injected model",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
     pub id: String,
@@ -139,6 +201,10 @@ pub struct Account {
     pub custom_skin_path: Option<PathBuf>,
     pub custom_cape_path: Option<PathBuf>,
     pub custom_elytra_path: Option<PathBuf>,
+    #[serde(default)]
+    pub custom_model_path: Option<PathBuf>,
+    #[serde(default)]
+    pub custom_model_engine: Option<CustomModelEngine>,
     pub token_expires_at: Option<i64>,
     #[serde(default)]
     pub oauth_client_id: Option<String>,

@@ -1,6 +1,7 @@
 use crate::crash::{analyze_crash_logs_with_instance_dir, CrashAnalysisReport};
 use crate::loaders::prepare_loader_patch;
 use crate::mobile_jvm::{run_android_jvm_session, MobileSessionHandle};
+use crate::player_model::prepare_and_inject_custom_player_model;
 use crate::vanilla::{
     evaluate_rules, library_dedup_key, prepare_vanilla_files_with_natives,
     resolve_vanilla_version_json, MojangRule, VanillaVersionJson,
@@ -415,6 +416,34 @@ impl InstanceSupervisor {
                 emit_progress.clone(),
             )
             .await;
+        }
+
+        if req.account.custom_model_path.is_some() {
+            let logs_for_pm = Arc::clone(&logs_buf);
+            let tx_for_pm = self.events_tx.clone();
+            let key_for_pm = key.clone();
+            match prepare_and_inject_custom_player_model(
+                &self.downloader,
+                &self.db,
+                &req.profile,
+                &req.account,
+                Some(cancel.clone()),
+                emit_progress.clone(),
+                move |line| emit_supervisor_log(&logs_for_pm, &tx_for_pm, &key_for_pm, line),
+            )
+            .await
+            {
+                Ok(_) => {}
+                Err(ThkError::Cancelled) => return Err(ThkError::Cancelled),
+                Err(e) => {
+                    emit_supervisor_log(
+                        &logs_buf,
+                        &self.events_tx,
+                        &key,
+                        format!("[THK] Cảnh báo: Không thể nhúng Model 3D: {e}"),
+                    );
+                }
+            }
         }
 
         if cancel.is_cancelled() {
