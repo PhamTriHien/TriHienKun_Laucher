@@ -10729,6 +10729,9 @@ impl LauncherAppState {
                     "game" => {
                         self.open_mobile_game_screen(false);
                     }
+                    "edit" => {
+                        self.open_mobile_game_screen(true);
+                    }
                     _ => {}
                 }
             }
@@ -12542,7 +12545,10 @@ impl LauncherAppState {
                 }
                 if cfg!(target_os = "android") {
                     self.mobile_game.screen_open = true;
-                    self.mobile_game.hub_visible_over_game = false;
+                    if !self.mobile_game.edit_mode {
+                        self.mobile_game.hub_visible_over_game = false;
+                        crate::dialogs::sync_mobile_game_surface_front(true);
+                    }
                     self.sync_android_keep_alive_service();
                 } else if self.settings.hide_launcher_on_launch {
                     self.egui_ctx
@@ -12597,6 +12603,14 @@ impl LauncherAppState {
                 let task_id = format!("launch:{}:{}", key.profile_id, key.account_id);
                 self.update_keyed_task(task_id, None, None, None);
                 self.sync_idle_discord_presence();
+                if cfg!(target_os = "android") && self.instance_supervisor.running_keys().is_empty()
+                {
+                    self.mobile_game.reset_transient_inputs(None);
+                    self.mobile_game.screen_open = false;
+                    self.mobile_game.hub_visible_over_game = false;
+                    crate::dialogs::sync_mobile_game_surface_front(false);
+                    self.sync_android_keep_alive_service();
+                }
                 if error.contains("Operation cancelled") {
                     let msg = self
                         .i18n

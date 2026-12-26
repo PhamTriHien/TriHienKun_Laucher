@@ -11,6 +11,10 @@ pub const GLFW_MOUSE_BUTTON_RIGHT: i32 = 1;
 pub const GLFW_MOUSE_BUTTON_MIDDLE: i32 = 2;
 
 pub const GLFW_KEY_SPACE: i32 = 32;
+pub const GLFW_KEY_APOSTROPHE: i32 = 39;
+pub const GLFW_KEY_COMMA: i32 = 44;
+pub const GLFW_KEY_MINUS: i32 = 45;
+pub const GLFW_KEY_PERIOD: i32 = 46;
 pub const GLFW_KEY_SLASH: i32 = 47;
 pub const GLFW_KEY_0: i32 = 48;
 pub const GLFW_KEY_1: i32 = 49;
@@ -22,6 +26,8 @@ pub const GLFW_KEY_6: i32 = 54;
 pub const GLFW_KEY_7: i32 = 55;
 pub const GLFW_KEY_8: i32 = 56;
 pub const GLFW_KEY_9: i32 = 57;
+pub const GLFW_KEY_SEMICOLON: i32 = 59;
+pub const GLFW_KEY_EQUAL: i32 = 61;
 
 pub const GLFW_KEY_A: i32 = 65;
 pub const GLFW_KEY_B: i32 = 66;
@@ -49,15 +55,26 @@ pub const GLFW_KEY_W: i32 = 87;
 pub const GLFW_KEY_X: i32 = 88;
 pub const GLFW_KEY_Y: i32 = 89;
 pub const GLFW_KEY_Z: i32 = 90;
+pub const GLFW_KEY_LEFT_BRACKET: i32 = 91;
+pub const GLFW_KEY_BACKSLASH: i32 = 92;
+pub const GLFW_KEY_RIGHT_BRACKET: i32 = 93;
+pub const GLFW_KEY_GRAVE_ACCENT: i32 = 96;
 
 pub const GLFW_KEY_ESCAPE: i32 = 256;
 pub const GLFW_KEY_ENTER: i32 = 257;
 pub const GLFW_KEY_TAB: i32 = 258;
 pub const GLFW_KEY_BACKSPACE: i32 = 259;
+pub const GLFW_KEY_INSERT: i32 = 260;
+pub const GLFW_KEY_DELETE: i32 = 261;
 pub const GLFW_KEY_RIGHT: i32 = 262;
 pub const GLFW_KEY_LEFT: i32 = 263;
 pub const GLFW_KEY_DOWN: i32 = 264;
 pub const GLFW_KEY_UP: i32 = 265;
+pub const GLFW_KEY_PAGE_UP: i32 = 266;
+pub const GLFW_KEY_PAGE_DOWN: i32 = 267;
+pub const GLFW_KEY_HOME: i32 = 268;
+pub const GLFW_KEY_END: i32 = 269;
+pub const GLFW_KEY_CAPS_LOCK: i32 = 280;
 
 pub const GLFW_KEY_F1: i32 = 290;
 pub const GLFW_KEY_F2: i32 = 291;
@@ -75,13 +92,26 @@ pub const GLFW_KEY_F12: i32 = 301;
 pub const GLFW_KEY_LEFT_SHIFT: i32 = 340;
 pub const GLFW_KEY_LEFT_CONTROL: i32 = 341;
 pub const GLFW_KEY_LEFT_ALT: i32 = 342;
+pub const GLFW_KEY_RIGHT_SHIFT: i32 = 344;
+pub const GLFW_KEY_RIGHT_CONTROL: i32 = 345;
+pub const GLFW_KEY_RIGHT_ALT: i32 = 346;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlShape {
     Dpad,
+    Joystick,
     Round,
     Rect,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlVisibility {
+    #[default]
+    Always,
+    InGameOnly,
+    GuiOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +129,8 @@ pub enum ControlBinding {
     ScrollDown,
     OpenChat,
     ToggleVirtualMouse,
+    ToggleKeyboard,
+    OpenIme,
 }
 
 impl ControlBinding {
@@ -117,6 +149,8 @@ impl ControlBinding {
             Self::ScrollDown => "Cuộn Xuống",
             Self::OpenChat => "Mở Chat / Lệnh",
             Self::ToggleVirtualMouse => "Bật / Tắt Chuột Ảo",
+            Self::ToggleKeyboard => "Bật / Tắt Bàn phím ảo",
+            Self::OpenIme => "Mở Bàn phím hệ thống (IME)",
         }
     }
 }
@@ -164,6 +198,16 @@ const BINDABLE_CATALOG: &[BindableKeyOption] = &[
         label: "Mở Khung Chat / Lệnh",
         short_name: "Chat",
         binding: ControlBinding::OpenChat,
+    },
+    BindableKeyOption {
+        label: "Bật / Tắt Bàn phím ảo (QWERTY / Fn)",
+        short_name: "KB",
+        binding: ControlBinding::ToggleKeyboard,
+    },
+    BindableKeyOption {
+        label: "Bàn phím hệ thống (Gõ dấu / Biển / Đe)",
+        short_name: "IME",
+        binding: ControlBinding::OpenIme,
     },
     BindableKeyOption {
         label: "Bật / Tắt Chuột Ảo",
@@ -482,10 +526,166 @@ const BINDABLE_CATALOG: &[BindableKeyOption] = &[
             secondary: 0,
         },
     },
+    BindableKeyOption {
+        label: "Enter (Xác nhận)",
+        short_name: "Enter",
+        binding: ControlBinding::Key {
+            primary: GLFW_KEY_ENTER,
+            secondary: 0,
+        },
+    },
+    BindableKeyOption {
+        label: "Backspace (Xóa lùi)",
+        short_name: "⌫",
+        binding: ControlBinding::Key {
+            primary: GLFW_KEY_BACKSPACE,
+            secondary: 0,
+        },
+    },
+    BindableKeyOption {
+        label: "Delete (Xóa)",
+        short_name: "Del",
+        binding: ControlBinding::Key {
+            primary: GLFW_KEY_DELETE,
+            secondary: 0,
+        },
+    },
+    BindableKeyOption {
+        label: "/ (Lệnh nhanh)",
+        short_name: "/",
+        binding: ControlBinding::Key {
+            primary: GLFW_KEY_SLASH,
+            secondary: 0,
+        },
+    },
+    BindableKeyOption {
+        label: "Mũi tên Lên (↑)",
+        short_name: "↑",
+        binding: ControlBinding::Key {
+            primary: GLFW_KEY_UP,
+            secondary: 0,
+        },
+    },
+    BindableKeyOption {
+        label: "Mũi tên Xuống (↓)",
+        short_name: "↓",
+        binding: ControlBinding::Key {
+            primary: GLFW_KEY_DOWN,
+            secondary: 0,
+        },
+    },
+    BindableKeyOption {
+        label: "Mũi tên Trái (←)",
+        short_name: "←",
+        binding: ControlBinding::Key {
+            primary: GLFW_KEY_LEFT,
+            secondary: 0,
+        },
+    },
+    BindableKeyOption {
+        label: "Mũi tên Phải (→)",
+        short_name: "→",
+        binding: ControlBinding::Key {
+            primary: GLFW_KEY_RIGHT,
+            secondary: 0,
+        },
+    },
+    BindableKeyOption {
+        label: "F4 / F6 / F7 / F8 / F9 / F10 / F11 / F12 → F11 Toàn màn hình",
+        short_name: "F11",
+        binding: ControlBinding::Key {
+            primary: GLFW_KEY_F11,
+            secondary: 0,
+        },
+    },
+    BindableKeyOption {
+        label: "F6",
+        short_name: "F6",
+        binding: ControlBinding::Key {
+            primary: GLFW_KEY_F6,
+            secondary: 0,
+        },
+    },
+    BindableKeyOption {
+        label: "F7",
+        short_name: "F7",
+        binding: ControlBinding::Key {
+            primary: GLFW_KEY_F7,
+            secondary: 0,
+        },
+    },
+    BindableKeyOption {
+        label: "F8",
+        short_name: "F8",
+        binding: ControlBinding::Key {
+            primary: GLFW_KEY_F8,
+            secondary: 0,
+        },
+    },
+    BindableKeyOption {
+        label: "F9",
+        short_name: "F9",
+        binding: ControlBinding::Key {
+            primary: GLFW_KEY_F9,
+            secondary: 0,
+        },
+    },
+    BindableKeyOption {
+        label: "F10",
+        short_name: "F10",
+        binding: ControlBinding::Key {
+            primary: GLFW_KEY_F10,
+            secondary: 0,
+        },
+    },
+    BindableKeyOption {
+        label: "F12",
+        short_name: "F12",
+        binding: ControlBinding::Key {
+            primary: GLFW_KEY_F12,
+            secondary: 0,
+        },
+    },
+    BindableKeyOption {
+        label: "W (Tiến)",
+        short_name: "W",
+        binding: ControlBinding::Key {
+            primary: GLFW_KEY_W,
+            secondary: 0,
+        },
+    },
+    BindableKeyOption {
+        label: "A (Trái)",
+        short_name: "A",
+        binding: ControlBinding::Key {
+            primary: GLFW_KEY_A,
+            secondary: 0,
+        },
+    },
+    BindableKeyOption {
+        label: "S (Lùi)",
+        short_name: "S",
+        binding: ControlBinding::Key {
+            primary: GLFW_KEY_S,
+            secondary: 0,
+        },
+    },
+    BindableKeyOption {
+        label: "D (Phải)",
+        short_name: "D",
+        binding: ControlBinding::Key {
+            primary: GLFW_KEY_D,
+            secondary: 0,
+        },
+    },
 ];
 
 pub fn bindable_catalog() -> &'static [BindableKeyOption] {
     BINDABLE_CATALOG
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -500,6 +700,8 @@ pub struct MobileControlButton {
     pub opacity: f32,
     #[serde(default)]
     pub toggle_mode: bool,
+    #[serde(default)]
+    pub visibility: ControlVisibility,
     pub shape: ControlShape,
     pub binding: ControlBinding,
 }
@@ -526,12 +728,22 @@ impl MobileControlButton {
         }
         self.x_norm = self.x_norm.clamp(0.03, 0.97);
         self.y_norm = self.y_norm.clamp(0.04, 0.96);
-        self.width_dp = self.width_dp.clamp(28.0, 240.0);
-        self.height_dp = self.height_dp.clamp(28.0, 240.0);
+        self.width_dp = self.width_dp.clamp(26.0, 240.0);
+        self.height_dp = self.height_dp.clamp(26.0, 240.0);
         self.scale = self.scale.clamp(0.5, 2.2);
         self.opacity = self.opacity.clamp(0.15, 1.0);
-        if self.label.trim().is_empty() && self.shape != ControlShape::Dpad {
+        if self.label.trim().is_empty()
+            && !matches!(self.shape, ControlShape::Dpad | ControlShape::Joystick)
+        {
             self.label = "Phím".to_string();
+        }
+    }
+
+    pub fn is_visible_for_mode(&self, in_gui: bool) -> bool {
+        match self.visibility {
+            ControlVisibility::Always => true,
+            ControlVisibility::InGameOnly => !in_gui,
+            ControlVisibility::GuiOnly => in_gui,
         }
     }
 }
@@ -540,6 +752,8 @@ impl MobileControlButton {
 pub struct MobileControlLayout {
     pub version: u32,
     pub mouse_sensitivity: f32,
+    #[serde(default = "default_true")]
+    pub direct_touch_gui: bool,
     pub buttons: Vec<MobileControlButton>,
 }
 
@@ -551,18 +765,19 @@ impl Default for MobileControlLayout {
 
 impl MobileControlLayout {
     pub fn bedrock_default() -> Self {
-        let mut buttons = Vec::with_capacity(24);
+        let mut buttons = Vec::with_capacity(28);
 
         buttons.push(MobileControlButton {
             id: "bedrock_dpad".into(),
             label: "Di chuyển".into(),
-            x_norm: 0.14,
+            x_norm: 0.13,
             y_norm: 0.71,
-            width_dp: 156.0,
-            height_dp: 156.0,
+            width_dp: 150.0,
+            height_dp: 150.0,
             scale: 1.0,
             opacity: 0.80,
             toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
             shape: ControlShape::Dpad,
             binding: ControlBinding::Key {
                 primary: GLFW_KEY_W,
@@ -573,13 +788,14 @@ impl MobileControlLayout {
         buttons.push(MobileControlButton {
             id: "sprint".into(),
             label: "Chạy".into(),
-            x_norm: 0.27,
+            x_norm: 0.26,
             y_norm: 0.56,
-            width_dp: 48.0,
-            height_dp: 48.0,
+            width_dp: 46.0,
+            height_dp: 46.0,
             scale: 1.0,
             opacity: 0.78,
             toggle_mode: true,
+            visibility: ControlVisibility::InGameOnly,
             shape: ControlShape::Round,
             binding: ControlBinding::Key {
                 primary: GLFW_KEY_LEFT_CONTROL,
@@ -592,11 +808,12 @@ impl MobileControlLayout {
             label: "Nhảy".into(),
             x_norm: 0.90,
             y_norm: 0.72,
-            width_dp: 66.0,
-            height_dp: 66.0,
+            width_dp: 64.0,
+            height_dp: 64.0,
             scale: 1.0,
             opacity: 0.82,
             toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
             shape: ControlShape::Round,
             binding: ControlBinding::Key {
                 primary: GLFW_KEY_SPACE,
@@ -609,11 +826,12 @@ impl MobileControlLayout {
             label: "Đánh".into(),
             x_norm: 0.79,
             y_norm: 0.77,
-            width_dp: 58.0,
-            height_dp: 58.0,
+            width_dp: 56.0,
+            height_dp: 56.0,
             scale: 1.0,
             opacity: 0.82,
             toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
             shape: ControlShape::Round,
             binding: ControlBinding::MouseButton {
                 button: GLFW_MOUSE_BUTTON_LEFT,
@@ -624,12 +842,13 @@ impl MobileControlLayout {
             id: "use_item".into(),
             label: "Đặt".into(),
             x_norm: 0.84,
-            y_norm: 0.55,
-            width_dp: 58.0,
-            height_dp: 58.0,
+            y_norm: 0.54,
+            width_dp: 56.0,
+            height_dp: 56.0,
             scale: 1.0,
             opacity: 0.82,
             toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
             shape: ControlShape::Round,
             binding: ControlBinding::MouseButton {
                 button: GLFW_MOUSE_BUTTON_RIGHT,
@@ -640,12 +859,13 @@ impl MobileControlLayout {
             id: "drop".into(),
             label: "Vứt".into(),
             x_norm: 0.74,
-            y_norm: 0.58,
-            width_dp: 46.0,
-            height_dp: 46.0,
+            y_norm: 0.57,
+            width_dp: 44.0,
+            height_dp: 44.0,
             scale: 1.0,
             opacity: 0.75,
             toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
             shape: ControlShape::Round,
             binding: ControlBinding::Key {
                 primary: GLFW_KEY_Q,
@@ -657,12 +877,13 @@ impl MobileControlLayout {
             id: "offhand".into(),
             label: "Tay phụ".into(),
             x_norm: 0.92,
-            y_norm: 0.49,
-            width_dp: 48.0,
-            height_dp: 46.0,
+            y_norm: 0.47,
+            width_dp: 46.0,
+            height_dp: 44.0,
             scale: 1.0,
             opacity: 0.75,
             toggle_mode: false,
+            visibility: ControlVisibility::InGameOnly,
             shape: ControlShape::Round,
             binding: ControlBinding::Key {
                 primary: GLFW_KEY_F,
@@ -670,20 +891,21 @@ impl MobileControlLayout {
             },
         });
 
-        let hotbar_start_x = 0.29_f32;
-        let hotbar_step_x = 0.046_f32;
+        let hotbar_start_x = 0.22_f32;
+        let hotbar_step_x = 0.056_f32;
         for idx in 0..9_i32 {
             let slot_num = idx + 1;
             buttons.push(MobileControlButton {
                 id: format!("hotbar_{slot_num}"),
                 label: slot_num.to_string(),
                 x_norm: hotbar_start_x + (idx as f32) * hotbar_step_x,
-                y_norm: 0.93,
-                width_dp: 36.0,
-                height_dp: 36.0,
+                y_norm: 0.935,
+                width_dp: 32.0,
+                height_dp: 30.0,
                 scale: 1.0,
-                opacity: 0.76,
+                opacity: 0.72,
                 toggle_mode: false,
+                visibility: ControlVisibility::InGameOnly,
                 shape: ControlShape::Rect,
                 binding: ControlBinding::Key {
                     primary: GLFW_KEY_1 + idx,
@@ -695,13 +917,14 @@ impl MobileControlLayout {
         buttons.push(MobileControlButton {
             id: "inventory".into(),
             label: "•••".into(),
-            x_norm: hotbar_start_x + 9.0 * hotbar_step_x + 0.01,
-            y_norm: 0.93,
-            width_dp: 44.0,
-            height_dp: 36.0,
+            x_norm: hotbar_start_x + 9.0 * hotbar_step_x + 0.012,
+            y_norm: 0.935,
+            width_dp: 42.0,
+            height_dp: 30.0,
             scale: 1.0,
-            opacity: 0.82,
+            opacity: 0.84,
             toggle_mode: false,
+            visibility: ControlVisibility::Always,
             shape: ControlShape::Rect,
             binding: ControlBinding::Key {
                 primary: GLFW_KEY_E,
@@ -713,17 +936,19 @@ impl MobileControlLayout {
             (
                 "pause_esc",
                 "ESC",
-                0.28,
+                0.20,
                 ControlBinding::Key {
                     primary: GLFW_KEY_ESCAPE,
                     secondary: 0,
                 },
             ),
-            ("open_chat", "Chat", 0.36, ControlBinding::OpenChat),
+            ("open_chat", "Chat", 0.28, ControlBinding::OpenChat),
+            ("virtual_kb", "KB", 0.36, ControlBinding::ToggleKeyboard),
+            ("system_ime", "IME", 0.44, ControlBinding::OpenIme),
             (
                 "camera_f5",
                 "F5",
-                0.44,
+                0.52,
                 ControlBinding::Key {
                     primary: GLFW_KEY_F5,
                     secondary: 0,
@@ -732,7 +957,7 @@ impl MobileControlLayout {
             (
                 "debug_f3",
                 "F3",
-                0.51,
+                0.59,
                 ControlBinding::Key {
                     primary: GLFW_KEY_F3,
                     secondary: 0,
@@ -741,7 +966,7 @@ impl MobileControlLayout {
             (
                 "player_tab",
                 "Tab",
-                0.58,
+                0.66,
                 ControlBinding::Key {
                     primary: GLFW_KEY_TAB,
                     secondary: 0,
@@ -750,7 +975,7 @@ impl MobileControlLayout {
             (
                 "virtual_mouse",
                 "Chuột",
-                0.67,
+                0.75,
                 ControlBinding::ToggleVirtualMouse,
             ),
         ];
@@ -761,19 +986,21 @@ impl MobileControlLayout {
                 label: (*label).into(),
                 x_norm: *x_norm,
                 y_norm: 0.065,
-                width_dp: 46.0,
-                height_dp: 30.0,
+                width_dp: 44.0,
+                height_dp: 28.0,
                 scale: 1.0,
-                opacity: 0.76,
+                opacity: 0.78,
                 toggle_mode: false,
+                visibility: ControlVisibility::Always,
                 shape: ControlShape::Rect,
                 binding: *binding,
             });
         }
 
         Self {
-            version: 1,
+            version: 2,
             mouse_sensitivity: 1.35,
+            direct_touch_gui: true,
             buttons,
         }
     }
@@ -801,6 +1028,58 @@ impl MobileControlLayout {
         let Ok(mut parsed) = serde_json::from_str::<Self>(&raw) else {
             return Self::bedrock_default();
         };
+        if parsed.version < 2 {
+            for btn in &mut parsed.buttons {
+                if matches!(
+                    btn.id.as_str(),
+                    "bedrock_dpad" | "sprint" | "jump" | "attack" | "use_item" | "drop" | "offhand"
+                ) || btn.id.starts_with("hotbar_")
+                {
+                    btn.visibility = ControlVisibility::InGameOnly;
+                }
+            }
+            if !parsed
+                .buttons
+                .iter()
+                .any(|b| matches!(b.binding, ControlBinding::ToggleKeyboard))
+            {
+                parsed.buttons.push(MobileControlButton {
+                    id: "virtual_kb".into(),
+                    label: "KB".into(),
+                    x_norm: 0.36,
+                    y_norm: 0.065,
+                    width_dp: 44.0,
+                    height_dp: 28.0,
+                    scale: 1.0,
+                    opacity: 0.78,
+                    toggle_mode: false,
+                    visibility: ControlVisibility::Always,
+                    shape: ControlShape::Rect,
+                    binding: ControlBinding::ToggleKeyboard,
+                });
+            }
+            if !parsed
+                .buttons
+                .iter()
+                .any(|b| matches!(b.binding, ControlBinding::OpenIme))
+            {
+                parsed.buttons.push(MobileControlButton {
+                    id: "system_ime".into(),
+                    label: "IME".into(),
+                    x_norm: 0.44,
+                    y_norm: 0.065,
+                    width_dp: 44.0,
+                    height_dp: 28.0,
+                    scale: 1.0,
+                    opacity: 0.78,
+                    toggle_mode: false,
+                    visibility: ControlVisibility::Always,
+                    shape: ControlShape::Rect,
+                    binding: ControlBinding::OpenIme,
+                });
+            }
+            parsed.version = 2;
+        }
         parsed.sanitize();
         parsed
     }

@@ -230,9 +230,7 @@ pub fn render_root_ui(
             }
         });
 
-    if app.mobile_game.screen_open
-        || (cfg!(target_os = "android") && !app.instance_supervisor.running_keys().is_empty())
-    {
+    if !cfg!(target_os = "android") && app.mobile_game.screen_open {
         mobile_game::render_mobile_floating_menu(app, ui.ctx());
     }
 

@@ -103,74 +103,120 @@ public final class MainActivity extends NativeActivity {
     private volatile int safeInsetBottomPx = 0;
 
     private Messenger gameServiceMessenger;
+    private ServiceConnection activeServiceConn;
+    private long activeSessionSeq = 0L;
     private boolean gameServiceBound = false;
     private boolean gameProcessRunning = false;
     private boolean gameSessionActive = false;
     private boolean gameViewFront = false;
     private String pendingSpecPath;
     private String pendingSessionId;
+    private GameControlsOverlayView gameOverlayView;
+    private WindowManager.LayoutParams gameOverlayParams;
     private InAppSwitchIconView inAppToggleOrb;
     private volatile String latestMirroredClipboard = "";
     private String pendingClipboardTarget;
     private String pendingClipboardRequestId;
 
-    private final ServiceConnection gameServiceConn = new ServiceConnection() {
-        @Override
-        public void onServiceConnected(ComponentName name, IBinder service) {
-            Messenger m = new Messenger(service);
-            String specToStart;
-            String sessionToStart;
-            Surface surf;
-            int surfW;
-            int surfH;
-            synchronized (gameLock) {
-                gameServiceMessenger = m;
-                gameProcessRunning = true;
-                specToStart = pendingSpecPath;
-                sessionToStart = pendingSessionId;
-                pendingSpecPath = null;
-                pendingSessionId = null;
-                surf = activeSurface;
-                surfW = surfacePhysWidth;
-                surfH = surfacePhysHeight;
-            }
-            SurfaceView sv = gameSurfaceView;
-            if ((surf == null || !surf.isValid()) && sv != null) {
-                Surface holderSurf = sv.getHolder().getSurface();
-                if (holderSurf != null && holderSurf.isValid()) {
-                    surf = holderSurf;
+    private ServiceConnection createGameServiceConnection(final long sessionSeq) {
+        return new ServiceConnection() {
+            @Override
+            public void onServiceConnected(ComponentName name, IBinder service) {
+                Messenger m = new Messenger(service);
+                String specToStart;
+                String sessionToStart;
+                Surface surf;
+                int surfW;
+                int surfH;
+                synchronized (gameLock) {
+                    if (sessionSeq != activeSessionSeq) {
+                        return;
+                    }
+                    gameServiceMessenger = m;
+                    gameProcessRunning = true;
+                    specToStart = pendingSpecPath;
+                    sessionToStart = pendingSessionId;
+                    pendingSpecPath = null;
+                    pendingSessionId = null;
+                    surf = activeSurface;
+                    surfW = surfacePhysWidth;
+                    surfH = surfacePhysHeight;
                 }
-                if (surfW <= 0 || surfH <= 0) {
-                    surfW = sv.getWidth();
-                    surfH = sv.getHeight();
+                ThkNativeBridge.nativeOverlayConnect(getFilesDir().getAbsolutePath());
+                SurfaceView sv = gameSurfaceView;
+                if ((surf == null || !surf.isValid()) && sv != null) {
+                    Surface holderSurf = sv.getHolder().getSurface();
+                    if (holderSurf != null && holderSurf.isValid()) {
+                        surf = holderSurf;
+                    }
+                    if (surfW <= 0 || surfH <= 0) {
+                        surfW = sv.getWidth();
+                        surfH = sv.getHeight();
+                    }
                 }
+                if (specToStart != null && !specToStart.isEmpty()) {
+                    sendStartJvmMessage(m, specToStart, sessionToStart, surf, surfW, surfH);
+                } else if (surf != null && surf.isValid()) {
+                    sendSurfaceUpdateMessage(m, surf, surfW, surfH);
+                }
+                if (latestMirroredClipboard != null && !latestMirroredClipboard.isEmpty()) {
+                    sendClipboardSyncMessage(m, latestMirroredClipboard);
+                }
+                syncHostAndNetworkToRust(false);
             }
-            if (specToStart != null && !specToStart.isEmpty()) {
-                sendStartJvmMessage(m, specToStart, sessionToStart, surf, surfW, surfH);
-            } else if (surf != null && surf.isValid()) {
-                sendSurfaceUpdateMessage(m, surf, surfW, surfH);
-            }
-            if (latestMirroredClipboard != null && !latestMirroredClipboard.isEmpty()) {
-                sendClipboardSyncMessage(m, latestMirroredClipboard);
-            }
-            syncHostAndNetworkToRust(false);
-        }
 
-        @Override
-        public void onServiceDisconnected(ComponentName name) {
-            synchronized (gameLock) {
-                gameServiceMessenger = null;
-                gameProcessRunning = false;
+            @Override
+            public void onServiceDisconnected(ComponentName name) {
+                synchronized (gameLock) {
+                    if (sessionSeq != activeSessionSeq) {
+                        return;
+                    }
+                    gameServiceMessenger = null;
+                    gameProcessRunning = false;
+                    pendingSpecPath = null;
+                    pendingSessionId = null;
+                }
+                final ServiceConnection disconnectedConn = this;
+                runOnUiThread(() -> {
+                    if (sessionSeq != activeSessionSeq) {
+                        return;
+                    }
+                    if (gameServiceBound && activeServiceConn == disconnectedConn) {
+                        gameServiceBound = false;
+                        activeServiceConn = null;
+                        try {
+                            unbindService(disconnectedConn);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    try {
+                        stopService(new Intent(MainActivity.this, GameJvmService.class));
+                    } catch (Throwable ignored) {
+                    }
+                    gameSessionActive = false;
+                    gameViewFront = false;
+                    ThkNativeBridge.nativeOverlayDisconnect();
+                    removeGameOverlayWindow();
+                    removeInAppGameToggleOrb();
+                    removeGameSurfaceWindow();
+                    releaseScreenWakeLock();
+                    try {
+                        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    } catch (Throwable ignored) {
+                    }
+                    if (!isFinishing() && !isDestroyed()) {
+                        applyOrientationMode(
+                            ThkNativeBridge.nativeReadSavedOrientation(
+                                getFilesDir().getAbsolutePath()
+                            )
+                        );
+                        applyImmersiveFullscreen();
+                    }
+                    syncHostAndNetworkToRust(false);
+                });
             }
-            runOnUiThread(() -> {
-                gameServiceBound = false;
-                gameSessionActive = false;
-                setGameSurfaceFront(false);
-                removeInAppGameToggleOrb();
-            });
-            syncHostAndNetworkToRust(false);
-        }
-    };
+        };
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -181,11 +227,9 @@ public final class MainActivity extends NativeActivity {
             resolveSocHint()
         );
         acquireMulticastLock();
-        acquireScreenWakeLock();
         syncHostAndNetworkToRust(true);
         configureDisplayCutout();
         getWindow().setFormat(PixelFormat.TRANSLUCENT);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true);
             setTurnScreenOn(true);
@@ -195,7 +239,6 @@ public final class MainActivity extends NativeActivity {
         promoteOverLockScreen();
         applyImmersiveFullscreen();
         installWindowInsetsObserver();
-        attachGameSurfaceView();
         applyOrientationMode(ThkNativeBridge.nativeReadSavedOrientation(getFilesDir().getAbsolutePath()));
         refreshSafeInsetsFromWindow(null, false);
         syncHostAndNetworkToRust(false);
@@ -229,15 +272,15 @@ public final class MainActivity extends NativeActivity {
     protected void onResume() {
         super.onResume();
         promoteOverLockScreen();
-        acquireScreenWakeLock();
         appInForeground = true;
         notifyKeepAliveForegroundState(true);
         applyFocusIntentIfPresent(getIntent());
         applyImmersiveFullscreen();
         refreshSafeInsetsFromWindow(null, false);
-        attachGameSurfaceView();
         if (gameSessionActive) {
-            ensureInAppGameToggleOrb();
+            acquireScreenWakeLock();
+            attachGameSurfaceView();
+            setGameSurfaceFront(gameViewFront);
         }
         syncHostAndNetworkToRust(true);
     }
@@ -261,8 +304,26 @@ public final class MainActivity extends NativeActivity {
     @Override
     protected void onPause() {
         appInForeground = false;
+        if (gameOverlayView != null) {
+            gameOverlayView.closeIme();
+        }
+        if (gameSessionActive) {
+            ThkNativeBridge.nativeOverlaySetWindowFocus(false);
+        }
+        releaseScreenWakeLock();
         notifyKeepAliveForegroundState(false);
         super.onPause();
+    }
+
+    @SuppressWarnings("deprecation")
+    @Override
+    public void onBackPressed() {
+        if (gameSessionActive && gameViewFront && gameOverlayView != null) {
+            if (gameOverlayView.handleSystemBack()) {
+                return;
+            }
+        }
+        super.onBackPressed();
     }
 
     private void notifyKeepAliveForegroundState(boolean foreground) {
@@ -301,7 +362,6 @@ public final class MainActivity extends NativeActivity {
         sv.setFocusable(false);
         sv.setFocusableInTouchMode(false);
         sv.setClickable(false);
-        sv.setZOrderMediaOverlay(true);
         sv.setVisibility(View.VISIBLE);
         SurfaceHolder holder = sv.getHolder();
         holder.setFormat(PixelFormat.RGBA_8888);
@@ -355,9 +415,14 @@ public final class MainActivity extends NativeActivity {
 
             @Override
             public void surfaceDestroyed(SurfaceHolder h) {
+                Messenger target;
                 synchronized (gameLock) {
                     activeSurface = null;
                     surfaceReady = false;
+                    target = gameServiceMessenger;
+                }
+                if (target != null) {
+                    sendSurfaceUpdateMessage(target, null, 0, 0);
                 }
                 syncHostAndNetworkToRust(false);
             }
@@ -772,6 +837,9 @@ public final class MainActivity extends NativeActivity {
             safeInsetTopPx = top;
             safeInsetRightPx = right;
             safeInsetBottomPx = bottom;
+            if (gameOverlayView != null) {
+                gameOverlayView.updateSafeInsets(left, top, right, bottom);
+            }
             if (changed && syncIfChanged) {
                 syncHostAndNetworkToRust(false);
             }
@@ -785,9 +853,9 @@ public final class MainActivity extends NativeActivity {
         if (hasFocus) {
             applyImmersiveFullscreen();
             refreshSafeInsetsFromWindow(null, false);
-            attachGameSurfaceView();
             if (gameSessionActive) {
-                ensureInAppGameToggleOrb();
+                attachGameSurfaceView();
+                setGameSurfaceFront(gameViewFront);
             }
             flushPendingClipboardRead(false);
             String focusedClip = readSystemClipboardText();
@@ -795,6 +863,8 @@ public final class MainActivity extends NativeActivity {
                 syncClipboardToGameProcess(focusedClip);
             }
             syncHostAndNetworkToRust(false);
+        } else if (gameSessionActive) {
+            ThkNativeBridge.nativeOverlaySetWindowFocus(false);
         }
     }
 
@@ -984,8 +1054,13 @@ public final class MainActivity extends NativeActivity {
                 return;
             }
             setGameSurfaceFront(front);
-            if (gameSessionActive) {
-                ensureInAppGameToggleOrb();
+        });
+    }
+
+    public void onBridgeOverlayInvalidate(int actions) {
+        runOnUiThread(() -> {
+            if (gameOverlayView != null) {
+                gameOverlayView.handleNativeActions(actions);
             }
         });
     }
@@ -1349,8 +1424,15 @@ public final class MainActivity extends NativeActivity {
 
     private void startMobileGameSession(String sessionId, String specPath, int winW, int winH) {
         try {
-            if (gameServiceBound) {
+            if (gameServiceBound || gameSessionActive) {
                 stopMobileGameSession();
+            }
+            final long sessionSeq;
+            synchronized (gameLock) {
+                activeSessionSeq += 1L;
+                sessionSeq = activeSessionSeq;
+                pendingSessionId = sessionId;
+                pendingSpecPath = specPath;
             }
             String launchOrient = ThkNativeBridge.nativeResolveLaunchOrientation(
                 getFilesDir().getAbsolutePath(),
@@ -1359,21 +1441,26 @@ public final class MainActivity extends NativeActivity {
             );
             applyOrientationMode(launchOrient);
             promoteOverLockScreen();
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             acquireScreenWakeLock();
             applyImmersiveFullscreen();
             gameSessionActive = true;
             attachGameSurfaceView();
+            ThkNativeBridge.nativeOverlayConnect(getFilesDir().getAbsolutePath());
+            ensureGameOverlayWindow();
             setGameSurfaceFront(true);
-            ensureInAppGameToggleOrb();
-            synchronized (gameLock) {
-                pendingSessionId = sessionId;
-                pendingSpecPath = specPath;
-            }
+
+            ServiceConnection conn = createGameServiceConnection(sessionSeq);
+            activeServiceConn = conn;
             Intent svcIntent = new Intent(this, GameJvmService.class);
-            startService(svcIntent);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(svcIntent);
+            } else {
+                startService(svcIntent);
+            }
             gameServiceBound = bindService(
                 svcIntent,
-                gameServiceConn,
+                conn,
                 Context.BIND_AUTO_CREATE | Context.BIND_IMPORTANT
             );
             syncHostAndNetworkToRust(false);
@@ -1382,32 +1469,45 @@ public final class MainActivity extends NativeActivity {
     }
 
     private void stopMobileGameSession() {
-        gameSessionActive = false;
-        setGameSurfaceFront(false);
-        removeInAppGameToggleOrb();
         Messenger target;
         synchronized (gameLock) {
+            activeSessionSeq += 1L;
             target = gameServiceMessenger;
             gameServiceMessenger = null;
             gameProcessRunning = false;
             pendingSpecPath = null;
             pendingSessionId = null;
         }
+        gameSessionActive = false;
+        gameViewFront = false;
+        ThkNativeBridge.nativeOverlayDisconnect();
+        removeGameOverlayWindow();
+        removeInAppGameToggleOrb();
+        removeGameSurfaceWindow();
         if (target != null) {
             try {
                 target.send(Message.obtain(null, GameJvmService.MSG_STOP_JVM));
             } catch (Throwable ignored) {
             }
         }
-        if (gameServiceBound) {
+        ServiceConnection conn = activeServiceConn;
+        activeServiceConn = null;
+        if (gameServiceBound && conn != null) {
             gameServiceBound = false;
             try {
-                unbindService(gameServiceConn);
+                unbindService(conn);
             } catch (Throwable ignored) {
             }
+        } else {
+            gameServiceBound = false;
         }
         try {
             stopService(new Intent(this, GameJvmService.class));
+        } catch (Throwable ignored) {
+        }
+        releaseScreenWakeLock();
+        try {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         } catch (Throwable ignored) {
         }
         if (!isFinishing() && !isDestroyed()) {
@@ -1420,9 +1520,156 @@ public final class MainActivity extends NativeActivity {
     private void setGameSurfaceFront(boolean front) {
         gameViewFront = front;
         syncGameSurfaceVisibility();
-        if (inAppToggleOrb != null) {
-            inAppToggleOrb.setShowingGame(front);
+        if (gameSessionActive && front) {
+            ensureGameOverlayWindow();
+            if (gameOverlayView != null) {
+                gameOverlayView.setVisibility(View.VISIBLE);
+                gameOverlayView.updateSafeInsets(
+                    safeInsetLeftPx,
+                    safeInsetTopPx,
+                    safeInsetRightPx,
+                    safeInsetBottomPx
+                );
+            }
+            removeInAppGameToggleOrb();
+        } else if (gameSessionActive) {
+            if (gameOverlayView != null) {
+                gameOverlayView.closeIme();
+                gameOverlayView.setVisibility(View.GONE);
+            }
+            ensureInAppGameToggleOrb();
+        } else {
+            removeGameOverlayWindow();
+            removeInAppGameToggleOrb();
         }
+        ThkNativeBridge.nativeOverlaySetWindowFocus(gameSessionActive && front);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void ensureGameOverlayWindow() {
+        if (!gameSessionActive || isFinishing() || isDestroyed()) {
+            return;
+        }
+        if (gameOverlayView != null) {
+            return;
+        }
+        WindowManager wm = getWindowManager();
+        if (wm == null) {
+            return;
+        }
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        float density = dm.density > 0f ? dm.density : 2.5f;
+
+        GameControlsOverlayView overlay = new GameControlsOverlayView(
+            this,
+            density,
+            new GameControlsOverlayView.HostActions() {
+                @Override
+                public void onToggleHub() {
+                    if (gameSessionActive) {
+                        setGameSurfaceFront(false);
+                        ThkNativeBridge.nativeWriteFocusMode(
+                            getFilesDir().getAbsolutePath(),
+                            "hub"
+                        );
+                    }
+                }
+
+                @Override
+                public void onOpenEditor() {
+                    if (gameSessionActive) {
+                        setGameSurfaceFront(false);
+                        ThkNativeBridge.nativeWriteFocusMode(
+                            getFilesDir().getAbsolutePath(),
+                            "edit"
+                        );
+                    }
+                }
+
+                @Override
+                public void onStopGame() {
+                    stopMobileGameSession();
+                }
+
+                @Override
+                public void onSetWindowFocusable(boolean focusable) {
+                    setGameOverlayFocusable(focusable);
+                }
+            }
+        );
+        overlay.updateSafeInsets(
+            safeInsetLeftPx,
+            safeInsetTopPx,
+            safeInsetRightPx,
+            safeInsetBottomPx
+        );
+
+        int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+            | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+            | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION,
+            flags,
+            PixelFormat.TRANSLUCENT
+        );
+        lp.gravity = Gravity.TOP | Gravity.START;
+        lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            lp.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        }
+
+        try {
+            wm.addView(overlay, lp);
+            gameOverlayView = overlay;
+            gameOverlayParams = lp;
+        } catch (Throwable ignored) {
+            gameOverlayView = null;
+            gameOverlayParams = null;
+        }
+    }
+
+    private void setGameOverlayFocusable(boolean focusable) {
+        if (gameOverlayView == null || gameOverlayParams == null) {
+            return;
+        }
+        WindowManager wm = getWindowManager();
+        if (wm == null) {
+            return;
+        }
+        if (focusable) {
+            gameOverlayParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+            gameOverlayParams.softInputMode =
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+                    | WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE;
+        } else {
+            gameOverlayParams.flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+            gameOverlayParams.softInputMode =
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING;
+        }
+        try {
+            wm.updateViewLayout(gameOverlayView, gameOverlayParams);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void removeGameOverlayWindow() {
+        if (gameOverlayView != null) {
+            gameOverlayView.dispose();
+            try {
+                WindowManager wm = getWindowManager();
+                if (wm != null) {
+                    wm.removeViewImmediate(gameOverlayView);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        gameOverlayView = null;
+        gameOverlayParams = null;
     }
 
     private void ensureInAppGameToggleOrb() {

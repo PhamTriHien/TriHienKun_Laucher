@@ -1,3 +1,4 @@
+pub mod overlay_engine;
 pub mod protocol;
 pub mod runtime_installer;
 

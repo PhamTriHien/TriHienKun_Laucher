@@ -8,14 +8,24 @@ use crate::host_bridge::{
     sync_network_from_java,
 };
 use crate::jni_helpers::{
-    clear_pending_exception, is_env_valid, jobject_array_to_strings, jstring_to_string,
-    new_jni_string,
+    clear_pending_exception, delete_local_ref, is_env_valid, jobject_array_to_strings,
+    jstring_to_string, new_jfloat_array, new_jint_array, new_jni_string, strings_to_jobject_array,
+};
+use crate::overlay_engine::{
+    overlay_configure_viewport, overlay_connect_from_bridge_dir, overlay_copy_render_floats,
+    overlay_copy_render_ints, overlay_copy_render_strings, overlay_disconnect_session,
+    overlay_on_generic_motion, overlay_on_ime_backspace, overlay_on_ime_commit,
+    overlay_on_key_event, overlay_on_tick, overlay_on_touch, overlay_prepare_render_frame,
+    overlay_reload_controls, overlay_set_ime_open, overlay_set_window_focus,
 };
 use crate::protocol::{
     read_saved_orientation, resolve_launch_orientation, write_apk_install_event_atomic,
     write_clipboard_read_event_atomic, write_focus_mode_atomic, AndroidPermissionSnapshot,
 };
-use jni_sys::{jboolean, jclass, jint, jobject, jobjectArray, jstring, JNIEnv};
+use jni_sys::{
+    jboolean, jclass, jfloat, jfloatArray, jint, jintArray, jlong, jobject, jobjectArray, jstring,
+    JNIEnv,
+};
 use std::fs::File;
 use std::os::unix::io::FromRawFd;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -349,4 +359,265 @@ pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_native
     run_jni_void(env, || {
         notify_jvm_exit(Some(env), code);
     });
+}
+
+#[inline]
+unsafe fn run_jni_i32<F: FnOnce() -> i32>(env: *mut JNIEnv, f: F) -> jint {
+    if !is_env_valid(env) {
+        return 0;
+    }
+    let _ = clear_pending_exception(env);
+    let out = catch_unwind(AssertUnwindSafe(f)).unwrap_or(0);
+    let _ = clear_pending_exception(env);
+    out
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_nativeOverlayConnect(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    files_dir: jstring,
+) {
+    run_jni_void(env, || {
+        let dir = jstring_to_string(env, files_dir);
+        if !dir.trim().is_empty() {
+            overlay_connect_from_bridge_dir(Path::new(dir.trim()));
+        }
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_nativeOverlayDisconnect(
+    env: *mut JNIEnv,
+    _cls: jclass,
+) {
+    run_jni_void(env, || {
+        overlay_disconnect_session();
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_nativeOverlayReloadControls(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    controls_path: jstring,
+) {
+    run_jni_void(env, || {
+        let path_str = jstring_to_string(env, controls_path);
+        let trimmed = path_str.trim();
+        if trimmed.is_empty() {
+            overlay_reload_controls(None);
+        } else {
+            overlay_reload_controls(Some(Path::new(trimmed)));
+        }
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_nativeOverlayConfigureViewport(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    view_w: jfloat,
+    view_h: jfloat,
+    density: jfloat,
+    safe_l: jfloat,
+    safe_t: jfloat,
+    safe_r: jfloat,
+    safe_b: jfloat,
+) {
+    run_jni_void(env, || {
+        overlay_configure_viewport(view_w, view_h, density, safe_l, safe_t, safe_r, safe_b);
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_nativeOverlayTouch(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    action_masked: jint,
+    pointer_id: jint,
+    x: jfloat,
+    y: jfloat,
+    now_ms: jlong,
+) -> jint {
+    run_jni_i32(env, || {
+        overlay_on_touch(action_masked, pointer_id, x, y, now_ms)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_nativeOverlayTick(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    now_ms: jlong,
+) -> jint {
+    run_jni_i32(env, || overlay_on_tick(now_ms))
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_nativeOverlayImeCommit(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    text: jstring,
+    now_ms: jlong,
+) -> jint {
+    run_jni_i32(env, || {
+        let s = jstring_to_string(env, text);
+        overlay_on_ime_commit(&s, now_ms)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_nativeOverlayImeBackspace(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    count: jint,
+    now_ms: jlong,
+) -> jint {
+    run_jni_i32(env, || overlay_on_ime_backspace(count, now_ms))
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_nativeOverlayKeyEvent(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    android_keycode: jint,
+    down: jboolean,
+    unicode_char: jint,
+    meta_state: jint,
+    is_gamepad: jboolean,
+    now_ms: jlong,
+) -> jint {
+    run_jni_i32(env, || {
+        overlay_on_key_event(
+            android_keycode,
+            down,
+            unicode_char,
+            meta_state,
+            is_gamepad,
+            now_ms,
+        )
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_nativeOverlayGenericMotion(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    action_masked: jint,
+    is_mouse: jboolean,
+    is_gamepad: jboolean,
+    x: jfloat,
+    y: jfloat,
+    scroll_x: jfloat,
+    scroll_y: jfloat,
+    ax0: jfloat,
+    ax1: jfloat,
+    ax2: jfloat,
+    ax3: jfloat,
+    ax4: jfloat,
+    ax5: jfloat,
+) -> jint {
+    run_jni_i32(env, || {
+        overlay_on_generic_motion(
+            action_masked,
+            is_mouse,
+            is_gamepad,
+            x,
+            y,
+            scroll_x,
+            scroll_y,
+            [ax0, ax1, ax2, ax3, ax4, ax5],
+        )
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_nativeOverlaySetWindowFocus(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    focused: jboolean,
+) {
+    run_jni_void(env, || {
+        overlay_set_window_focus(focused);
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_nativeOverlaySetImeOpen(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    open: jboolean,
+) {
+    run_jni_void(env, || {
+        overlay_set_ime_open(open);
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_nativeOverlayPrepareRenderFrame(
+    env: *mut JNIEnv,
+    _cls: jclass,
+) -> jint {
+    run_jni_i32(env, overlay_prepare_render_frame)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_nativeOverlayCopyRenderInts(
+    env: *mut JNIEnv,
+    _cls: jclass,
+) -> jintArray {
+    if !is_env_valid(env) {
+        return std::ptr::null_mut();
+    }
+    let _ = clear_pending_exception(env);
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        let data = overlay_copy_render_ints();
+        new_jint_array(env, &data)
+    }))
+    .unwrap_or(std::ptr::null_mut());
+    let _ = clear_pending_exception(env);
+    out
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_nativeOverlayCopyRenderFloats(
+    env: *mut JNIEnv,
+    _cls: jclass,
+) -> jfloatArray {
+    if !is_env_valid(env) {
+        return std::ptr::null_mut();
+    }
+    let _ = clear_pending_exception(env);
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        let data = overlay_copy_render_floats();
+        new_jfloat_array(env, &data)
+    }))
+    .unwrap_or(std::ptr::null_mut());
+    let _ = clear_pending_exception(env);
+    out
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_trihienkun_laucher_ThkNativeBridge_nativeOverlayCopyRenderStrings(
+    env: *mut JNIEnv,
+    _cls: jclass,
+) -> jobjectArray {
+    if !is_env_valid(env) {
+        return std::ptr::null_mut();
+    }
+    let _ = clear_pending_exception(env);
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        let items = overlay_copy_render_strings();
+        let str_cls = ((**env).v1_6.FindClass)(env, c"java/lang/String".as_ptr());
+        if clear_pending_exception(env) || str_cls.is_null() {
+            return std::ptr::null_mut();
+        }
+        let arr = strings_to_jobject_array(env, str_cls, &items);
+        delete_local_ref(env, str_cls);
+        arr
+    }))
+    .unwrap_or(std::ptr::null_mut());
+    let _ = clear_pending_exception(env);
+    out
 }

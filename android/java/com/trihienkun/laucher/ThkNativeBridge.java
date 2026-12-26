@@ -105,4 +105,71 @@ public final class ThkNativeBridge {
     public static native void nativeNotifyGrabState(boolean grabbing);
 
     public static native void nativeNotifyJvmExit(int code);
+
+    public static native void nativeOverlayConnect(String filesDir);
+
+    public static native void nativeOverlayDisconnect();
+
+    public static native void nativeOverlayReloadControls(String controlsPath);
+
+    public static native void nativeOverlayConfigureViewport(
+        float viewW,
+        float viewH,
+        float density,
+        float safeL,
+        float safeT,
+        float safeR,
+        float safeB
+    );
+
+    public static native int nativeOverlayTouch(
+        int actionMasked,
+        int pointerId,
+        float x,
+        float y,
+        long nowMs
+    );
+
+    public static native int nativeOverlayTick(long nowMs);
+
+    public static native int nativeOverlayImeCommit(String text, long nowMs);
+
+    public static native int nativeOverlayImeBackspace(int count, long nowMs);
+
+    public static native int nativeOverlayKeyEvent(
+        int androidKeycode,
+        boolean down,
+        int unicodeChar,
+        int metaState,
+        boolean isGamepad,
+        long nowMs
+    );
+
+    public static native int nativeOverlayGenericMotion(
+        int actionMasked,
+        boolean isMouse,
+        boolean isGamepad,
+        float x,
+        float y,
+        float scrollX,
+        float scrollY,
+        float ax0,
+        float ax1,
+        float ax2,
+        float ax3,
+        float ax4,
+        float ax5
+    );
+
+    public static native void nativeOverlaySetWindowFocus(boolean focused);
+
+    public static native void nativeOverlaySetImeOpen(boolean open);
+
+    public static native int nativeOverlayPrepareRenderFrame();
+
+    public static native int[] nativeOverlayCopyRenderInts();
+
+    public static native float[] nativeOverlayCopyRenderFloats();
+
+    public static native String[] nativeOverlayCopyRenderStrings();
 }

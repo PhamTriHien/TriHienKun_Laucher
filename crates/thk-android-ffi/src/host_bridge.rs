@@ -44,6 +44,7 @@ struct HostJniCache {
     on_set_game_surface_front: jmethodID,
     on_refresh_host_state: jmethodID,
     on_install_apk: jmethodID,
+    on_overlay_invalidate: jmethodID,
 }
 
 unsafe impl Send for HostJniCache {}
@@ -183,6 +184,12 @@ pub(crate) unsafe fn init_host(
                 c"onBridgeInstallApk",
                 c"(Ljava/lang/String;)V",
             )?,
+            on_overlay_invalidate: get_method_id(
+                env,
+                activity_cls,
+                c"onBridgeOverlayInvalidate",
+                c"(I)V",
+            )?,
         })
     })();
     delete_local_ref(env, activity_cls);
@@ -232,6 +239,7 @@ pub(crate) unsafe fn init_host(
 }
 
 pub(crate) unsafe fn shutdown_host(env: *mut JNIEnv) {
+    crate::overlay_engine::overlay_disconnect_session();
     let (stop_opt, handle_opt, old_jni) = {
         let mut st = host_state().lock().unwrap_or_else(|e| e.into_inner());
         st.active_pick_id = None;
@@ -397,6 +405,16 @@ fn run_host_watcher_loop(cache: HostJniCache, bridge_dir: PathBuf, stop: Arc<Ato
             poll_clipboard(env, &cache, &bridge_dir);
             poll_pick_request(env, &cache, &bridge_dir);
             poll_commands(env, &cache, &bridge_dir);
+
+            let pending_overlay = crate::overlay_engine::overlay_take_pending_actions();
+            if pending_overlay != 0 {
+                let _ = call_void_method(
+                    env,
+                    cache.activity_ref,
+                    cache.on_overlay_invalidate,
+                    &[jval_int(pending_overlay)],
+                );
+            }
 
             perm_tick += 1;
             if perm_tick >= PERM_REFRESH_TICKS {
@@ -631,6 +649,17 @@ unsafe fn dispatch_bridge_command(env: *mut JNIEnv, cache: &HostJniCache, cmd: B
                 cache.activity_ref,
                 cache.on_set_game_surface_front,
                 &[jval_bool(cmd.enabled)],
+            );
+        }
+        "reload_mobile_controls" => {
+            crate::overlay_engine::overlay_reload_controls(None);
+            let pending = crate::overlay_engine::overlay_take_pending_actions()
+                | crate::overlay_engine::OVERLAY_ACTION_REDRAW;
+            let _ = call_void_method(
+                env,
+                cache.activity_ref,
+                cache.on_overlay_invalidate,
+                &[jval_int(pending)],
             );
         }
         "install_apk" => {

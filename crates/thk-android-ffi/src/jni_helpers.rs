@@ -1,6 +1,7 @@
 use jni_sys::{
-    jboolean, jchar, jclass, jdouble, jfieldID, jfloat, jint, jmethodID, jobject, jobjectArray,
-    jsize, jstring, jvalue, JNIEnv, JavaVM, JavaVMAttachArgs, JNI_OK, JNI_VERSION_1_6,
+    jboolean, jchar, jclass, jdouble, jfieldID, jfloat, jfloatArray, jint, jintArray, jmethodID,
+    jobject, jobjectArray, jsize, jstring, jvalue, JNIEnv, JavaVM, JavaVMAttachArgs, JNI_OK,
+    JNI_VERSION_1_6,
 };
 use std::ffi::{c_void, CStr};
 
@@ -122,6 +123,52 @@ pub unsafe fn strings_to_jobject_array(
         }
         ((**env).v1_6.SetObjectArrayElement)(env, arr, idx as jsize, jstr);
         ((**env).v1_6.DeleteLocalRef)(env, jstr);
+        if clear_pending_exception(env) {
+            ((**env).v1_6.DeleteLocalRef)(env, arr);
+            let _ = clear_pending_exception(env);
+            return std::ptr::null_mut();
+        }
+    }
+    arr
+}
+
+pub unsafe fn new_jint_array(env: *mut JNIEnv, items: &[i32]) -> jintArray {
+    if !is_env_valid(env) {
+        return std::ptr::null_mut();
+    }
+    let _ = clear_pending_exception(env);
+    let Ok(len) = jsize::try_from(items.len()) else {
+        return std::ptr::null_mut();
+    };
+    let arr = ((**env).v1_6.NewIntArray)(env, len);
+    if clear_pending_exception(env) || arr.is_null() {
+        return std::ptr::null_mut();
+    }
+    if len > 0 {
+        ((**env).v1_6.SetIntArrayRegion)(env, arr, 0, len, items.as_ptr());
+        if clear_pending_exception(env) {
+            ((**env).v1_6.DeleteLocalRef)(env, arr);
+            let _ = clear_pending_exception(env);
+            return std::ptr::null_mut();
+        }
+    }
+    arr
+}
+
+pub unsafe fn new_jfloat_array(env: *mut JNIEnv, items: &[f32]) -> jfloatArray {
+    if !is_env_valid(env) {
+        return std::ptr::null_mut();
+    }
+    let _ = clear_pending_exception(env);
+    let Ok(len) = jsize::try_from(items.len()) else {
+        return std::ptr::null_mut();
+    };
+    let arr = ((**env).v1_6.NewFloatArray)(env, len);
+    if clear_pending_exception(env) || arr.is_null() {
+        return std::ptr::null_mut();
+    }
+    if len > 0 {
+        ((**env).v1_6.SetFloatArrayRegion)(env, arr, 0, len, items.as_ptr());
         if clear_pending_exception(env) {
             ((**env).v1_6.DeleteLocalRef)(env, arr);
             let _ = clear_pending_exception(env);

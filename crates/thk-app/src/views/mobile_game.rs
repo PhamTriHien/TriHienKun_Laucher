@@ -11,17 +11,66 @@ use egui::{
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use thk_core::mobile_controls::{
-    bindable_catalog, ControlBinding, ControlShape, MobileControlButton, MobileControlLayout,
-    GLFW_KEY_A, GLFW_KEY_D, GLFW_KEY_ENTER, GLFW_KEY_LEFT_SHIFT, GLFW_KEY_S, GLFW_KEY_T,
-    GLFW_KEY_W, GLFW_MOUSE_BUTTON_LEFT, GLFW_MOUSE_BUTTON_RIGHT,
+    bindable_catalog, ControlBinding, ControlShape, ControlVisibility, MobileControlButton,
+    MobileControlLayout, GLFW_KEY_0, GLFW_KEY_1, GLFW_KEY_2, GLFW_KEY_3, GLFW_KEY_4, GLFW_KEY_5,
+    GLFW_KEY_6, GLFW_KEY_7, GLFW_KEY_8, GLFW_KEY_9, GLFW_KEY_A, GLFW_KEY_APOSTROPHE, GLFW_KEY_B,
+    GLFW_KEY_BACKSLASH, GLFW_KEY_BACKSPACE, GLFW_KEY_C, GLFW_KEY_COMMA, GLFW_KEY_D,
+    GLFW_KEY_DELETE, GLFW_KEY_DOWN, GLFW_KEY_E, GLFW_KEY_END, GLFW_KEY_ENTER, GLFW_KEY_EQUAL,
+    GLFW_KEY_ESCAPE, GLFW_KEY_F, GLFW_KEY_F1, GLFW_KEY_F10, GLFW_KEY_F11, GLFW_KEY_F12,
+    GLFW_KEY_F2, GLFW_KEY_F3, GLFW_KEY_F4, GLFW_KEY_F5, GLFW_KEY_F6, GLFW_KEY_F7, GLFW_KEY_F8,
+    GLFW_KEY_F9, GLFW_KEY_G, GLFW_KEY_GRAVE_ACCENT, GLFW_KEY_H, GLFW_KEY_HOME, GLFW_KEY_I,
+    GLFW_KEY_INSERT, GLFW_KEY_J, GLFW_KEY_K, GLFW_KEY_L, GLFW_KEY_LEFT, GLFW_KEY_LEFT_ALT,
+    GLFW_KEY_LEFT_BRACKET, GLFW_KEY_LEFT_CONTROL, GLFW_KEY_LEFT_SHIFT, GLFW_KEY_M, GLFW_KEY_MINUS,
+    GLFW_KEY_N, GLFW_KEY_O, GLFW_KEY_P, GLFW_KEY_PAGE_DOWN, GLFW_KEY_PAGE_UP, GLFW_KEY_PERIOD,
+    GLFW_KEY_Q, GLFW_KEY_R, GLFW_KEY_RIGHT, GLFW_KEY_RIGHT_BRACKET, GLFW_KEY_S, GLFW_KEY_SEMICOLON,
+    GLFW_KEY_SLASH, GLFW_KEY_SPACE, GLFW_KEY_T, GLFW_KEY_TAB, GLFW_KEY_U, GLFW_KEY_UP, GLFW_KEY_V,
+    GLFW_KEY_W, GLFW_KEY_X, GLFW_KEY_Y, GLFW_KEY_Z, GLFW_MOUSE_BUTTON_LEFT,
+    GLFW_MOUSE_BUTTON_RIGHT,
 };
 use thk_launcher::{MobileInputEvent, MobileSessionHandle};
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum StickyModState {
+    #[default]
+    Off,
+    OneShot,
+    Locked,
+}
+
+impl StickyModState {
+    fn is_active(self) -> bool {
+        self != Self::Off
+    }
+
+    fn cycle(self) -> Self {
+        match self {
+            Self::Off => Self::OneShot,
+            Self::OneShot => Self::Locked,
+            Self::Locked => Self::Off,
+        }
+    }
+
+    fn consume_oneshot(&mut self) {
+        if *self == Self::OneShot {
+            *self = Self::Off;
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 enum TouchRole {
     Control {
         button_idx: usize,
+        last_pos: Pos2,
+        started_in_dpad_center: bool,
+    },
+    GuiDirectTouch {
+        start_pos: Pos2,
+        last_pos: Pos2,
+        started_at: Instant,
+        dragging_left: bool,
+        holding_right: bool,
     },
     Trackpad {
         start_pos: Pos2,
@@ -37,20 +86,30 @@ pub struct MobileGameUiState {
     pub hub_visible_over_game: bool,
     pub controls_hidden: bool,
     pub edit_mode: bool,
+    pub editor_toolbar_bottom: bool,
     pub selected_btn_idx: Option<usize>,
     pub virtual_mouse_forced: bool,
     pub cursor_norm: (f32, f32),
     pub camera_accum_px: (f32, f32),
     pub mouse_drag_lock: bool,
     pub chat_bar_open: bool,
+    pub chat_bar_just_opened: bool,
+    pub chat_send_enter: bool,
     pub chat_draft: String,
+    pub virtual_keyboard_open: bool,
+    pub kb_fn_layer: bool,
+    kb_shift: StickyModState,
+    kb_ctrl: StickyModState,
+    kb_alt: StickyModState,
     pub inline_log_open: bool,
     pub floating_menu_pos: Option<Pos2>,
     pub floating_menu_expanded: bool,
     active_touches: HashMap<u64, TouchRole>,
     pointer_fallback_active: bool,
+    prev_is_grabbing: Option<bool>,
     prev_held_keys: HashSet<i32>,
     prev_held_mouse: HashSet<i32>,
+    joystick_knob_offset: (f32, f32),
     toggled_button_ids: HashSet<String>,
     crouch_toggled: bool,
     crouch_touch_latch: bool,
@@ -67,20 +126,30 @@ impl Default for MobileGameUiState {
             hub_visible_over_game: false,
             controls_hidden: false,
             edit_mode: false,
+            editor_toolbar_bottom: false,
             selected_btn_idx: None,
             virtual_mouse_forced: false,
             cursor_norm: (0.5, 0.5),
             camera_accum_px: (640.0, 360.0),
             mouse_drag_lock: false,
             chat_bar_open: false,
+            chat_bar_just_opened: false,
+            chat_send_enter: true,
             chat_draft: String::new(),
+            virtual_keyboard_open: false,
+            kb_fn_layer: false,
+            kb_shift: StickyModState::Off,
+            kb_ctrl: StickyModState::Off,
+            kb_alt: StickyModState::Off,
             inline_log_open: false,
             floating_menu_pos: None,
             floating_menu_expanded: false,
             active_touches: HashMap::new(),
             pointer_fallback_active: false,
+            prev_is_grabbing: None,
             prev_held_keys: HashSet::new(),
             prev_held_mouse: HashSet::new(),
+            joystick_knob_offset: (0.0, 0.0),
             toggled_button_ids: HashSet::new(),
             crouch_toggled: false,
             crouch_touch_latch: false,
@@ -112,11 +181,15 @@ impl MobileGameUiState {
         self.pointer_fallback_active = false;
         self.prev_held_keys.clear();
         self.prev_held_mouse.clear();
+        self.joystick_knob_offset = (0.0, 0.0);
         self.toggled_button_ids.clear();
         self.crouch_toggled = false;
         self.crouch_touch_latch = false;
         self.toggle_press_latches.clear();
         self.mouse_drag_lock = false;
+        self.kb_shift = StickyModState::Off;
+        self.kb_ctrl = StickyModState::Off;
+        self.kb_alt = StickyModState::Off;
     }
 }
 
@@ -136,11 +209,19 @@ pub(crate) fn button_rect_on_canvas(btn: &MobileControlButton, canvas: Rect) -> 
     )
 }
 
-fn hit_test_control(pos: Pos2, buttons: &[MobileControlButton], canvas: Rect) -> Option<usize> {
+fn hit_test_control(
+    pos: Pos2,
+    buttons: &[MobileControlButton],
+    canvas: Rect,
+    in_gui: bool,
+) -> Option<usize> {
     for (idx, btn) in buttons.iter().enumerate().rev() {
+        if !btn.is_visible_for_mode(in_gui) {
+            continue;
+        }
         let rect = button_rect_on_canvas(btn, canvas);
         match btn.shape {
-            ControlShape::Round => {
+            ControlShape::Round | ControlShape::Joystick => {
                 let radius = rect.width().min(rect.height()) * 0.54;
                 if rect.center().distance(pos) <= radius {
                     return Some(idx);
@@ -156,16 +237,20 @@ fn hit_test_control(pos: Pos2, buttons: &[MobileControlButton], canvas: Rect) ->
     None
 }
 
-fn dpad_cell_at(pos: Pos2, dpad_rect: Rect) -> Option<(usize, usize)> {
-    let expanded = dpad_rect.expand(12.0);
-    if !expanded.contains(pos) {
-        return None;
-    }
+fn dpad_cell_clamped(pos: Pos2, dpad_rect: Rect) -> (usize, usize) {
     let rel_x = ((pos.x - dpad_rect.left()) / dpad_rect.width().max(1.0)).clamp(0.0, 0.999);
     let rel_y = ((pos.y - dpad_rect.top()) / dpad_rect.height().max(1.0)).clamp(0.0, 0.999);
-    let col = (rel_x * 3.0) as usize;
-    let row = (rel_y * 3.0) as usize;
-    Some((row.min(2), col.min(2)))
+    let col = ((rel_x * 3.0) as usize).min(2);
+    let row = ((rel_y * 3.0) as usize).min(2);
+    (row, col)
+}
+
+fn virtual_keyboard_rect(canvas: Rect) -> Rect {
+    let w = (canvas.width() - 12.0).clamp(240.0_f32.min(canvas.width()), 780.0);
+    let h = (canvas.height() * 0.42).clamp(168.0, 246.0);
+    let x = canvas.center().x - w * 0.5;
+    let y = (canvas.bottom() - h - 4.0).max(canvas.top() + 4.0);
+    Rect::from_min_size(pos2(x, y), vec2(w, h))
 }
 
 pub fn render_mobile_game_screen(app: &mut LauncherAppState, ui: &mut egui::Ui) {
@@ -218,13 +303,45 @@ pub fn render_mobile_game_screen(app: &mut LauncherAppState, ui: &mut egui::Ui) 
             let is_grabbing = session_handle
                 .as_ref()
                 .is_some_and(MobileSessionHandle::is_grabbing);
-            let virtual_mouse_active = !app.mobile_game.edit_mode
-                && (!is_grabbing || app.mobile_game.virtual_mouse_forced);
+            let fb_size = (target_fb_w.max(1) as f32, target_fb_h.max(1) as f32);
 
-            let mut reserved_rects = Vec::with_capacity(4);
+            if app.mobile_game.prev_is_grabbing != Some(is_grabbing) {
+                let prev = app.mobile_game.prev_is_grabbing;
+                app.mobile_game.prev_is_grabbing = Some(is_grabbing);
+                if prev == Some(true) && !is_grabbing {
+                    app.mobile_game
+                        .reset_transient_inputs(session_handle.as_ref());
+                } else if prev == Some(false) && is_grabbing {
+                    app.mobile_game.mouse_drag_lock = false;
+                    app.mobile_game.virtual_keyboard_open = false;
+                    app.mobile_game.chat_bar_open = false;
+                    app.mobile_game.camera_accum_px = (
+                        app.mobile_game.cursor_norm.0 * fb_size.0,
+                        app.mobile_game.cursor_norm.1 * fb_size.1,
+                    );
+                }
+            }
+
+            let in_gui = !is_grabbing;
+            let direct_touch_active = !app.mobile_game.edit_mode
+                && in_gui
+                && !app.mobile_game.virtual_mouse_forced
+                && app.mobile_controls.direct_touch_gui;
+            let virtual_mouse_active = !app.mobile_game.edit_mode
+                && ((in_gui && !direct_touch_active) || app.mobile_game.virtual_mouse_forced);
+
+            let mut reserved_rects = Vec::with_capacity(6);
             if app.mobile_game.edit_mode {
-                let bar_h = 84.0;
-                reserved_rects.push(Rect::from_min_size(canvas.min, vec2(canvas.width(), bar_h)));
+                let bar_h = 88.0;
+                let bar_y = if app.mobile_game.editor_toolbar_bottom {
+                    (canvas.bottom() - bar_h).max(canvas.top())
+                } else {
+                    canvas.top()
+                };
+                reserved_rects.push(Rect::from_min_size(
+                    pos2(canvas.left(), bar_y),
+                    vec2(canvas.width(), bar_h),
+                ));
             }
             if app.mobile_game.chat_bar_open {
                 let chat_x = if canvas.width() < 520.0 {
@@ -238,12 +355,15 @@ pub fn render_mobile_game_screen(app: &mut LauncherAppState, ui: &mut egui::Ui) 
                     canvas.width() * 0.68
                 };
                 let chat_rect =
-                    Rect::from_min_size(pos2(chat_x, canvas.top() + 44.0), vec2(chat_w, 46.0));
+                    Rect::from_min_size(pos2(chat_x, canvas.top() + 44.0), vec2(chat_w, 54.0));
                 reserved_rects.push(chat_rect);
             }
             if virtual_mouse_active && !app.mobile_game.controls_hidden {
                 let dock_rect = virtual_mouse_dock_rect(canvas);
                 reserved_rects.push(dock_rect);
+            }
+            if app.mobile_game.virtual_keyboard_open && !app.mobile_game.edit_mode {
+                reserved_rects.push(virtual_keyboard_rect(canvas));
             }
 
             if app.mobile_game.edit_mode {
@@ -255,22 +375,22 @@ pub fn render_mobile_game_screen(app: &mut LauncherAppState, ui: &mut egui::Ui) 
                     canvas,
                     &reserved_rects,
                     session_handle.as_ref(),
+                    in_gui,
                     virtual_mouse_active,
-                    (target_fb_w.max(1) as f32, target_fb_h.max(1) as f32),
+                    direct_touch_active,
+                    fb_size,
                 );
             }
 
             if virtual_mouse_active {
                 paint_virtual_mouse_cursor(ui, full_canvas, app.mobile_game.cursor_norm);
                 if !app.mobile_game.controls_hidden {
-                    render_virtual_mouse_dock(
-                        app,
-                        &ctx,
-                        canvas,
-                        session_handle.as_ref(),
-                        (target_fb_w.max(1) as f32, target_fb_h.max(1) as f32),
-                    );
+                    render_virtual_mouse_dock(app, &ctx, canvas, session_handle.as_ref(), fb_size);
                 }
+            }
+
+            if app.mobile_game.virtual_keyboard_open && !app.mobile_game.edit_mode {
+                render_virtual_keyboard_panel(app, &ctx, canvas, session_handle.as_ref());
             }
 
             if app.mobile_game.chat_bar_open {
@@ -284,7 +404,12 @@ pub fn render_mobile_game_screen(app: &mut LauncherAppState, ui: &mut egui::Ui) 
 
     render_mobile_floating_menu(app, &ctx);
 
-    if game_running {
+    let need_active_repaint = if cfg!(target_os = "android") {
+        app.mobile_game.edit_mode || app.mobile_game.inline_log_open
+    } else {
+        game_running
+    };
+    if need_active_repaint {
         ctx.request_repaint();
     }
 }
@@ -473,13 +598,16 @@ fn paint_preview_backdrop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_live_touch_and_controls(
     app: &mut LauncherAppState,
     ui: &mut egui::Ui,
     canvas: Rect,
     reserved_rects: &[Rect],
     session: Option<&MobileSessionHandle>,
+    in_gui: bool,
     virtual_mouse_active: bool,
+    direct_touch_active: bool,
     fb_size: (f32, f32),
 ) {
     let menu_rect_guard = floating_menu_hit_rect(&app.mobile_game, canvas);
@@ -532,43 +660,109 @@ fn process_live_touch_and_controls(
                 }
                 if controls_visible {
                     if let Some(hit_idx) =
-                        hit_test_control(pos, &app.mobile_controls.buttons, canvas)
+                        hit_test_control(pos, &app.mobile_controls.buttons, canvas, in_gui)
                     {
+                        let started_in_dpad_center = app
+                            .mobile_controls
+                            .buttons
+                            .get(hit_idx)
+                            .filter(|b| b.shape == ControlShape::Dpad)
+                            .is_some_and(|b| {
+                                dpad_cell_clamped(pos, button_rect_on_canvas(b, canvas)) == (1, 1)
+                            });
                         app.mobile_game.active_touches.insert(
                             tid,
                             TouchRole::Control {
                                 button_idx: hit_idx,
+                                last_pos: pos,
+                                started_in_dpad_center,
                             },
                         );
                         continue;
                     }
                 }
-                app.mobile_game.active_touches.insert(
-                    tid,
-                    TouchRole::Trackpad {
-                        start_pos: pos,
-                        last_pos: pos,
-                        started_at: Instant::now(),
-                        hold_triggered: false,
-                        holding_left_break: false,
-                    },
-                );
+                if direct_touch_active {
+                    let nx = ((pos.x - canvas.left()) / canvas.width().max(1.0)).clamp(0.0, 1.0);
+                    let ny = ((pos.y - canvas.top()) / canvas.height().max(1.0)).clamp(0.0, 1.0);
+                    app.mobile_game.cursor_norm = (nx, ny);
+                    if let Some(sess) = session {
+                        sess.send(MobileInputEvent::CursorPos {
+                            x: nx * fb_size.0,
+                            y: ny * fb_size.1,
+                        });
+                    }
+                    app.mobile_game.active_touches.insert(
+                        tid,
+                        TouchRole::GuiDirectTouch {
+                            start_pos: pos,
+                            last_pos: pos,
+                            started_at: Instant::now(),
+                            dragging_left: false,
+                            holding_right: false,
+                        },
+                    );
+                } else {
+                    app.mobile_game.active_touches.insert(
+                        tid,
+                        TouchRole::Trackpad {
+                            start_pos: pos,
+                            last_pos: pos,
+                            started_at: Instant::now(),
+                            hold_triggered: false,
+                            holding_left_break: false,
+                        },
+                    );
+                }
             }
             TouchPhase::Move => {
                 if let Some(role) = app.mobile_game.active_touches.get_mut(&tid) {
                     match role {
-                        TouchRole::Control { button_idx } => {
-                            let is_dpad = app
+                        TouchRole::Control {
+                            button_idx,
+                            last_pos,
+                            ..
+                        } => {
+                            *last_pos = pos;
+                            let is_movement_pad = app
                                 .mobile_controls
                                 .buttons
                                 .get(*button_idx)
-                                .is_some_and(|b| b.shape == ControlShape::Dpad);
-                            if !is_dpad {
-                                if let Some(new_idx) =
-                                    hit_test_control(pos, &app.mobile_controls.buttons, canvas)
-                                {
+                                .is_some_and(|b| {
+                                    matches!(b.shape, ControlShape::Dpad | ControlShape::Joystick)
+                                });
+                            if !is_movement_pad {
+                                if let Some(new_idx) = hit_test_control(
+                                    pos,
+                                    &app.mobile_controls.buttons,
+                                    canvas,
+                                    in_gui,
+                                ) {
                                     *button_idx = new_idx;
                                 }
+                            }
+                        }
+                        TouchRole::GuiDirectTouch {
+                            start_pos,
+                            last_pos,
+                            dragging_left,
+                            holding_right,
+                            ..
+                        } => {
+                            *last_pos = pos;
+                            let nx =
+                                ((pos.x - canvas.left()) / canvas.width().max(1.0)).clamp(0.0, 1.0);
+                            let ny =
+                                ((pos.y - canvas.top()) / canvas.height().max(1.0)).clamp(0.0, 1.0);
+                            app.mobile_game.cursor_norm = (nx, ny);
+                            if !*dragging_left && !*holding_right && start_pos.distance(pos) > 10.0
+                            {
+                                *dragging_left = true;
+                            }
+                            if let Some(sess) = session {
+                                sess.send(MobileInputEvent::CursorPos {
+                                    x: nx * fb_size.0,
+                                    y: ny * fb_size.1,
+                                });
                             }
                         }
                         TouchRole::Trackpad { last_pos, .. } => {
@@ -609,85 +803,123 @@ fn process_live_touch_and_controls(
                 }
             }
             TouchPhase::End | TouchPhase::Cancel => {
-                if let Some(TouchRole::Trackpad {
-                    start_pos,
-                    started_at,
-                    hold_triggered,
-                    ..
-                }) = app.mobile_game.active_touches.remove(&tid)
-                {
-                    let travel = start_pos.distance(pos);
-                    let elapsed_ms = started_at.elapsed().as_millis();
-                    if phase == TouchPhase::End
-                        && !hold_triggered
-                        && travel <= 10.0
-                        && elapsed_ms <= 220
-                    {
-                        if virtual_mouse_active {
+                match app.mobile_game.active_touches.remove(&tid) {
+                    Some(TouchRole::GuiDirectTouch {
+                        start_pos,
+                        started_at,
+                        dragging_left,
+                        holding_right,
+                        ..
+                    }) => {
+                        if phase == TouchPhase::End
+                            && !dragging_left
+                            && !holding_right
+                            && start_pos.distance(pos) <= 14.0
+                            && started_at.elapsed().as_millis() <= 240
+                        {
+                            let nx =
+                                ((pos.x - canvas.left()) / canvas.width().max(1.0)).clamp(0.0, 1.0);
+                            let ny =
+                                ((pos.y - canvas.top()) / canvas.height().max(1.0)).clamp(0.0, 1.0);
+                            app.mobile_game.cursor_norm = (nx, ny);
+                            if let Some(sess) = session {
+                                sess.send(MobileInputEvent::CursorPos {
+                                    x: nx * fb_size.0,
+                                    y: ny * fb_size.1,
+                                });
+                            }
                             tap_left_click = true;
-                        } else {
-                            tap_right_click = true;
                         }
                     }
+                    Some(TouchRole::Trackpad {
+                        start_pos,
+                        started_at,
+                        hold_triggered,
+                        ..
+                    }) => {
+                        let travel = start_pos.distance(pos);
+                        let elapsed_ms = started_at.elapsed().as_millis();
+                        if phase == TouchPhase::End
+                            && !hold_triggered
+                            && travel <= 10.0
+                            && elapsed_ms <= 220
+                        {
+                            if virtual_mouse_active {
+                                tap_left_click = true;
+                            } else {
+                                tap_right_click = true;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     }
 
     let mut trackpad_holding_left = false;
+    let mut gui_holding_right = false;
     for role in app.mobile_game.active_touches.values_mut() {
-        if let TouchRole::Trackpad {
-            start_pos,
-            last_pos,
-            started_at,
-            hold_triggered,
-            holding_left_break,
-        } = role
-        {
-            if !*hold_triggered
-                && start_pos.distance(*last_pos) <= 10.0
-                && started_at.elapsed().as_millis() >= 320
-            {
-                *hold_triggered = true;
-                if virtual_mouse_active {
-                    tap_right_click = true;
-                } else {
-                    *holding_left_break = true;
+        match role {
+            TouchRole::GuiDirectTouch {
+                start_pos,
+                last_pos,
+                started_at,
+                dragging_left,
+                holding_right,
+            } => {
+                if !*dragging_left
+                    && !*holding_right
+                    && start_pos.distance(*last_pos) <= 10.0
+                    && started_at.elapsed().as_millis() >= 300
+                {
+                    *holding_right = true;
+                }
+                if *dragging_left {
+                    trackpad_holding_left = true;
+                }
+                if *holding_right {
+                    gui_holding_right = true;
                 }
             }
-            if *holding_left_break {
-                trackpad_holding_left = true;
+            TouchRole::Trackpad {
+                start_pos,
+                last_pos,
+                started_at,
+                hold_triggered,
+                holding_left_break,
+            } => {
+                if !*hold_triggered
+                    && start_pos.distance(*last_pos) <= 10.0
+                    && started_at.elapsed().as_millis() >= 300
+                {
+                    *hold_triggered = true;
+                    if virtual_mouse_active {
+                        tap_right_click = true;
+                    } else {
+                        *holding_left_break = true;
+                    }
+                }
+                if *holding_left_break {
+                    trackpad_holding_left = true;
+                }
             }
+            TouchRole::Control { .. } => {}
         }
     }
 
-    let mut active_touch_positions_by_btn: HashMap<usize, Vec<Pos2>> = HashMap::new();
-    let current_touch_pos_map: HashMap<u64, Pos2> = ui.ctx().input(|i| {
-        let mut m = HashMap::new();
-        for ev in &i.events {
-            if let egui::Event::Touch { id, pos, .. } = ev {
-                m.insert(id.0, *pos);
-            }
-        }
-        if let Some(p) = i.pointer.interact_pos() {
-            m.insert(synthetic_mouse_id, p);
-        }
-        m
-    });
-
-    for (tid, role) in &app.mobile_game.active_touches {
-        if let TouchRole::Control { button_idx } = role {
-            if let Some(&p) = current_touch_pos_map.get(tid) {
-                active_touch_positions_by_btn
-                    .entry(*button_idx)
-                    .or_default()
-                    .push(p);
-            } else if let Some(btn) = app.mobile_controls.buttons.get(*button_idx) {
-                active_touch_positions_by_btn
-                    .entry(*button_idx)
-                    .or_default()
-                    .push(button_rect_on_canvas(btn, canvas).center());
-            }
+    let mut active_touch_positions_by_btn: HashMap<usize, Vec<(Pos2, bool)>> = HashMap::new();
+    for role in app.mobile_game.active_touches.values() {
+        if let TouchRole::Control {
+            button_idx,
+            last_pos,
+            started_in_dpad_center,
+        } = role
+        {
+            active_touch_positions_by_btn
+                .entry(*button_idx)
+                .or_default()
+                .push((*last_pos, *started_in_dpad_center));
         }
     }
 
@@ -699,53 +931,97 @@ fn process_live_touch_and_controls(
     let mut crouch_touched_now = false;
     let mut trigger_chat = false;
     let mut trigger_vmouse = false;
+    let mut trigger_keyboard = false;
     let mut scroll_delta_y = 0.0_f64;
+    app.mobile_game.joystick_knob_offset = (0.0, 0.0);
 
     if controls_visible {
         for (idx, btn) in app.mobile_controls.buttons.iter().enumerate() {
+            if !btn.is_visible_for_mode(in_gui) {
+                continue;
+            }
             let rect = button_rect_on_canvas(btn, canvas);
             let touches = active_touch_positions_by_btn.get(&idx);
             let is_touched = touches.is_some_and(|v| !v.is_empty());
 
             if btn.shape == ControlShape::Dpad {
                 if let Some(pts) = touches {
-                    for &pt in pts {
-                        if let Some((r, c)) = dpad_cell_at(pt, rect) {
-                            active_dpad_cells.insert((r, c));
-                            match (r, c) {
-                                (0, 0) => {
-                                    next_keys.insert(GLFW_KEY_W);
-                                    next_keys.insert(GLFW_KEY_A);
-                                }
-                                (0, 1) => {
-                                    next_keys.insert(GLFW_KEY_W);
-                                }
-                                (0, 2) => {
-                                    next_keys.insert(GLFW_KEY_W);
-                                    next_keys.insert(GLFW_KEY_D);
-                                }
-                                (1, 0) => {
-                                    next_keys.insert(GLFW_KEY_A);
-                                }
-                                (1, 1) => {
-                                    crouch_touched_now = true;
-                                }
-                                (1, 2) => {
-                                    next_keys.insert(GLFW_KEY_D);
-                                }
-                                (2, 0) => {
-                                    next_keys.insert(GLFW_KEY_S);
-                                    next_keys.insert(GLFW_KEY_A);
-                                }
-                                (2, 1) => {
-                                    next_keys.insert(GLFW_KEY_S);
-                                }
-                                (2, 2) => {
-                                    next_keys.insert(GLFW_KEY_S);
-                                    next_keys.insert(GLFW_KEY_D);
-                                }
-                                _ => {}
+                    for &(pt, started_center) in pts {
+                        let (r, c) = dpad_cell_clamped(pt, rect);
+                        if (r, c) == (1, 1) && !started_center {
+                            continue;
+                        }
+                        active_dpad_cells.insert((r, c));
+                        match (r, c) {
+                            (0, 0) => {
+                                next_keys.insert(GLFW_KEY_W);
+                                next_keys.insert(GLFW_KEY_A);
                             }
+                            (0, 1) => {
+                                next_keys.insert(GLFW_KEY_W);
+                            }
+                            (0, 2) => {
+                                next_keys.insert(GLFW_KEY_W);
+                                next_keys.insert(GLFW_KEY_D);
+                            }
+                            (1, 0) => {
+                                next_keys.insert(GLFW_KEY_A);
+                            }
+                            (1, 1) => {
+                                crouch_touched_now = true;
+                            }
+                            (1, 2) => {
+                                next_keys.insert(GLFW_KEY_D);
+                            }
+                            (2, 0) => {
+                                next_keys.insert(GLFW_KEY_S);
+                                next_keys.insert(GLFW_KEY_A);
+                            }
+                            (2, 1) => {
+                                next_keys.insert(GLFW_KEY_S);
+                            }
+                            (2, 2) => {
+                                next_keys.insert(GLFW_KEY_S);
+                                next_keys.insert(GLFW_KEY_D);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if btn.shape == ControlShape::Joystick {
+                if let Some(pts) = touches {
+                    if let Some(&(pt, _)) = pts.first() {
+                        let center = rect.center();
+                        let max_r = (rect.width().min(rect.height()) * 0.44).max(16.0);
+                        let dx = pt.x - center.x;
+                        let dy = pt.y - center.y;
+                        let dist = (dx * dx + dy * dy).sqrt();
+                        let (nx, ny) = if dist > 0.001 {
+                            let clamped = dist.min(max_r);
+                            (
+                                (dx / dist) * (clamped / max_r),
+                                (dy / dist) * (clamped / max_r),
+                            )
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        app.mobile_game.joystick_knob_offset = (nx, ny);
+                        let deadzone = 0.22;
+                        if ny < -deadzone {
+                            next_keys.insert(GLFW_KEY_W);
+                            if ny < -0.84 && nx.abs() < 0.45 {
+                                next_keys.insert(GLFW_KEY_LEFT_CONTROL);
+                            }
+                        } else if ny > deadzone {
+                            next_keys.insert(GLFW_KEY_S);
+                        }
+                        if nx < -deadzone {
+                            next_keys.insert(GLFW_KEY_A);
+                        } else if nx > deadzone {
+                            next_keys.insert(GLFW_KEY_D);
                         }
                     }
                 }
@@ -823,6 +1099,24 @@ fn process_live_touch_and_controls(
                         currently_touched_toggle_ids.insert(btn.id.clone());
                     }
                 }
+                ControlBinding::ToggleKeyboard => {
+                    if is_touched && !app.mobile_game.toggle_press_latches.contains(&btn.id) {
+                        app.mobile_game.toggle_press_latches.insert(btn.id.clone());
+                        trigger_keyboard = true;
+                    }
+                    if is_touched {
+                        currently_touched_toggle_ids.insert(btn.id.clone());
+                    }
+                }
+                ControlBinding::OpenIme => {
+                    if is_touched && !app.mobile_game.toggle_press_latches.contains(&btn.id) {
+                        app.mobile_game.toggle_press_latches.insert(btn.id.clone());
+                        trigger_chat = true;
+                    }
+                    if is_touched {
+                        currently_touched_toggle_ids.insert(btn.id.clone());
+                    }
+                }
             }
         }
     }
@@ -846,23 +1140,33 @@ fn process_live_touch_and_controls(
     if trackpad_holding_left || app.mobile_game.mouse_drag_lock {
         next_mouse.insert(GLFW_MOUSE_BUTTON_LEFT);
     }
+    if gui_holding_right {
+        next_mouse.insert(GLFW_MOUSE_BUTTON_RIGHT);
+    }
 
     if trigger_chat {
         app.click_sfx();
         app.mobile_game.chat_bar_open = !app.mobile_game.chat_bar_open;
-        if app.mobile_game.chat_bar_open && !virtual_mouse_active {
-            if let Some(sess) = session {
-                sess.send(MobileInputEvent::Key {
-                    keycode: GLFW_KEY_T,
-                    down: true,
-                });
-                app.mobile_game.pending_release_keys.push(GLFW_KEY_T);
+        if app.mobile_game.chat_bar_open {
+            app.mobile_game.chat_bar_just_opened = true;
+            if !in_gui {
+                if let Some(sess) = session {
+                    sess.send(MobileInputEvent::Key {
+                        keycode: GLFW_KEY_T,
+                        down: true,
+                    });
+                    app.mobile_game.pending_release_keys.push(GLFW_KEY_T);
+                }
             }
         }
     }
     if trigger_vmouse {
         app.click_sfx();
         app.mobile_game.virtual_mouse_forced = !app.mobile_game.virtual_mouse_forced;
+    }
+    if trigger_keyboard {
+        app.click_sfx();
+        app.mobile_game.virtual_keyboard_open = !app.mobile_game.virtual_keyboard_open;
     }
 
     if let Some(sess) = session {
@@ -932,6 +1236,9 @@ fn process_live_touch_and_controls(
     if controls_visible {
         let primary_accent = accent_palette(app.settings.accent_preset).0;
         for btn in &app.mobile_controls.buttons {
+            if !btn.is_visible_for_mode(in_gui) {
+                continue;
+            }
             let rect = button_rect_on_canvas(btn, canvas);
             if btn.shape == ControlShape::Dpad {
                 paint_bedrock_dpad(
@@ -943,17 +1250,75 @@ fn process_live_touch_and_controls(
                     primary_accent,
                     false,
                 );
+            } else if btn.shape == ControlShape::Joystick {
+                paint_virtual_joystick(
+                    ui,
+                    rect,
+                    btn.opacity,
+                    app.mobile_game.joystick_knob_offset,
+                    primary_accent,
+                    false,
+                );
             } else {
                 let is_active = currently_touched_action_ids.contains(&btn.id)
                     || app.mobile_game.toggled_button_ids.contains(&btn.id)
                     || (matches!(btn.binding, ControlBinding::ToggleVirtualMouse)
                         && app.mobile_game.virtual_mouse_forced)
-                    || (matches!(btn.binding, ControlBinding::OpenChat)
-                        && app.mobile_game.chat_bar_open);
+                    || (matches!(btn.binding, ControlBinding::ToggleKeyboard)
+                        && app.mobile_game.virtual_keyboard_open)
+                    || (matches!(
+                        btn.binding,
+                        ControlBinding::OpenChat | ControlBinding::OpenIme
+                    ) && app.mobile_game.chat_bar_open);
                 paint_bedrock_button(ui, btn, rect, is_active, false, primary_accent);
             }
         }
     }
+}
+
+fn paint_virtual_joystick(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    opacity: f32,
+    knob_norm: (f32, f32),
+    accent: Color32,
+    selected_in_editor: bool,
+) {
+    let painter = ui.painter();
+    let alpha = (opacity.clamp(0.15, 1.0) * 185.0) as u8;
+    let center = rect.center();
+    let outer_r = (rect.width().min(rect.height()) * 0.48).max(20.0);
+    let inner_r = (outer_r * 0.36).max(10.0);
+    let active = knob_norm.0.abs() > 0.05 || knob_norm.1.abs() > 0.05;
+
+    painter.circle(
+        center,
+        outer_r,
+        Color32::from_rgba_unmultiplied(18, 25, 38, alpha),
+        Stroke::new(
+            if selected_in_editor { 2.2 } else { 1.4 },
+            if selected_in_editor {
+                ACCENT_AMBER
+            } else {
+                Color32::from_rgba_unmultiplied(190, 210, 235, alpha.saturating_add(35))
+            },
+        ),
+    );
+    let knob_center = pos2(
+        center.x + knob_norm.0.clamp(-1.0, 1.0) * (outer_r - inner_r),
+        center.y + knob_norm.1.clamp(-1.0, 1.0) * (outer_r - inner_r),
+    );
+    let knob_fill = if active {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 225)
+    } else {
+        Color32::from_rgba_unmultiplied(220, 234, 248, alpha.saturating_add(25))
+    };
+    painter.circle(
+        knob_center,
+        inner_r,
+        knob_fill,
+        Stroke::new(1.6, Color32::WHITE),
+    );
 }
 
 fn paint_bedrock_dpad(
@@ -1083,7 +1448,7 @@ fn paint_bedrock_button(
     };
 
     match btn.shape {
-        ControlShape::Round => {
+        ControlShape::Round | ControlShape::Joystick => {
             let radius = rect.width().min(rect.height()) * 0.5;
             painter.circle(rect.center(), radius, fill, stroke);
         }
@@ -1292,7 +1657,7 @@ fn render_edit_mode_canvas(app: &mut LauncherAppState, ui: &mut egui::Ui, canvas
             let delta = resp.drag_delta();
             let btn = &mut app.mobile_controls.buttons[idx];
             btn.x_norm = (btn.x_norm + delta.x / canvas.width().max(1.0)).clamp(0.03, 0.97);
-            btn.y_norm = (btn.y_norm + delta.y / canvas.height().max(1.0)).clamp(0.14, 0.96);
+            btn.y_norm = (btn.y_norm + delta.y / canvas.height().max(1.0)).clamp(0.04, 0.96);
         }
 
         let is_selected = app.mobile_game.selected_btn_idx == Some(idx);
@@ -1308,15 +1673,37 @@ fn render_edit_mode_canvas(app: &mut LauncherAppState, ui: &mut egui::Ui, canvas
                 primary_accent,
                 is_selected,
             );
+        } else if btn.shape == ControlShape::Joystick {
+            paint_virtual_joystick(
+                ui,
+                updated_rect,
+                btn.opacity,
+                (0.0, 0.0),
+                primary_accent,
+                is_selected,
+            );
         } else {
             paint_bedrock_button(ui, btn, updated_rect, false, is_selected, primary_accent);
         }
     }
 
     let ctx = ui.ctx().clone();
+    let toolbar_anchor = if app.mobile_game.editor_toolbar_bottom {
+        egui::Align2::LEFT_BOTTOM
+    } else {
+        egui::Align2::LEFT_TOP
+    };
+    let toolbar_offset = if app.mobile_game.editor_toolbar_bottom {
+        vec2(
+            canvas.left() + 8.0,
+            canvas.bottom() - ctx.content_rect().bottom() - 6.0,
+        )
+    } else {
+        vec2(canvas.left() + 8.0, canvas.top() + 6.0)
+    };
     egui::Area::new(Id::unique("thk_mobile_key_editor_toolbar"))
         .order(Order::Foreground)
-        .fixed_pos(pos2(canvas.left() + 8.0, canvas.top() + 6.0))
+        .anchor(toolbar_anchor, toolbar_offset)
         .show(&ctx, |ui| {
             let dark = ui.visuals().dark_mode;
             let fill = if dark {
@@ -1341,18 +1728,29 @@ fn render_edit_mode_canvas(app: &mut LauncherAppState, ui: &mut egui::Ui, canvas
                     ui.set_max_width(toolbar_max_w);
                     ScrollArea::vertical()
                         .id_salt("mobile_key_editor_toolbar_scroll")
-                        .max_height((canvas.height() * 0.42).max(64.0))
+                        .max_height((canvas.height() * 0.36).max(64.0))
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.set_max_width(toolbar_max_w);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new(
-                                        app.i18n.tr("Edit Phím Bedrock", "Edit Bedrock Controls"),
+                                        app.i18n.tr("Chỉnh Phím Cảm Ứng", "Edit Touch Controls"),
                                     )
                                     .color(readable_accent_ink(ACCENT_AMBER, dark))
                                     .strong(),
                                 );
+
+                                let dock_lbl = if app.mobile_game.editor_toolbar_bottom {
+                                    app.i18n.tr("Đẩy lên trên", "Dock Top")
+                                } else {
+                                    app.i18n.tr("Đẩy xuống dưới", "Dock Bottom")
+                                };
+                                if ui.button(dock_lbl).clicked() {
+                                    app.click_sfx();
+                                    app.mobile_game.editor_toolbar_bottom =
+                                        !app.mobile_game.editor_toolbar_bottom;
+                                }
 
                                 if ui
                                     .button(
@@ -1373,6 +1771,7 @@ fn render_edit_mode_canvas(app: &mut LauncherAppState, ui: &mut egui::Ui, canvas
                                         scale: 1.0,
                                         opacity: 0.80,
                                         toggle_mode: false,
+                                        visibility: ControlVisibility::Always,
                                         shape: ControlShape::Round,
                                         binding: thk_core::mobile_controls::ControlBinding::Key {
                                             primary: thk_core::mobile_controls::GLFW_KEY_F3,
@@ -1391,7 +1790,14 @@ fn render_edit_mode_canvas(app: &mut LauncherAppState, ui: &mut egui::Ui, canvas
                                     app.click_sfx();
                                     app.mobile_controls = MobileControlLayout::bedrock_default();
                                     app.mobile_game.selected_btn_idx = Some(0);
+                                    let _ = app.mobile_controls.save(&app.paths.root);
+                                    app.notify_mobile_controls_reloaded();
                                 }
+
+                                ui.checkbox(
+                                    &mut app.mobile_controls.direct_touch_gui,
+                                    app.i18n.tr("Chạm trực tiếp trong GUI", "Direct GUI Touch"),
+                                );
 
                                 if ui
                                     .button(
@@ -1404,6 +1810,11 @@ fn render_edit_mode_canvas(app: &mut LauncherAppState, ui: &mut egui::Ui, canvas
                                     app.click_sfx();
                                     app.save_mobile_controls_with_toast();
                                     app.mobile_game.edit_mode = false;
+                                    if !app.instance_supervisor.running_keys().is_empty()
+                                        && !app.mobile_game.hub_visible_over_game
+                                    {
+                                        crate::dialogs::sync_mobile_game_surface_front(true);
+                                    }
                                 }
                             });
 
@@ -1413,8 +1824,10 @@ fn render_edit_mode_canvas(app: &mut LauncherAppState, ui: &mut egui::Ui, canvas
                                 .filter(|&i| i < app.mobile_controls.buttons.len())
                             {
                                 ui.separator();
-                                let is_dpad = app.mobile_controls.buttons[sel_idx].shape
-                                    == ControlShape::Dpad;
+                                let is_movement = matches!(
+                                    app.mobile_controls.buttons[sel_idx].shape,
+                                    ControlShape::Dpad | ControlShape::Joystick
+                                );
                                 let can_delete =
                                     app.mobile_controls.buttons[sel_idx].id != "bedrock_dpad";
                                 let mut delete_clicked = false;
@@ -1425,7 +1838,7 @@ fn render_edit_mode_canvas(app: &mut LauncherAppState, ui: &mut egui::Ui, canvas
                                         ui.spacing_mut().slider_width = adaptive_sw;
                                     }
                                     let btn = &mut app.mobile_controls.buttons[sel_idx];
-                                    if !is_dpad {
+                                    if !is_movement {
                                         let name_lbl = ui.label(app.i18n.tr("Nhãn:", "Label:"));
                                         ui.add(
                                             egui::TextEdit::singleline(&mut btn.label)
@@ -1477,13 +1890,33 @@ fn render_edit_mode_canvas(app: &mut LauncherAppState, ui: &mut egui::Ui, canvas
                                             app.i18n.tr("Giữ phím", "Toggle"),
                                         );
                                     } else {
-                                        ui.label(
-                                            RichText::new(
-                                                app.i18n.tr("Cụm phím di chuyển", "Movement D-Pad"),
-                                            )
-                                            .strong(),
+                                        ui.selectable_value(
+                                            &mut btn.shape,
+                                            ControlShape::Dpad,
+                                            "D-Pad",
+                                        );
+                                        ui.selectable_value(
+                                            &mut btn.shape,
+                                            ControlShape::Joystick,
+                                            "Joystick",
                                         );
                                     }
+
+                                    ui.selectable_value(
+                                        &mut btn.visibility,
+                                        ControlVisibility::Always,
+                                        app.i18n.tr("Luôn hiện", "Always"),
+                                    );
+                                    ui.selectable_value(
+                                        &mut btn.visibility,
+                                        ControlVisibility::InGameOnly,
+                                        app.i18n.tr("Trong game", "In-Game"),
+                                    );
+                                    ui.selectable_value(
+                                        &mut btn.visibility,
+                                        ControlVisibility::GuiOnly,
+                                        app.i18n.tr("Trong GUI", "GUI Only"),
+                                    );
 
                                     let size_lbl = ui.label(app.i18n.tr("Cỡ:", "Size:"));
                                     ui.add(
@@ -1535,6 +1968,407 @@ fn render_edit_mode_canvas(app: &mut LauncherAppState, ui: &mut egui::Ui, canvas
         });
 }
 
+fn send_vk_key_press(
+    app: &mut LauncherAppState,
+    session: Option<&MobileSessionHandle>,
+    keycode: i32,
+    normal_ch: Option<char>,
+    shifted_ch: Option<char>,
+) {
+    let shift = app.mobile_game.kb_shift.is_active();
+    let ctrl = app.mobile_game.kb_ctrl.is_active();
+    let alt = app.mobile_game.kb_alt.is_active();
+    if let Some(sess) = session {
+        if shift {
+            sess.send(MobileInputEvent::Key {
+                keycode: GLFW_KEY_LEFT_SHIFT,
+                down: true,
+            });
+        }
+        if ctrl {
+            sess.send(MobileInputEvent::Key {
+                keycode: GLFW_KEY_LEFT_CONTROL,
+                down: true,
+            });
+        }
+        if alt {
+            sess.send(MobileInputEvent::Key {
+                keycode: GLFW_KEY_LEFT_ALT,
+                down: true,
+            });
+        }
+        sess.send(MobileInputEvent::Key {
+            keycode,
+            down: true,
+        });
+        if !ctrl && !alt {
+            let chosen = if shift {
+                shifted_ch.or(normal_ch)
+            } else {
+                normal_ch
+            };
+            if let Some(ch) = chosen {
+                let mods = if shift { 1 } else { 0 };
+                sess.send(MobileInputEvent::Char { ch, mods });
+            }
+        }
+        app.mobile_game.pending_release_keys.push(keycode);
+        if shift {
+            app.mobile_game
+                .pending_release_keys
+                .push(GLFW_KEY_LEFT_SHIFT);
+        }
+        if ctrl {
+            app.mobile_game
+                .pending_release_keys
+                .push(GLFW_KEY_LEFT_CONTROL);
+        }
+        if alt {
+            app.mobile_game.pending_release_keys.push(GLFW_KEY_LEFT_ALT);
+        }
+    }
+    app.mobile_game.kb_shift.consume_oneshot();
+    app.mobile_game.kb_ctrl.consume_oneshot();
+    app.mobile_game.kb_alt.consume_oneshot();
+}
+
+fn send_vk_combo(
+    app: &mut LauncherAppState,
+    session: Option<&MobileSessionHandle>,
+    mod_key: i32,
+    key: i32,
+) {
+    if let Some(sess) = session {
+        sess.send(MobileInputEvent::Key {
+            keycode: mod_key,
+            down: true,
+        });
+        sess.send(MobileInputEvent::Key {
+            keycode: key,
+            down: true,
+        });
+        app.mobile_game.pending_release_keys.push(key);
+        app.mobile_game.pending_release_keys.push(mod_key);
+    }
+}
+
+fn render_virtual_keyboard_panel(
+    app: &mut LauncherAppState,
+    ctx: &egui::Context,
+    canvas: Rect,
+    session: Option<&MobileSessionHandle>,
+) {
+    let kb_rect = virtual_keyboard_rect(canvas);
+    egui::Area::new(Id::unique("thk_mobile_virtual_keyboard"))
+        .order(Order::Foreground)
+        .fixed_pos(kb_rect.min)
+        .show(ctx, |ui| {
+            let dark = ui.visuals().dark_mode;
+            let fill = if dark {
+                Color32::from_rgba_unmultiplied(11, 17, 29, 238)
+            } else {
+                Color32::from_rgba_unmultiplied(245, 250, 255, 244)
+            };
+            Frame::NONE
+                .fill(fill)
+                .stroke(Stroke::new(
+                    1.3,
+                    if dark {
+                        ACCENT_CYAN
+                    } else {
+                        BORDER_DARK_CONTOUR
+                    },
+                ))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_min_size(kb_rect.size() - vec2(12.0, 12.0));
+                    ui.set_max_size(kb_rect.size() - vec2(12.0, 12.0));
+                    ui.spacing_mut().item_spacing = vec2(3.0, 4.0);
+
+                    let row_h = ((kb_rect.height() - 28.0) / 5.0).clamp(26.0, 40.0);
+                    let inner_w = (kb_rect.width() - 16.0).max(200.0);
+
+                    if !app.mobile_game.kb_fn_layer {
+                        const ROW1: &[(&str, &str, i32, char, char)] = &[
+                            ("1", "!", GLFW_KEY_1, '1', '!'),
+                            ("2", "@", GLFW_KEY_2, '2', '@'),
+                            ("3", "#", GLFW_KEY_3, '3', '#'),
+                            ("4", "$", GLFW_KEY_4, '4', '$'),
+                            ("5", "%", GLFW_KEY_5, '5', '%'),
+                            ("6", "^", GLFW_KEY_6, '6', '^'),
+                            ("7", "&", GLFW_KEY_7, '7', '&'),
+                            ("8", "*", GLFW_KEY_8, '8', '*'),
+                            ("9", "(", GLFW_KEY_9, '9', '('),
+                            ("0", ")", GLFW_KEY_0, '0', ')'),
+                            ("-", "_", GLFW_KEY_MINUS, '-', '_'),
+                            ("=", "+", GLFW_KEY_EQUAL, '=', '+'),
+                        ];
+                        const ROW2: &[(&str, i32, char, char)] = &[
+                            ("q", GLFW_KEY_Q, 'q', 'Q'),
+                            ("w", GLFW_KEY_W, 'w', 'W'),
+                            ("e", GLFW_KEY_E, 'e', 'E'),
+                            ("r", GLFW_KEY_R, 'r', 'R'),
+                            ("t", GLFW_KEY_T, 't', 'T'),
+                            ("y", GLFW_KEY_Y, 'y', 'Y'),
+                            ("u", GLFW_KEY_U, 'u', 'U'),
+                            ("i", GLFW_KEY_I, 'i', 'I'),
+                            ("o", GLFW_KEY_O, 'o', 'O'),
+                            ("p", GLFW_KEY_P, 'p', 'P'),
+                        ];
+                        const ROW3: &[(&str, i32, char, char)] = &[
+                            ("a", GLFW_KEY_A, 'a', 'A'),
+                            ("s", GLFW_KEY_S, 's', 'S'),
+                            ("d", GLFW_KEY_D, 'd', 'D'),
+                            ("f", GLFW_KEY_F, 'f', 'F'),
+                            ("g", GLFW_KEY_G, 'g', 'G'),
+                            ("h", GLFW_KEY_H, 'h', 'H'),
+                            ("j", GLFW_KEY_J, 'j', 'J'),
+                            ("k", GLFW_KEY_K, 'k', 'K'),
+                            ("l", GLFW_KEY_L, 'l', 'L'),
+                            ("/", GLFW_KEY_SLASH, '/', '?'),
+                        ];
+                        const ROW4: &[(&str, i32, char, char)] = &[
+                            ("z", GLFW_KEY_Z, 'z', 'Z'),
+                            ("x", GLFW_KEY_X, 'x', 'X'),
+                            ("c", GLFW_KEY_C, 'c', 'C'),
+                            ("v", GLFW_KEY_V, 'v', 'V'),
+                            ("b", GLFW_KEY_B, 'b', 'B'),
+                            ("n", GLFW_KEY_N, 'n', 'N'),
+                            ("m", GLFW_KEY_M, 'm', 'M'),
+                            (",", GLFW_KEY_COMMA, ',', '<'),
+                            (".", GLFW_KEY_PERIOD, '.', '>'),
+                        ];
+
+                        let shifted = app.mobile_game.kb_shift.is_active();
+                        ui.horizontal(|ui| {
+                            let kw =
+                                (inner_w - 3.0 * (ROW1.len() as f32)) / (ROW1.len() as f32 + 1.0);
+                            if ui
+                                .add_sized([kw, row_h], egui::Button::new("ESC"))
+                                .clicked()
+                            {
+                                send_vk_key_press(app, session, GLFW_KEY_ESCAPE, None, None);
+                            }
+                            for &(lo, hi, kc, c_lo, c_hi) in ROW1 {
+                                let lbl = if shifted { hi } else { lo };
+                                if ui.add_sized([kw, row_h], egui::Button::new(lbl)).clicked() {
+                                    send_vk_key_press(app, session, kc, Some(c_lo), Some(c_hi));
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let kw = (inner_w - 3.0 * 10.0) / 11.2;
+                            if ui
+                                .add_sized([kw * 1.1, row_h], egui::Button::new("Tab"))
+                                .clicked()
+                            {
+                                send_vk_key_press(app, session, GLFW_KEY_TAB, None, None);
+                            }
+                            for &(_, kc, c_lo, c_hi) in ROW2 {
+                                let lbl = if shifted {
+                                    c_hi.to_string()
+                                } else {
+                                    c_lo.to_string()
+                                };
+                                if ui.add_sized([kw, row_h], egui::Button::new(lbl)).clicked() {
+                                    send_vk_key_press(app, session, kc, Some(c_lo), Some(c_hi));
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let kw = (inner_w - 3.0 * 10.0) / 11.3;
+                            for &(_, kc, c_lo, c_hi) in ROW3 {
+                                let lbl = if shifted {
+                                    c_hi.to_string()
+                                } else {
+                                    c_lo.to_string()
+                                };
+                                if ui.add_sized([kw, row_h], egui::Button::new(lbl)).clicked() {
+                                    send_vk_key_press(app, session, kc, Some(c_lo), Some(c_hi));
+                                }
+                            }
+                            if ui
+                                .add_sized([kw * 1.25, row_h], egui::Button::new("⌫"))
+                                .clicked()
+                            {
+                                send_vk_key_press(app, session, GLFW_KEY_BACKSPACE, None, None);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let kw = (inner_w - 3.0 * 10.0) / 11.4;
+                            let shift_lbl = match app.mobile_game.kb_shift {
+                                StickyModState::Off => "Shift",
+                                StickyModState::OneShot => "SHIFT",
+                                StickyModState::Locked => "CAPS",
+                            };
+                            if ui
+                                .add_sized(
+                                    [kw * 1.35, row_h],
+                                    egui::Button::new(shift_lbl).selected(shifted),
+                                )
+                                .clicked()
+                            {
+                                app.mobile_game.kb_shift = app.mobile_game.kb_shift.cycle();
+                            }
+                            for &(_, kc, c_lo, c_hi) in ROW4 {
+                                let lbl = if shifted {
+                                    c_hi.to_string()
+                                } else {
+                                    c_lo.to_string()
+                                };
+                                if ui.add_sized([kw, row_h], egui::Button::new(lbl)).clicked() {
+                                    send_vk_key_press(app, session, kc, Some(c_lo), Some(c_hi));
+                                }
+                            }
+                            if ui
+                                .add_sized([kw * 1.25, row_h], egui::Button::new("Enter"))
+                                .clicked()
+                            {
+                                send_vk_key_press(app, session, GLFW_KEY_ENTER, None, None);
+                            }
+                        });
+                    } else {
+                        const FN_ROW: &[(&str, i32)] = &[
+                            ("F1", GLFW_KEY_F1),
+                            ("F2", GLFW_KEY_F2),
+                            ("F3", GLFW_KEY_F3),
+                            ("F4", GLFW_KEY_F4),
+                            ("F5", GLFW_KEY_F5),
+                            ("F6", GLFW_KEY_F6),
+                            ("F7", GLFW_KEY_F7),
+                            ("F8", GLFW_KEY_F8),
+                            ("F9", GLFW_KEY_F9),
+                            ("F10", GLFW_KEY_F10),
+                            ("F11", GLFW_KEY_F11),
+                            ("F12", GLFW_KEY_F12),
+                        ];
+                        ui.horizontal(|ui| {
+                            let kw = (inner_w - 3.0 * 11.0) / 12.0;
+                            for &(lbl, kc) in FN_ROW {
+                                if ui.add_sized([kw, row_h], egui::Button::new(lbl)).clicked() {
+                                    send_vk_key_press(app, session, kc, None, None);
+                                }
+                            }
+                        });
+                        const SYM_ROW: &[(&str, i32, char, char)] = &[
+                            ("`", GLFW_KEY_GRAVE_ACCENT, '`', '~'),
+                            ("[", GLFW_KEY_LEFT_BRACKET, '[', '{'),
+                            ("]", GLFW_KEY_RIGHT_BRACKET, ']', '}'),
+                            ("\\", GLFW_KEY_BACKSLASH, '\\', '|'),
+                            (";", GLFW_KEY_SEMICOLON, ';', ':'),
+                            ("'", GLFW_KEY_APOSTROPHE, '\'', '"'),
+                            ("Ins", GLFW_KEY_INSERT, '\0', '\0'),
+                            ("Del", GLFW_KEY_DELETE, '\0', '\0'),
+                            ("Home", GLFW_KEY_HOME, '\0', '\0'),
+                            ("End", GLFW_KEY_END, '\0', '\0'),
+                        ];
+                        ui.horizontal(|ui| {
+                            let kw = (inner_w - 3.0 * 9.0) / 10.0;
+                            for &(lbl, kc, c_lo, c_hi) in SYM_ROW {
+                                if ui.add_sized([kw, row_h], egui::Button::new(lbl)).clicked() {
+                                    let opt_lo = (c_lo != '\0').then_some(c_lo);
+                                    let opt_hi = (c_hi != '\0').then_some(c_hi);
+                                    send_vk_key_press(app, session, kc, opt_lo, opt_hi);
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let kw = (inner_w - 3.0 * 7.0) / 8.0;
+                            for (lbl, m, k) in [
+                                ("F3+G", GLFW_KEY_F3, GLFW_KEY_G),
+                                ("F3+B", GLFW_KEY_F3, GLFW_KEY_B),
+                                ("F3+H", GLFW_KEY_F3, GLFW_KEY_H),
+                                ("F3+A", GLFW_KEY_F3, GLFW_KEY_A),
+                                ("Ctrl+A", GLFW_KEY_LEFT_CONTROL, GLFW_KEY_A),
+                                ("Ctrl+C", GLFW_KEY_LEFT_CONTROL, GLFW_KEY_C),
+                                ("Ctrl+V", GLFW_KEY_LEFT_CONTROL, GLFW_KEY_V),
+                            ] {
+                                if ui.add_sized([kw, row_h], egui::Button::new(lbl)).clicked() {
+                                    send_vk_combo(app, session, m, k);
+                                }
+                            }
+                            if ui.add_sized([kw, row_h], egui::Button::new("⌫")).clicked() {
+                                send_vk_key_press(app, session, GLFW_KEY_BACKSPACE, None, None);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let kw = (inner_w - 3.0 * 6.0) / 7.0;
+                            for (lbl, kc) in [
+                                ("PgUp", GLFW_KEY_PAGE_UP),
+                                ("PgDn", GLFW_KEY_PAGE_DOWN),
+                                ("←", GLFW_KEY_LEFT),
+                                ("↑", GLFW_KEY_UP),
+                                ("↓", GLFW_KEY_DOWN),
+                                ("→", GLFW_KEY_RIGHT),
+                                ("Enter", GLFW_KEY_ENTER),
+                            ] {
+                                if ui.add_sized([kw, row_h], egui::Button::new(lbl)).clicked() {
+                                    send_vk_key_press(app, session, kc, None, None);
+                                }
+                            }
+                        });
+                    }
+
+                    ui.horizontal(|ui| {
+                        let unit = (inner_w - 18.0) / 10.0;
+                        let layer_lbl = if app.mobile_game.kb_fn_layer {
+                            "ABC"
+                        } else {
+                            "Fn/Sym"
+                        };
+                        if ui
+                            .add_sized([unit * 1.4, row_h], egui::Button::new(layer_lbl))
+                            .clicked()
+                        {
+                            app.mobile_game.kb_fn_layer = !app.mobile_game.kb_fn_layer;
+                        }
+                        if ui
+                            .add_sized(
+                                [unit * 1.2, row_h],
+                                egui::Button::new("Ctrl")
+                                    .selected(app.mobile_game.kb_ctrl.is_active()),
+                            )
+                            .clicked()
+                        {
+                            app.mobile_game.kb_ctrl = app.mobile_game.kb_ctrl.cycle();
+                        }
+                        if ui
+                            .add_sized(
+                                [unit * 1.1, row_h],
+                                egui::Button::new("Alt")
+                                    .selected(app.mobile_game.kb_alt.is_active()),
+                            )
+                            .clicked()
+                        {
+                            app.mobile_game.kb_alt = app.mobile_game.kb_alt.cycle();
+                        }
+                        if ui
+                            .add_sized([unit * 3.8, row_h], egui::Button::new("Space"))
+                            .clicked()
+                        {
+                            send_vk_key_press(app, session, GLFW_KEY_SPACE, Some(' '), Some(' '));
+                        }
+                        if ui
+                            .add_sized([unit * 1.3, row_h], egui::Button::new("Chat"))
+                            .clicked()
+                        {
+                            app.mobile_game.chat_bar_open = !app.mobile_game.chat_bar_open;
+                            if app.mobile_game.chat_bar_open {
+                                app.mobile_game.chat_bar_just_opened = true;
+                            }
+                        }
+                        if ui
+                            .add_sized([unit * 1.2, row_h], egui::Button::new("Đóng"))
+                            .clicked()
+                        {
+                            app.mobile_game.virtual_keyboard_open = false;
+                        }
+                    });
+                });
+        });
+}
+
 fn render_inline_chat_bar(
     app: &mut LauncherAppState,
     ctx: &egui::Context,
@@ -1579,14 +2413,19 @@ fn render_inline_chat_bar(
                         } else {
                             (canvas.width() * 0.46).clamp(140.0, 420.0)
                         };
-                        let edit_resp = ui.add(
-                            egui::TextEdit::singleline(&mut app.mobile_game.chat_draft)
-                                .hint_text(
-                                    app.i18n
-                                        .tr("Nhập chat hoặc /lệnh...", "Type chat or /command..."),
-                                )
-                                .desired_width(width),
-                        );
+                        let edit_resp =
+                            ui.add(
+                                egui::TextEdit::singleline(&mut app.mobile_game.chat_draft)
+                                    .hint_text(app.i18n.tr(
+                                        "Nhập văn bản hoặc /lệnh...",
+                                        "Type text or /command...",
+                                    ))
+                                    .desired_width(width),
+                            );
+                        if app.mobile_game.chat_bar_just_opened {
+                            edit_resp.request_focus();
+                            app.mobile_game.chat_bar_just_opened = false;
+                        }
                         let enter_pressed =
                             edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let send_clicked = ui
@@ -1596,22 +2435,29 @@ fn render_inline_chat_bar(
                                     .strong(),
                             )
                             .clicked();
+                        ui.checkbox(
+                            &mut app.mobile_game.chat_send_enter,
+                            app.i18n.tr("Enter", "Enter"),
+                        );
 
-                        if (enter_pressed || send_clicked)
-                            && !app.mobile_game.chat_draft.trim().is_empty()
+                        if (enter_pressed || send_clicked) && !app.mobile_game.chat_draft.is_empty()
                         {
                             let msg = std::mem::take(&mut app.mobile_game.chat_draft);
                             if let Some(sess) = session {
                                 for ch in msg.chars() {
                                     sess.send(MobileInputEvent::Char { ch, mods: 0 });
                                 }
-                                sess.send(MobileInputEvent::Key {
-                                    keycode: GLFW_KEY_ENTER,
-                                    down: true,
-                                });
-                                app.mobile_game.pending_release_keys.push(GLFW_KEY_ENTER);
+                                if app.mobile_game.chat_send_enter {
+                                    sess.send(MobileInputEvent::Key {
+                                        keycode: GLFW_KEY_ENTER,
+                                        down: true,
+                                    });
+                                    app.mobile_game.pending_release_keys.push(GLFW_KEY_ENTER);
+                                }
                             }
-                            app.mobile_game.chat_bar_open = false;
+                            if app.mobile_game.chat_send_enter {
+                                app.mobile_game.chat_bar_open = false;
+                            }
                         }
 
                         if ui.button("X").clicked() {
@@ -1669,7 +2515,23 @@ fn render_inline_log_overlay(app: &LauncherAppState, ctx: &egui::Context, canvas
                         .id_salt("mobile_inline_log_scroll")
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
-                            if let Some(lines) = app.home.instance_logs.values().last() {
+                            let active_key = app
+                                .instance_supervisor
+                                .active_mobile_session()
+                                .map(|(k, _)| k);
+                            let lines_opt = active_key
+                                .as_ref()
+                                .and_then(|k| app.home.instance_logs.get(k))
+                                .or_else(|| {
+                                    app.home.selected_profile_id.as_deref().and_then(|pid| {
+                                        app.home
+                                            .instance_logs
+                                            .iter()
+                                            .find(|(k, _)| k.profile_id == pid)
+                                            .map(|(_, v)| v)
+                                    })
+                                });
+                            if let Some(lines) = lines_opt {
                                 let start = lines.len().saturating_sub(80);
                                 for line in &lines[start..] {
                                     ui.label(
@@ -1949,8 +2811,27 @@ pub fn render_mobile_floating_menu(app: &mut LauncherAppState, ctx: &egui::Conte
                                             sens_resp.labelled_by(sens_lbl.id);
                                             if stopped {
                                                 let _ = app.mobile_controls.save(&app.paths.root);
+                                                app.notify_mobile_controls_reloaded();
                                             }
                                         });
+
+                                        let kb_lbl = if app.mobile_game.virtual_keyboard_open {
+                                            app.i18n.tr("Ẩn Bàn Phím Ảo", "Hide Virtual Keyboard")
+                                        } else {
+                                            app.i18n.tr("Bàn Phím Ảo", "Virtual Keyboard")
+                                        };
+                                        if ui
+                                            .add_sized(
+                                                [ui.available_width(), 26.0],
+                                                egui::Button::new(kb_lbl),
+                                            )
+                                            .clicked()
+                                        {
+                                            app.click_sfx();
+                                            app.mobile_game.virtual_keyboard_open =
+                                                !app.mobile_game.virtual_keyboard_open;
+                                            app.mobile_game.floating_menu_expanded = false;
+                                        }
 
                                         let edit_lbl = if app.mobile_game.edit_mode {
                                             app.i18n.tr(
@@ -1972,10 +2853,18 @@ pub fn render_mobile_floating_menu(app: &mut LauncherAppState, ctx: &egui::Conte
                                             if app.mobile_game.edit_mode {
                                                 app.save_mobile_controls_with_toast();
                                                 app.mobile_game.edit_mode = false;
+                                                if game_running {
+                                                    crate::dialogs::sync_mobile_game_surface_front(
+                                                        true,
+                                                    );
+                                                }
                                             } else {
                                                 app.mobile_game.controls_hidden = false;
                                                 app.mobile_game.edit_mode = true;
                                                 app.mobile_game.selected_btn_idx = Some(0);
+                                                crate::dialogs::sync_mobile_game_surface_front(
+                                                    false,
+                                                );
                                             }
                                             app.mobile_game.floating_menu_expanded = false;
                                         }
@@ -2059,9 +2948,22 @@ pub fn render_mobile_floating_menu(app: &mut LauncherAppState, ctx: &egui::Conte
 }
 
 impl LauncherAppState {
+    pub fn notify_mobile_controls_reloaded(&self) {
+        if let Some((_, sess)) = self.instance_supervisor.active_mobile_session() {
+            sess.notify_overlay_reload();
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = thk_core::android_bridge_send_cmd(&serde_json::json!({
+                "op": "reload_mobile_controls"
+            }));
+        }
+    }
+
     pub fn save_mobile_controls_with_toast(&mut self) {
         match self.mobile_controls.save(&self.paths.root) {
             Ok(()) => {
+                self.notify_mobile_controls_reloaded();
                 let msg = self
                     .i18n
                     .tr(
@@ -2081,8 +2983,15 @@ impl LauncherAppState {
             .active_mobile_session()
             .map(|(_, s)| s);
         self.mobile_game.reset_transient_inputs(session.as_ref());
+        if cfg!(target_os = "android") && hub_visible && session.is_none() {
+            self.mobile_game.edit_mode = false;
+            self.mobile_game.screen_open = false;
+            self.mobile_game.hub_visible_over_game = false;
+            crate::dialogs::sync_mobile_game_surface_front(false);
+            return;
+        }
         self.mobile_game.hub_visible_over_game = hub_visible;
-        crate::dialogs::sync_mobile_game_surface_front(!hub_visible);
+        crate::dialogs::sync_mobile_game_surface_front(!hub_visible && !self.mobile_game.edit_mode);
     }
 
     pub fn open_mobile_game_screen(&mut self, edit_immediately: bool) {
@@ -2093,7 +3002,7 @@ impl LauncherAppState {
             self.mobile_game.controls_hidden = false;
             self.mobile_game.selected_btn_idx = Some(0);
         }
-        crate::dialogs::sync_mobile_game_surface_front(true);
+        crate::dialogs::sync_mobile_game_surface_front(!edit_immediately);
     }
 
     pub fn is_mobile_game_viewport_transparent(&self) -> bool {

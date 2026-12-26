@@ -1925,7 +1925,8 @@ fn font_scale_extremes_from_min_to_max_never_break_layout() {
 #[test]
 fn android_safe_area_insets_and_free_autorotate_keep_edge_buttons_clear() {
     use thk_core::mobile_controls::{
-        ControlBinding, ControlShape, MobileControlButton, GLFW_KEY_E, GLFW_KEY_F3,
+        ControlBinding, ControlShape, ControlVisibility, MobileControlButton, GLFW_KEY_E,
+        GLFW_KEY_F3,
     };
     use thk_core::models::{AppSettings, MobileOrientationMode};
 
@@ -2085,6 +2086,7 @@ fn android_safe_area_insets_and_free_autorotate_keep_edge_buttons_clear() {
             scale: 1.0,
             opacity: 0.85,
             toggle_mode: false,
+            visibility: ControlVisibility::Always,
             shape: ControlShape::Round,
             binding: ControlBinding::Key {
                 primary: GLFW_KEY_F3,
@@ -2101,6 +2103,7 @@ fn android_safe_area_insets_and_free_autorotate_keep_edge_buttons_clear() {
             scale: 1.0,
             opacity: 0.85,
             toggle_mode: false,
+            visibility: ControlVisibility::Always,
             shape: ControlShape::Round,
             binding: ControlBinding::Key {
                 primary: GLFW_KEY_E,

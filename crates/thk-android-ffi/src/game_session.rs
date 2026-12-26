@@ -68,7 +68,6 @@ struct GameClassRefs {
     release_bridge_window: jmethodID,
     setup_exit_method: jmethodID,
     logger_cls: jclass,
-    cb_cls: jclass,
     vm_launcher_cls: jclass,
     string_cls: jclass,
 }
@@ -78,6 +77,7 @@ unsafe impl Sync for GameClassRefs {}
 
 #[derive(Clone, Copy)]
 struct GameRuntimeHandles {
+    cb_cls: jclass,
     logger_begin: jmethodID,
     logger_append: jmethodID,
     cb_attach_context: jmethodID,
@@ -95,6 +95,9 @@ struct GameRuntimeHandles {
     cb_send_mouse_button: jmethodID,
     cb_send_scroll: jmethodID,
     cb_send_screen_size: jmethodID,
+    cb_set_window_attrib: Option<jmethodID>,
+    cb_set_gamepad_button: Option<jmethodID>,
+    cb_set_gamepad_axis: Option<jmethodID>,
     launch_jvm: jmethodID,
 }
 
@@ -232,47 +235,52 @@ pub(crate) unsafe fn update_game_surface(
     }
     cvar.notify_all();
 
-    if slot.bridge_window_ready
-        && BRIDGE_LOADED.load(Ordering::Acquire)
-        && !slot.surface_ref.is_null()
-        && is_surface_valid(env, slot.surface_ref)
-    {
+    if slot.bridge_window_ready && BRIDGE_LOADED.load(Ordering::Acquire) {
         if let Some(classes) = GAME_CLASSES.get() {
-            let _ = call_static_void_method(
-                env,
-                classes.jre_utils_cls,
-                classes.setup_bridge_window,
-                &[jval_obj(slot.surface_ref)],
-            );
-            if width > 0 && height > 0 {
-                if let Some(rt) = GAME_RUNTIME.get() {
-                    let cur_phys_w = get_static_int_field(env, classes.cb_cls, rt.f_physical_width);
-                    let cur_phys_h =
-                        get_static_int_field(env, classes.cb_cls, rt.f_physical_height);
-                    if cur_phys_w != width || cur_phys_h != height {
-                        let cur_win_w =
-                            get_static_int_field(env, classes.cb_cls, rt.f_window_width);
-                        let (new_win_w, new_win_h) =
-                            compute_scaled_window_size(cur_win_w, cur_phys_w, width, height);
-                        set_static_int_field(env, classes.cb_cls, rt.f_physical_width, width);
-                        set_static_int_field(env, classes.cb_cls, rt.f_physical_height, height);
-                        set_static_int_field(env, classes.cb_cls, rt.f_window_width, new_win_w);
-                        set_static_int_field(env, classes.cb_cls, rt.f_window_height, new_win_h);
-                        let _ = call_static_void_method(
-                            env,
-                            classes.cb_cls,
-                            rt.cb_send_screen_size,
-                            &[jval_int(new_win_w), jval_int(new_win_h)],
-                        );
+            if slot.surface_ref.is_null() {
+                let _ = call_static_void_method(
+                    env,
+                    classes.jre_utils_cls,
+                    classes.release_bridge_window,
+                    &[],
+                );
+                drop(slot);
+                append_bootstrap_log(Some(env), None, "surface detached (releaseBridgeWindow)");
+            } else if is_surface_valid(env, slot.surface_ref) {
+                let _ = call_static_void_method(
+                    env,
+                    classes.jre_utils_cls,
+                    classes.setup_bridge_window,
+                    &[jval_obj(slot.surface_ref)],
+                );
+                if width > 0 && height > 0 {
+                    if let Some(rt) = GAME_RUNTIME.get() {
+                        let cur_phys_w = get_static_int_field(env, rt.cb_cls, rt.f_physical_width);
+                        let cur_phys_h = get_static_int_field(env, rt.cb_cls, rt.f_physical_height);
+                        if cur_phys_w != width || cur_phys_h != height {
+                            let cur_win_w = get_static_int_field(env, rt.cb_cls, rt.f_window_width);
+                            let (new_win_w, new_win_h) =
+                                compute_scaled_window_size(cur_win_w, cur_phys_w, width, height);
+                            set_static_int_field(env, rt.cb_cls, rt.f_physical_width, width);
+                            set_static_int_field(env, rt.cb_cls, rt.f_physical_height, height);
+                            set_static_int_field(env, rt.cb_cls, rt.f_window_width, new_win_w);
+                            set_static_int_field(env, rt.cb_cls, rt.f_window_height, new_win_h);
+                            let _ = call_static_void_method(
+                                env,
+                                rt.cb_cls,
+                                rt.cb_send_screen_size,
+                                &[jval_int(new_win_w), jval_int(new_win_h)],
+                            );
+                        }
                     }
                 }
+                drop(slot);
+                append_bootstrap_log(
+                    Some(env),
+                    None,
+                    &format!("late surface bound (valid=true, phys={width}x{height})"),
+                );
             }
-            drop(slot);
-            append_bootstrap_log(
-                Some(env),
-                None,
-                &format!("late surface bound (valid=true, phys={width}x{height})"),
-            );
         }
     }
 }
@@ -295,7 +303,7 @@ pub(crate) unsafe fn notify_jvm_exit(env_hint: Option<*mut JNIEnv>, code: i32) {
     if let Ok(mut guard) = CONTROL_WRITER.lock() {
         if let Some(mut stream) = guard.take() {
             let _ = stream.flush();
-            let _ = stream.shutdown(Shutdown::Both);
+            let _ = stream.shutdown(Shutdown::Write);
         }
     }
 
@@ -321,6 +329,9 @@ pub(crate) unsafe fn notify_jvm_exit(env_hint: Option<*mut JNIEnv>, code: i32) {
         }
     }
 
+    // Give :main a brief grace window to drain the final EXIT line and log tail before process teardown.
+    thread::sleep(Duration::from_millis(120));
+    JVM_STARTED.store(false, Ordering::Release);
     let _ = libc::kill(libc::getpid(), libc::SIGKILL);
 }
 
@@ -364,7 +375,6 @@ unsafe fn ensure_game_class_refs(env: *mut JNIEnv) -> Option<GameClassRefs> {
     )?;
 
     let logger_cls = find_global_class(env, c"net/kdt/pojavlaunch/Logger")?;
-    let cb_cls = find_global_class(env, c"org/lwjgl/glfw/CallbackBridge")?;
     let vm_launcher_cls = find_global_class(env, c"com/oracle/dalvik/VMLauncher")?;
     let string_cls = find_global_class(env, c"java/lang/String")?;
 
@@ -381,7 +391,6 @@ unsafe fn ensure_game_class_refs(env: *mut JNIEnv) -> Option<GameClassRefs> {
         release_bridge_window,
         setup_exit_method,
         logger_cls,
-        cb_cls,
         vm_launcher_cls,
         string_cls,
     };
@@ -397,7 +406,12 @@ unsafe fn ensure_game_runtime_handles(
         return Some(cached);
     }
 
+    // Resolve CallbackBridge ONLY after libpojavexec.so is loaded so its static initializer
+    // creates valid native gamepad byte/float buffers without UnsatisfiedLinkError.
+    let cb_cls = find_global_class(env, c"org/lwjgl/glfw/CallbackBridge")?;
+
     let handles = GameRuntimeHandles {
+        cb_cls,
         logger_begin: get_static_method_id(
             env,
             classes.logger_cls,
@@ -412,49 +426,37 @@ unsafe fn ensure_game_runtime_handles(
         )?,
         cb_attach_context: get_static_method_id(
             env,
-            classes.cb_cls,
+            cb_cls,
             c"attachContext",
             c"(Landroid/content/Context;)V",
         )?,
-        f_window_width: get_static_field_id(env, classes.cb_cls, c"windowWidth", c"I")?,
-        f_window_height: get_static_field_id(env, classes.cb_cls, c"windowHeight", c"I")?,
-        f_physical_width: get_static_field_id(env, classes.cb_cls, c"physicalWidth", c"I")?,
-        f_physical_height: get_static_field_id(env, classes.cb_cls, c"physicalHeight", c"I")?,
-        f_mouse_x: get_static_field_id(env, classes.cb_cls, c"mouseX", c"F")?,
-        f_mouse_y: get_static_field_id(env, classes.cb_cls, c"mouseY", c"F")?,
+        f_window_width: get_static_field_id(env, cb_cls, c"windowWidth", c"I")?,
+        f_window_height: get_static_field_id(env, cb_cls, c"windowHeight", c"I")?,
+        f_physical_width: get_static_field_id(env, cb_cls, c"physicalWidth", c"I")?,
+        f_physical_height: get_static_field_id(env, cb_cls, c"physicalHeight", c"I")?,
+        f_mouse_x: get_static_field_id(env, cb_cls, c"mouseX", c"F")?,
+        f_mouse_y: get_static_field_id(env, cb_cls, c"mouseY", c"F")?,
         cb_set_use_input_stack_queue: get_static_method_id(
             env,
-            classes.cb_cls,
+            cb_cls,
             c"nativeSetUseInputStackQueue",
             c"(Z)V",
         )?,
-        cb_send_char: get_static_method_id(env, classes.cb_cls, c"nativeSendChar", c"(C)Z")?,
-        cb_send_char_mods: get_static_method_id(
-            env,
-            classes.cb_cls,
-            c"nativeSendCharMods",
-            c"(CI)Z",
-        )?,
-        cb_send_key: get_static_method_id(env, classes.cb_cls, c"nativeSendKey", c"(IIII)V")?,
-        cb_send_cursor_pos: get_static_method_id(
-            env,
-            classes.cb_cls,
-            c"nativeSendCursorPos",
-            c"(FF)V",
-        )?,
+        cb_send_char: get_static_method_id(env, cb_cls, c"nativeSendChar", c"(C)Z")?,
+        cb_send_char_mods: get_static_method_id(env, cb_cls, c"nativeSendCharMods", c"(CI)Z")?,
+        cb_send_key: get_static_method_id(env, cb_cls, c"nativeSendKey", c"(IIII)V")?,
+        cb_send_cursor_pos: get_static_method_id(env, cb_cls, c"nativeSendCursorPos", c"(FF)V")?,
         cb_send_mouse_button: get_static_method_id(
             env,
-            classes.cb_cls,
+            cb_cls,
             c"nativeSendMouseButton",
             c"(III)V",
         )?,
-        cb_send_scroll: get_static_method_id(env, classes.cb_cls, c"nativeSendScroll", c"(DD)V")?,
-        cb_send_screen_size: get_static_method_id(
-            env,
-            classes.cb_cls,
-            c"nativeSendScreenSize",
-            c"(II)V",
-        )?,
+        cb_send_scroll: get_static_method_id(env, cb_cls, c"nativeSendScroll", c"(DD)V")?,
+        cb_send_screen_size: get_static_method_id(env, cb_cls, c"nativeSendScreenSize", c"(II)V")?,
+        cb_set_window_attrib: get_static_method_id(env, cb_cls, c"nativeSetWindowAttrib", c"(II)V"),
+        cb_set_gamepad_button: get_static_method_id(env, cb_cls, c"setGamepadButton", c"(IZ)V"),
+        cb_set_gamepad_axis: get_static_method_id(env, cb_cls, c"setGamepadAxis", c"(IF)V"),
         launch_jvm: get_static_method_id(
             env,
             classes.vm_launcher_cls,
@@ -658,14 +660,14 @@ unsafe fn execute_jvm_bootstrap(
 
     let _ = call_static_void_method(
         env,
-        classes.cb_cls,
+        rt.cb_cls,
         rt.cb_attach_context,
         &[jval_obj(args.app_context_ref)],
     );
-    set_static_int_field(env, classes.cb_cls, rt.f_window_width, window_w);
-    set_static_int_field(env, classes.cb_cls, rt.f_window_height, window_h);
-    set_static_int_field(env, classes.cb_cls, rt.f_physical_width, phys_w);
-    set_static_int_field(env, classes.cb_cls, rt.f_physical_height, phys_h);
+    set_static_int_field(env, rt.cb_cls, rt.f_window_width, window_w);
+    set_static_int_field(env, rt.cb_cls, rt.f_window_height, window_h);
+    set_static_int_field(env, rt.cb_cls, rt.f_physical_width, phys_w);
+    set_static_int_field(env, rt.cb_cls, rt.f_physical_height, phys_h);
     notify_grab_state(false);
 
     let rx_classes = *classes;
@@ -674,16 +676,26 @@ unsafe fn execute_jvm_bootstrap(
         .name("thk-input-rx".to_string())
         .spawn(move || run_input_receiver_loop(rx_sock, rx_classes, rx_rt));
 
-    load_openjdk_and_graphics_libraries(env, classes, &spec, &bridge_lib_dir);
+    load_openjdk_and_graphics_libraries(env, classes, &spec, &bridge_lib_dir)
+        .map_err(|e| (1, e))?;
     append_bootstrap_log(Some(env), Some(log_path), "openjdk loaded");
 
-    load_optional_bridge_so(
-        env,
-        classes,
-        &bridge_lib_dir,
-        spec.egl_lib.as_deref().unwrap_or(""),
-    );
-    load_optional_bridge_so(env, classes, &bridge_lib_dir, &spec.renderer_lib);
+    if let Some(egl) = spec.egl_lib.as_deref().filter(|s| !s.trim().is_empty()) {
+        if !load_optional_bridge_so(env, classes, &bridge_lib_dir, egl) {
+            return Err((1, format!("failed loading Android EGL library '{egl}'")));
+        }
+    }
+    if !spec.renderer_lib.trim().is_empty()
+        && !load_optional_bridge_so(env, classes, &bridge_lib_dir, &spec.renderer_lib)
+    {
+        return Err((
+            1,
+            format!(
+                "failed loading Android OpenGL renderer '{}'",
+                spec.renderer_lib
+            ),
+        ));
+    }
 
     let surface_valid_now = bind_surface_with_wait(
         env,
@@ -701,10 +713,16 @@ unsafe fn execute_jvm_bootstrap(
             "surface bound (valid={surface_valid_now}, window={window_w}x{window_h}, phys={phys_w}x{phys_h})"
         ),
     );
+    if !surface_valid_now {
+        return Err((
+            1,
+            "Android SurfaceView did not become valid within 15s timeout".to_string(),
+        ));
+    }
 
     let _ = call_static_void_method(
         env,
-        classes.cb_cls,
+        rt.cb_cls,
         rt.cb_set_use_input_stack_queue,
         &[jval_bool(true)],
     );
@@ -717,7 +735,12 @@ unsafe fn execute_jvm_bootstrap(
     if let Some(ref hook_path) = exit_hook_path {
         let _ = invoke_exit_hook_init(env, classes.jre_utils_cls, hook_path);
     }
-    let _ = call_jre_chdir(env, classes, &spec.instance_dir);
+    if call_jre_chdir(env, classes, &spec.instance_dir) != 0 {
+        return Err((
+            1,
+            format!("failed chdir into instance directory {}", spec.instance_dir),
+        ));
+    }
 
     let argv_array = strings_to_jobject_array(env, classes.string_cls, &spec.argv);
     if argv_array.is_null() {
@@ -797,10 +820,10 @@ unsafe fn bind_surface_with_wait(
         *phys_h = slot.height;
         *window_w = scaled_w;
         *window_h = scaled_h;
-        set_static_int_field(env, classes.cb_cls, rt.f_physical_width, *phys_w);
-        set_static_int_field(env, classes.cb_cls, rt.f_physical_height, *phys_h);
-        set_static_int_field(env, classes.cb_cls, rt.f_window_width, *window_w);
-        set_static_int_field(env, classes.cb_cls, rt.f_window_height, *window_h);
+        set_static_int_field(env, rt.cb_cls, rt.f_physical_width, *phys_w);
+        set_static_int_field(env, rt.cb_cls, rt.f_physical_height, *phys_h);
+        set_static_int_field(env, rt.cb_cls, rt.f_window_width, *window_w);
+        set_static_int_field(env, rt.cb_cls, rt.f_window_height, *window_h);
     }
 
     slot.bridge_window_ready = true;
@@ -853,7 +876,7 @@ fn run_input_receiver_loop(sock: TcpStream, classes: GameClassRefs, rt: GameRunt
                         if BRIDGE_LOADED.load(Ordering::Acquire) {
                             let _ = call_static_void_method(
                                 env,
-                                classes.cb_cls,
+                                rt.cb_cls,
                                 rt.cb_send_key,
                                 &[
                                     jval_int(keycode),
@@ -870,18 +893,21 @@ fn run_input_receiver_loop(sock: TcpStream, classes: GameClassRefs, rt: GameRunt
                         if BRIDGE_LOADED.load(Ordering::Acquire) {
                             let mut utf16 = [0u16; 2];
                             for unit in ch.encode_utf16(&mut utf16) {
-                                let _ = call_static_boolean_method(
+                                let handled = call_static_boolean_method(
                                     env,
-                                    classes.cb_cls,
+                                    rt.cb_cls,
                                     rt.cb_send_char_mods,
                                     &[jval_char(*unit), jval_int(mods)],
-                                );
-                                let _ = call_static_boolean_method(
-                                    env,
-                                    classes.cb_cls,
-                                    rt.cb_send_char,
-                                    &[jval_char(*unit)],
-                                );
+                                )
+                                .unwrap_or(false);
+                                if !handled {
+                                    let _ = call_static_boolean_method(
+                                        env,
+                                        rt.cb_cls,
+                                        rt.cb_send_char,
+                                        &[jval_char(*unit)],
+                                    );
+                                }
                             }
                         }
                     }
@@ -890,7 +916,7 @@ fn run_input_receiver_loop(sock: TcpStream, classes: GameClassRefs, rt: GameRunt
                     if BRIDGE_LOADED.load(Ordering::Acquire) {
                         let _ = call_static_void_method(
                             env,
-                            classes.cb_cls,
+                            rt.cb_cls,
                             rt.cb_send_mouse_button,
                             &[
                                 jval_int(button),
@@ -901,12 +927,12 @@ fn run_input_receiver_loop(sock: TcpStream, classes: GameClassRefs, rt: GameRunt
                     }
                 }
                 ParsedInputCmd::CursorPos { x, y } => {
-                    set_static_float_field(env, classes.cb_cls, rt.f_mouse_x, x);
-                    set_static_float_field(env, classes.cb_cls, rt.f_mouse_y, y);
+                    set_static_float_field(env, rt.cb_cls, rt.f_mouse_x, x);
+                    set_static_float_field(env, rt.cb_cls, rt.f_mouse_y, y);
                     if BRIDGE_LOADED.load(Ordering::Acquire) {
                         let _ = call_static_void_method(
                             env,
-                            classes.cb_cls,
+                            rt.cb_cls,
                             rt.cb_send_cursor_pos,
                             &[jval_float(x), jval_float(y)],
                         );
@@ -916,22 +942,59 @@ fn run_input_receiver_loop(sock: TcpStream, classes: GameClassRefs, rt: GameRunt
                     if BRIDGE_LOADED.load(Ordering::Acquire) {
                         let _ = call_static_void_method(
                             env,
-                            classes.cb_cls,
+                            rt.cb_cls,
                             rt.cb_send_scroll,
                             &[jval_double(dx), jval_double(dy)],
                         );
                     }
                 }
                 ParsedInputCmd::WindowSize { width, height } => {
-                    set_static_int_field(env, classes.cb_cls, rt.f_window_width, width);
-                    set_static_int_field(env, classes.cb_cls, rt.f_window_height, height);
+                    set_static_int_field(env, rt.cb_cls, rt.f_window_width, width);
+                    set_static_int_field(env, rt.cb_cls, rt.f_window_height, height);
                     if BRIDGE_LOADED.load(Ordering::Acquire) {
                         let _ = call_static_void_method(
                             env,
-                            classes.cb_cls,
+                            rt.cb_cls,
                             rt.cb_send_screen_size,
                             &[jval_int(width), jval_int(height)],
                         );
+                    }
+                }
+                ParsedInputCmd::WindowFocus { focused } => {
+                    if BRIDGE_LOADED.load(Ordering::Acquire) {
+                        if let Some(m_attrib) = rt.cb_set_window_attrib {
+                            // GLFW_FOCUSED = 0x00020001 = 131073
+                            let _ = call_static_void_method(
+                                env,
+                                rt.cb_cls,
+                                m_attrib,
+                                &[jval_int(131_073), jval_int(if focused { 1 } else { 0 })],
+                            );
+                        }
+                    }
+                }
+                ParsedInputCmd::GamepadButton { index, pressed } => {
+                    if BRIDGE_LOADED.load(Ordering::Acquire) {
+                        if let Some(m_btn) = rt.cb_set_gamepad_button {
+                            let _ = call_static_void_method(
+                                env,
+                                rt.cb_cls,
+                                m_btn,
+                                &[jval_int(index as i32), jval_bool(pressed)],
+                            );
+                        }
+                    }
+                }
+                ParsedInputCmd::GamepadAxis { index, value } => {
+                    if BRIDGE_LOADED.load(Ordering::Acquire) {
+                        if let Some(m_axis) = rt.cb_set_gamepad_axis {
+                            let _ = call_static_void_method(
+                                env,
+                                rt.cb_cls,
+                                m_axis,
+                                &[jval_int(index as i32), jval_float(value)],
+                            );
+                        }
                     }
                 }
             }
@@ -944,7 +1007,7 @@ unsafe fn load_openjdk_and_graphics_libraries(
     classes: &GameClassRefs,
     spec: &MobileLaunchSpecJson,
     bridge_lib_dir: &Path,
-) {
+) -> Result<(), String> {
     for name in BRIDGE_PREREQ_LIBS {
         let candidate = bridge_lib_dir.join(name);
         if candidate.is_file() {
@@ -967,13 +1030,22 @@ unsafe fn load_openjdk_and_graphics_libraries(
     } else {
         arch_lib_dir.join("libjli.so")
     };
-    if jli_path.is_file() {
-        let _ = call_jre_dlopen(env, classes, &jli_path);
+    if jli_path.is_file() && !call_jre_dlopen(env, classes, &jli_path) {
+        return Err(format!(
+            "failed loading libjli.so at {}",
+            jli_path.display()
+        ));
     }
 
     let jvm_path = jvm_dir.join("libjvm.so");
-    if jvm_path.is_file() {
-        let _ = call_jre_dlopen(env, classes, &jvm_path);
+    if !jvm_path.is_file() {
+        return Err(format!("missing libjvm.so at {}", jvm_path.display()));
+    }
+    if !call_jre_dlopen(env, classes, &jvm_path) {
+        return Err(format!(
+            "failed loading libjvm.so at {}",
+            jvm_path.display()
+        ));
     }
 
     for name in OPENJDK_CORE_LIBS {
@@ -1055,6 +1127,7 @@ unsafe fn load_openjdk_and_graphics_libraries(
             let _ = call_jre_dlopen(env, classes, &so_path);
         }
     }
+    Ok(())
 }
 
 unsafe fn load_optional_bridge_so(
@@ -1062,20 +1135,20 @@ unsafe fn load_optional_bridge_so(
     classes: &GameClassRefs,
     bridge_lib_dir: &Path,
     lib_spec: &str,
-) {
+) -> bool {
     let trimmed = lib_spec.trim();
     if trimmed.is_empty() {
-        return;
+        return true;
     }
     let in_bridge = bridge_lib_dir.join(trimmed);
     if in_bridge.is_file() {
-        let _ = call_jre_dlopen(env, classes, &in_bridge);
-        return;
+        return call_jre_dlopen(env, classes, &in_bridge);
     }
     let direct = Path::new(trimmed);
     if direct.is_absolute() && direct.is_file() {
-        let _ = call_jre_dlopen(env, classes, direct);
+        return call_jre_dlopen(env, classes, direct);
     }
+    false
 }
 
 fn resolve_jre_arch_lib_dir(jre_home: &Path) -> PathBuf {

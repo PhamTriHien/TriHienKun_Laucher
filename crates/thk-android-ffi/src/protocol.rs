@@ -132,6 +132,20 @@ pub struct MobileLaunchSpecJson {
     pub argv: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlaySessionInfoJson {
+    pub session_id: String,
+    pub overlay_port: u16,
+    pub overlay_token: String,
+    pub controls_path: String,
+    pub window_width: i32,
+    pub window_height: i32,
+    pub physical_width: i32,
+    pub physical_height: i32,
+    pub grabbing: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParsedInputCmd {
     Quit,
@@ -141,6 +155,9 @@ pub enum ParsedInputCmd {
     CursorPos { x: f32, y: f32 },
     Scroll { dx: f64, dy: f64 },
     WindowSize { width: i32, height: i32 },
+    WindowFocus { focused: bool },
+    GamepadButton { index: usize, pressed: bool },
+    GamepadAxis { index: usize, value: f32 },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -311,21 +328,16 @@ pub fn resolve_launch_orientation(saved: &str, win_w: i32, win_h: i32) -> String
         || saved_mode.eq_ignore_ascii_case("reverse_landscape")
         || saved_mode.eq_ignore_ascii_case("sensor_landscape");
 
+    if saved_mode.eq_ignore_ascii_case("portrait") {
+        return "portrait".to_string();
+    }
+    if is_landscape_family {
+        return saved_mode.to_string();
+    }
+
     if win_w > 0 && win_h > 0 && win_w > win_h {
-        if is_landscape_family {
-            saved_mode.to_string()
-        } else {
-            "sensor_landscape".to_string()
-        }
+        "sensor_landscape".to_string()
     } else if win_w > 0 && win_h > 0 && win_h > win_w {
-        if saved_mode.eq_ignore_ascii_case("portrait") {
-            "portrait".to_string()
-        } else {
-            saved_mode.to_string()
-        }
-    } else if saved_mode.eq_ignore_ascii_case("portrait") {
-        "portrait".to_string()
-    } else if is_landscape_family {
         saved_mode.to_string()
     } else {
         "sensor_landscape".to_string()
@@ -478,6 +490,29 @@ pub fn parse_input_wire_line(line: &str) -> Option<ParsedInputCmd> {
             let height = parts.next()?.parse::<i32>().ok()?;
             Some(ParsedInputCmd::WindowSize { width, height })
         }
+        "F" => {
+            let focused = parts.next()? == "1";
+            Some(ParsedInputCmd::WindowFocus { focused })
+        }
+        "GB" => {
+            let index = parts.next()?.parse::<usize>().ok()?;
+            let pressed = parts.next()? == "1";
+            if index >= 15 {
+                return None;
+            }
+            Some(ParsedInputCmd::GamepadButton { index, pressed })
+        }
+        "GA" => {
+            let index = parts.next()?.parse::<usize>().ok()?;
+            let value = parts.next()?.parse::<f32>().ok()?;
+            if index >= 6 || !value.is_finite() {
+                return None;
+            }
+            Some(ParsedInputCmd::GamepadAxis {
+                index,
+                value: value.clamp(-1.0, 1.0),
+            })
+        }
         _ => None,
     }
 }
@@ -621,6 +656,10 @@ mod tests {
             "reverse_landscape"
         );
         assert_eq!(
+            resolve_launch_orientation("portrait", 1920, 1080),
+            "portrait"
+        );
+        assert_eq!(
             resolve_launch_orientation("portrait", 1080, 1920),
             "portrait"
         );
@@ -704,6 +743,30 @@ mod tests {
                 height: 1080
             })
         );
+        assert_eq!(
+            parse_input_wire_line("F 1\n"),
+            Some(ParsedInputCmd::WindowFocus { focused: true })
+        );
+        assert_eq!(
+            parse_input_wire_line("F 0\n"),
+            Some(ParsedInputCmd::WindowFocus { focused: false })
+        );
+        assert_eq!(
+            parse_input_wire_line("GB 0 1\n"),
+            Some(ParsedInputCmd::GamepadButton {
+                index: 0,
+                pressed: true
+            })
+        );
+        assert_eq!(
+            parse_input_wire_line("GA 1 -0.75\n"),
+            Some(ParsedInputCmd::GamepadAxis {
+                index: 1,
+                value: -0.75
+            })
+        );
+        assert_eq!(parse_input_wire_line("GB 15 1\n"), None);
+        assert_eq!(parse_input_wire_line("GA 6 0.5\n"), None);
         assert_eq!(parse_input_wire_line("   "), None);
         assert_eq!(parse_input_wire_line("C 55296 0"), None);
 

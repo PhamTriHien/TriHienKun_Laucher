@@ -120,6 +120,20 @@ public final class CallbackBridge {
     public static void onDirectInputEnable() {
     }
 
+    public static void setGamepadButton(int index, boolean pressed) {
+        ByteBuffer buf = sGamepadButtonBuffer;
+        if (buf != null && index >= 0 && index < buf.capacity()) {
+            buf.put(index, (byte) (pressed ? 1 : 0));
+        }
+    }
+
+    public static void setGamepadAxis(int index, float value) {
+        FloatBuffer buf = sGamepadAxisBuffer;
+        if (buf != null && index >= 0 && index < buf.capacity()) {
+            buf.put(index, Math.max(-1.0f, Math.min(1.0f, value)));
+        }
+    }
+
     public static void onGrabStateChanged(boolean grabbing) {
         com.trihienkun.laucher.ThkNativeBridge.nativeNotifyGrabState(grabbing);
     }

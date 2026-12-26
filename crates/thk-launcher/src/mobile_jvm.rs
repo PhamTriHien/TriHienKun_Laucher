@@ -15,13 +15,14 @@ use thk_core::models::{
 use thk_core::{
     android_bridge_dir, android_bridge_send_cmd, AppPaths, Database, ThkError, ThkResult,
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const MAX_LOG_LINES_PER_INSTANCE: usize = 4_000;
+const EXPECTED_ANDROID_RUNTIME_VERSION: &str = "thk-mobile-runtime-1.1.8-arm64-v1";
 
 #[derive(Debug, Clone)]
 pub enum MobileInputEvent {
@@ -31,6 +32,9 @@ pub enum MobileInputEvent {
     CursorPos { x: f32, y: f32 },
     Scroll { dx: f64, dy: f64 },
     WindowSize { width: u32, height: u32 },
+    WindowFocus { focused: bool },
+    GamepadButton { index: usize, pressed: bool },
+    GamepadAxis { index: usize, value: f32 },
     Quit,
 }
 
@@ -47,7 +51,84 @@ impl MobileInputEvent {
             Self::CursorPos { x, y } => format!("P {x:.2} {y:.2}\n"),
             Self::Scroll { dx, dy } => format!("S {dx:.3} {dy:.3}\n"),
             Self::WindowSize { width, height } => format!("W {width} {height}\n"),
+            Self::WindowFocus { focused } => format!("F {}\n", if *focused { 1 } else { 0 }),
+            Self::GamepadButton { index, pressed } => {
+                format!("GB {index} {}\n", if *pressed { 1 } else { 0 })
+            }
+            Self::GamepadAxis { index, value } => format!("GA {index} {value:.4}\n"),
             Self::Quit => "Q\n".to_string(),
+        }
+    }
+
+    pub fn parse_overlay_wire_line(line: &str) -> Option<Self> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed == "Q" {
+            return Some(Self::Quit);
+        }
+        let mut parts = trimmed.split_whitespace();
+        match parts.next()? {
+            "K" => Some(Self::Key {
+                keycode: parts.next()?.parse::<i32>().ok()?,
+                down: parts.next()? == "1",
+            }),
+            "C" => {
+                let cp = parts.next()?.parse::<u32>().ok()?;
+                let ch = char::from_u32(cp)?;
+                let mods = parts.next()?.parse::<i32>().ok()?;
+                Some(Self::Char { ch, mods })
+            }
+            "M" => Some(Self::MouseButton {
+                button: parts.next()?.parse::<i32>().ok()?,
+                down: parts.next()? == "1",
+            }),
+            "P" => {
+                let x = parts.next()?.parse::<f32>().ok()?;
+                let y = parts.next()?.parse::<f32>().ok()?;
+                if !x.is_finite() || !y.is_finite() {
+                    return None;
+                }
+                Some(Self::CursorPos { x, y })
+            }
+            "S" => {
+                let dx = parts.next()?.parse::<f64>().ok()?;
+                let dy = parts.next()?.parse::<f64>().ok()?;
+                if !dx.is_finite() || !dy.is_finite() {
+                    return None;
+                }
+                Some(Self::Scroll { dx, dy })
+            }
+            "W" => Some(Self::WindowSize {
+                width: parts.next()?.parse::<u32>().ok()?,
+                height: parts.next()?.parse::<u32>().ok()?,
+            }),
+            "F" => Some(Self::WindowFocus {
+                focused: parts.next()? == "1",
+            }),
+            "GB" => {
+                let index = parts.next()?.parse::<usize>().ok()?;
+                if index >= 15 {
+                    return None;
+                }
+                Some(Self::GamepadButton {
+                    index,
+                    pressed: parts.next()? == "1",
+                })
+            }
+            "GA" => {
+                let index = parts.next()?.parse::<usize>().ok()?;
+                let value = parts.next()?.parse::<f32>().ok()?;
+                if index >= 6 || !value.is_finite() {
+                    return None;
+                }
+                Some(Self::GamepadAxis {
+                    index,
+                    value: value.clamp(-1.0, 1.0),
+                })
+            }
+            _ => None,
         }
     }
 }
@@ -57,6 +138,7 @@ pub struct MobileSessionHandle {
     tx: mpsc::UnboundedSender<MobileInputEvent>,
     grabbing: Arc<AtomicBool>,
     framebuffer_size: Arc<Mutex<(u32, u32)>>,
+    overlay_tx: broadcast::Sender<String>,
 }
 
 impl MobileSessionHandle {
@@ -65,10 +147,12 @@ impl MobileSessionHandle {
         grabbing: Arc<AtomicBool>,
         initial_size: (u32, u32),
     ) -> Self {
+        let (overlay_tx, _) = broadcast::channel(64);
         Self {
             tx,
             grabbing,
             framebuffer_size: Arc::new(Mutex::new(initial_size)),
+            overlay_tx,
         }
     }
 
@@ -77,8 +161,23 @@ impl MobileSessionHandle {
             if let Ok(mut guard) = self.framebuffer_size.lock() {
                 *guard = (width, height);
             }
+            let _ = self.overlay_tx.send(format!("FB {width} {height}\n"));
         }
         let _ = self.tx.send(ev);
+    }
+
+    pub fn notify_overlay_reload(&self) {
+        let _ = self.overlay_tx.send("RELOAD\n".to_string());
+    }
+
+    pub fn notify_overlay_grab(&self, grabbing: bool) {
+        let _ = self
+            .overlay_tx
+            .send(if grabbing { "GRAB 1\n" } else { "GRAB 0\n" }.to_string());
+    }
+
+    pub fn subscribe_overlay(&self) -> broadcast::Receiver<String> {
+        self.overlay_tx.subscribe()
     }
 
     pub fn is_grabbing(&self) -> bool {
@@ -206,7 +305,57 @@ fn instance_has_sodium_family(instance_dir: &Path) -> bool {
     false
 }
 
-fn prepare_mobile_instance_tweaks(instance_dir: &Path, has_sodium: bool) {
+pub fn mc_version_requires_gl3(version: &str) -> bool {
+    let mut nums = version
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u32>().ok());
+    let Some(major) = nums.next() else {
+        return false;
+    };
+    if major >= 2 {
+        // Year-based MC releases (e.g. 26.1+) require OpenGL 3.2+ core profile
+        return true;
+    }
+    let minor = nums.next().unwrap_or(0);
+    let patch = nums.next().unwrap_or(0);
+    minor > 21 || (minor == 21 && patch >= 5)
+}
+
+pub fn clamp_android_ram_mb(requested_mb: u32, device_total_mb: Option<u64>) -> u32 {
+    let hard_cap = match device_total_mb {
+        Some(total) if total > 0 => ((total * 55) / 100).clamp(768, 4096) as u32,
+        _ => 4096,
+    };
+    requested_mb.clamp(512, hard_cap)
+}
+
+fn read_android_total_ram_mb() -> Option<u64> {
+    #[cfg(target_os = "android")]
+    {
+        let raw = fs::read_to_string("/proc/meminfo").ok()?;
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())?;
+                return Some(kb / 1024);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
+fn prepare_mobile_instance_tweaks(
+    instance_dir: &Path,
+    has_sodium: bool,
+    effective_renderer: MobileRendererMode,
+) {
     let config_dir = instance_dir.join("config");
     let _ = fs::create_dir_all(&config_dir);
 
@@ -222,7 +371,9 @@ fn prepare_mobile_instance_tweaks(instance_dir: &Path, has_sodium: bool) {
         let _ = fs::write(&splash_file, "enabled=false\n");
     }
 
-    if has_sodium {
+    // Only apply legacy Sodium GL2 fallback workarounds when strictly running HolyGl4es.
+    // MobileGlues provides OpenGL 3.2/4.0 natively and runs Sodium chunk rendering intact.
+    if has_sodium && effective_renderer == MobileRendererMode::HolyGl4es {
         for mod_name in ["sodium", "embeddium", "rubidium"] {
             let prop_path = config_dir.join(format!("{mod_name}-mixins.properties"));
             let mut content = fs::read_to_string(&prop_path).unwrap_or_default();
@@ -412,13 +563,13 @@ pub fn build_mobile_launch_spec(inp: MobileSpecInputs<'_>) -> ThkResult<MobileLa
         .unwrap_or_else(|| Path::new("/"));
 
     let has_sodium = instance_has_sodium_family(&inp.profile.instance_path);
-    prepare_mobile_instance_tweaks(&inp.profile.instance_path, has_sodium);
-
-    let effective_renderer = if has_sodium && inp.renderer == MobileRendererMode::HolyGl4es {
+    let needs_gl3 = has_sodium || mc_version_requires_gl3(&inp.profile.game_version);
+    let effective_renderer = if needs_gl3 && inp.renderer == MobileRendererMode::HolyGl4es {
         MobileRendererMode::MobileGlues
     } else {
         inp.renderer
     };
+    prepare_mobile_instance_tweaks(&inp.profile.instance_path, has_sodium, effective_renderer);
 
     let scale_pct = sanitize_mobile_render_scale_pct(inp.render_scale_pct);
     let phys_w = inp.surface_size.0.max(inp.surface_size.1).max(640);
@@ -595,8 +746,11 @@ pub fn build_mobile_launch_spec(inp: MobileSpecInputs<'_>) -> ThkResult<MobileLa
     let mut modified_vanilla = inp.vanilla.clone();
     modified_vanilla.libraries = cp_entries.iter().map(PathBuf::from).collect();
 
+    let mut clamped_profile = inp.profile.clone();
+    clamped_profile.ram_mb = clamp_android_ram_mb(inp.profile.ram_mb, read_android_total_ram_mb());
+
     let mut desktop_style_args = crate::supervisor::build_full_jvm_and_game_args(
-        inp.profile,
+        &clamped_profile,
         inp.account,
         inp.access_token,
         &modified_vanilla,
@@ -615,6 +769,9 @@ pub fn build_mobile_launch_spec(inp: MobileSpecInputs<'_>) -> ThkResult<MobileLa
             && !arg.starts_with("-XX:+UseLargePages")
             && !arg.starts_with("-Dorg.lwjgl.opengl.libname=")
             && !arg.starts_with("-Dorg.lwjgl.freetype.libname=")
+            && !arg.starts_with("-Dorg.lwjgl.librarypath=")
+            && !arg.starts_with("-Djna.boot.library.path=")
+            && !arg.starts_with("-Djava.awt.headless=")
             && !arg.starts_with("-XX:ActiveProcessorCount=")
             && arg != "-XstartOnFirstThread"
             && arg != "--fullscreen"
@@ -843,10 +1000,15 @@ where
         ThkError::Process("Thư mục cầu nối Android (.thk_bridge) chưa sẵn sàng.".into())
     })?;
     let runtime_root = paths.runtimes_dir.join("mobile_runtime");
-    if !runtime_root.join("version.txt").is_file() {
+    let runtime_version_ok = || {
+        fs::read_to_string(runtime_root.join("version.txt"))
+            .map(|s| s.trim() == EXPECTED_ANDROID_RUNTIME_VERSION)
+            .unwrap_or(false)
+    };
+    if !runtime_version_ok() {
         let _ = android_bridge_send_cmd(&json!({ "op": "ensure_mobile_runtime" }));
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !runtime_root.join("version.txt").is_file() {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !runtime_version_ok() {
             if cancel.is_cancelled() {
                 return Err(ThkError::Cancelled);
             }
@@ -864,6 +1026,15 @@ where
         .local_addr()
         .map_err(|e| ThkError::Process(format!("Không đọc được cổng điều khiển nội bộ: {e}")))?
         .port();
+
+    let overlay_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| ThkError::Process(format!("Không thể mở cổng lớp phủ điều khiển: {e}")))?;
+    let overlay_port = overlay_listener
+        .local_addr()
+        .map_err(|e| ThkError::Process(format!("Không đọc được cổng lớp phủ điều khiển: {e}")))?
+        .port();
+    let overlay_token = Uuid::new_v4().simple().to_string();
 
     let log_file = bridge_dir.join("mobile_game.log");
     let _ = fs::write(&log_file, b"");
@@ -907,6 +1078,28 @@ where
     fs::write(&spec_tmp, &spec_bytes)?;
     fs::rename(&spec_tmp, &spec_path)?;
 
+    let overlay_session_tmp = bridge_dir.join("overlay_session.tmp");
+    let overlay_session_path = bridge_dir.join("overlay_session.json");
+    let controls_json_path = paths
+        .root
+        .join(thk_core::mobile_controls::MOBILE_CONTROLS_FILE);
+    let overlay_meta = json!({
+        "session_id": spec.session_id,
+        "overlay_port": overlay_port,
+        "overlay_token": overlay_token,
+        "controls_path": controls_json_path.display().to_string(),
+        "window_width": spec.window_width,
+        "window_height": spec.window_height,
+        "physical_width": spec.physical_width,
+        "physical_height": spec.physical_height,
+        "grabbing": false,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&overlay_meta) {
+        if fs::write(&overlay_session_tmp, &bytes).is_ok() {
+            let _ = fs::rename(&overlay_session_tmp, &overlay_session_path);
+        }
+    }
+
     push_log_line(
         &logs_buf,
         &events_tx,
@@ -933,6 +1126,80 @@ where
         (spec.window_width, spec.window_height),
     );
 
+    let overlay_stop = CancellationToken::new();
+    let overlay_relay_handle = {
+        let stop_tok = overlay_stop.clone();
+        let expected_auth = format!("AUTH {overlay_token}");
+        let relay_handle = session_handle.clone();
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = stop_tok.cancelled() => break,
+                    res = overlay_listener.accept() => res,
+                };
+                let Ok((sock, _)) = accepted else {
+                    break;
+                };
+                let _ = sock.set_nodelay(true);
+                let (r_half, mut w_half) = sock.into_split();
+                let mut reader = BufReader::new(r_half).lines();
+                let auth_ok = matches!(
+                    tokio::time::timeout(Duration::from_secs(3), reader.next_line()).await,
+                    Ok(Ok(Some(line))) if line.trim() == expected_auth
+                );
+                if !auth_ok {
+                    continue;
+                }
+                let mut push_rx = relay_handle.subscribe_overlay();
+                let (fb_w, fb_h) = relay_handle.framebuffer_size();
+                let init_grab = relay_handle.is_grabbing();
+                let _ = w_half
+                    .write_all(
+                        format!("FB {fb_w} {fb_h}\nGRAB {}\n", if init_grab { 1 } else { 0 })
+                            .as_bytes(),
+                    )
+                    .await;
+
+                let conn_stop = stop_tok.clone();
+                let push_task = tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = conn_stop.cancelled() => break,
+                            msg = push_rx.recv() => {
+                                match msg {
+                                    Ok(line) => {
+                                        if w_half.write_all(line.as_bytes()).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                                    Err(broadcast::error::RecvError::Closed) => break,
+                                }
+                            }
+                        }
+                    }
+                });
+
+                loop {
+                    tokio::select! {
+                        _ = stop_tok.cancelled() => break,
+                        line_res = reader.next_line() => {
+                            match line_res {
+                                Ok(Some(line)) => {
+                                    if let Some(ev) = MobileInputEvent::parse_overlay_wire_line(&line) {
+                                        relay_handle.send(ev);
+                                    }
+                                }
+                                Ok(None) | Err(_) => break,
+                            }
+                        }
+                    }
+                }
+                push_task.abort();
+            }
+        })
+    };
+
     let log_stop = CancellationToken::new();
     let log_tail_handle = {
         let log_stop_clone = log_stop.clone();
@@ -941,14 +1208,31 @@ where
         let tx_clone = events_tx.clone();
         let key_clone = key.clone();
         tokio::spawn(async move {
-            let mut offset = 0usize;
+            let mut offset = 0u64;
             let mut carry = String::new();
+            let read_incremental = |path: &Path, cur_offset: &mut u64| {
+                let path_owned = path.to_path_buf();
+                let start_off = *cur_offset;
+                async move {
+                    let meta = tokio::fs::metadata(&path_owned).await.ok()?;
+                    let file_len = meta.len();
+                    let read_from = if file_len < start_off { 0 } else { start_off };
+                    if file_len <= read_from {
+                        return Some((read_from, Vec::new()));
+                    }
+                    let mut f = tokio::fs::File::open(&path_owned).await.ok()?;
+                    f.seek(std::io::SeekFrom::Start(read_from)).await.ok()?;
+                    let mut chunk =
+                        Vec::with_capacity((file_len - read_from).min(262_144) as usize);
+                    f.read_to_end(&mut chunk).await.ok()?;
+                    Some((read_from + chunk.len() as u64, chunk))
+                }
+            };
             loop {
-                if let Ok(bytes) = tokio::fs::read(&log_path).await {
-                    if bytes.len() > offset {
-                        let chunk = String::from_utf8_lossy(&bytes[offset..]);
-                        offset = bytes.len();
-                        carry.push_str(&chunk);
+                if let Some((next_off, chunk)) = read_incremental(&log_path, &mut offset).await {
+                    offset = next_off;
+                    if !chunk.is_empty() {
+                        carry.push_str(&String::from_utf8_lossy(&chunk));
                         while let Some(nl) = carry.find('\n') {
                             let line = carry[..nl].trim_end_matches('\r').to_string();
                             carry.drain(..=nl);
@@ -958,9 +1242,9 @@ where
                 }
                 tokio::select! {
                     _ = log_stop_clone.cancelled() => {
-                        if let Ok(bytes) = tokio::fs::read(&log_path).await {
-                            if bytes.len() > offset {
-                                carry.push_str(&String::from_utf8_lossy(&bytes[offset..]));
+                        if let Some((_, chunk)) = read_incremental(&log_path, &mut offset).await {
+                            if !chunk.is_empty() {
+                                carry.push_str(&String::from_utf8_lossy(&chunk));
                             }
                         }
                         for tail in carry.lines() {
@@ -979,6 +1263,9 @@ where
 
     let accept_res = tokio::select! {
         _ = cancel.cancelled() => {
+            overlay_stop.cancel();
+            let _ = overlay_relay_handle.await;
+            let _ = fs::remove_file(&overlay_session_path);
             let _ = android_bridge_send_cmd(&json!({ "op": "stop_mobile_game" }));
             log_stop.cancel();
             let _ = log_tail_handle.await;
@@ -990,6 +1277,9 @@ where
     let (stream, _) = match accept_res {
         Ok(Ok(pair)) => pair,
         Ok(Err(e)) => {
+            overlay_stop.cancel();
+            let _ = overlay_relay_handle.await;
+            let _ = fs::remove_file(&overlay_session_path);
             let _ = android_bridge_send_cmd(&json!({ "op": "stop_mobile_game" }));
             log_stop.cancel();
             let _ = log_tail_handle.await;
@@ -998,6 +1288,9 @@ where
             )));
         }
         Err(_) => {
+            overlay_stop.cancel();
+            let _ = overlay_relay_handle.await;
+            let _ = fs::remove_file(&overlay_session_path);
             let _ = android_bridge_send_cmd(&json!({ "op": "stop_mobile_game" }));
             log_stop.cancel();
             let _ = log_tail_handle.await;
@@ -1066,12 +1359,22 @@ where
                         } else if let Some(grab_str) = trimmed.strip_prefix("GRAB ") {
                             let is_grab = grab_str.trim() == "1" || grab_str.trim().eq_ignore_ascii_case("true");
                             grabbing.store(is_grab, Ordering::Relaxed);
+                            session_handle.notify_overlay_grab(is_grab);
                         } else if let Some(code_str) = trimmed.strip_prefix("EXIT ") {
                             exit_code = code_str.trim().parse::<i32>().unwrap_or(0);
                             break;
                         }
                     }
                     Ok(None) => {
+                        if !cancel.is_cancelled() {
+                            exit_code = -9;
+                            push_log_line(
+                                &logs_buf,
+                                &events_tx,
+                                &key,
+                                "[THK-ERR] Tiến trình game Android kết thúc đột ngột (Native Crash / Android OOM SIGKILL).".to_string(),
+                            );
+                        }
                         break;
                     }
                     Err(_) => {
@@ -1088,6 +1391,10 @@ where
             cb(0, started_at, session_handle);
         }
     }
+
+    overlay_stop.cancel();
+    let _ = overlay_relay_handle.await;
+    let _ = fs::remove_file(&overlay_session_path);
 
     writer_stop.cancel();
     let _ = writer_task.await;
