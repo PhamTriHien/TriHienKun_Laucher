@@ -293,6 +293,7 @@ mod tests {
             None,
             &authlib_flags,
             None,
+            21,
         );
         assert_eq!(args.iter().filter(|a| *a == "-cp").count(), 1);
         let pref_pos = args
@@ -570,5 +571,44 @@ mod tests {
             crate::supervisor::split_legacy_server_addr("2001:db8::1"),
             ("2001:db8::1", "25565")
         );
+    }
+
+    #[test]
+    fn default_client_jvm_flags_selects_tuned_flags_and_respects_overrides() {
+        use crate::supervisor::default_client_jvm_flags;
+
+        let j25 = default_client_jvm_flags(25, 8192, "");
+        assert!(j25.iter().any(|f| f == "-XX:+UseG1GC"));
+        assert!(j25.iter().any(|f| f == "-XX:G1HeapRegionSize=16M"));
+        assert!(j25.iter().any(|f| f == "-XX:+UseStringDeduplication"));
+        assert!(j25.iter().any(|f| f == "-XX:SoftRefLRUPolicyMSPerMB=0"));
+        assert!(j25.iter().any(|f| f == "-XX:+UseCompactObjectHeaders"));
+
+        let j21 = default_client_jvm_flags(21, 4096, "");
+        assert!(j21.iter().any(|f| f == "-XX:+UseG1GC"));
+        assert!(j21.iter().any(|f| f == "-XX:G1HeapRegionSize=16M"));
+        assert!(j21.iter().any(|f| f == "-XX:+UseStringDeduplication"));
+        assert!(j21.iter().any(|f| f == "-XX:SoftRefLRUPolicyMSPerMB=0"));
+        assert!(!j21.iter().any(|f| f == "-XX:+UseCompactObjectHeaders"));
+
+        let j17_small = default_client_jvm_flags(17, 2048, "");
+        assert!(j17_small.iter().any(|f| f == "-XX:+UseG1GC"));
+        assert!(!j17_small
+            .iter()
+            .any(|f| f.starts_with("-XX:G1HeapRegionSize=")));
+
+        assert!(default_client_jvm_flags(8, 2048, "").is_empty());
+        assert!(default_client_jvm_flags(0, 4096, "").is_empty());
+
+        let overridden =
+            default_client_jvm_flags(25, 8192, "-XX:+UseZGC -XX:-UseCompactObjectHeaders");
+        assert!(!overridden.iter().any(|f| f == "-XX:+UseG1GC"));
+        assert!(!overridden.iter().any(|f| f.starts_with("-XX:G1")));
+        assert!(!overridden
+            .iter()
+            .any(|f| f == "-XX:+UseCompactObjectHeaders"));
+        assert!(overridden
+            .iter()
+            .any(|f| f == "-XX:SoftRefLRUPolicyMSPerMB=0"));
     }
 }

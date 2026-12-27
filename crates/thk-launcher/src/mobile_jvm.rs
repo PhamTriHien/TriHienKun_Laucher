@@ -761,6 +761,7 @@ pub fn build_mobile_launch_spec(inp: MobileSpecInputs<'_>) -> ThkResult<MobileLa
         inp.legacy_mc_args_override,
         inp.authlib_jvm_args,
         inp.quick_play_server,
+        0,
     );
 
     desktop_style_args.retain(|arg| {

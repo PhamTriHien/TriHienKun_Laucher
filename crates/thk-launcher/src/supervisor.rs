@@ -618,6 +618,7 @@ impl InstanceSupervisor {
             legacy_mc_args_override.as_deref(),
             &authlib_jvm_args,
             req.quick_play_server.as_deref(),
+            java_install.major_version,
         );
 
         let mut cmd = Command::new(&java_install.path);
@@ -824,6 +825,65 @@ fn emit_supervisor_log(
     });
 }
 
+pub(crate) fn default_client_jvm_flags(
+    java_major: u32,
+    ram_mb: u32,
+    user_jvm_args: &str,
+) -> Vec<String> {
+    if java_major < 17 {
+        return Vec::new();
+    }
+
+    let user_tokens: Vec<&str> = user_jvm_args.split_whitespace().collect();
+    let has_flag = |flag_name: &str| {
+        let pos = format!("-XX:+{flag_name}");
+        let neg = format!("-XX:-{flag_name}");
+        let kv = format!("-XX:{flag_name}=");
+        user_tokens
+            .iter()
+            .any(|t| *t == pos || *t == neg || t.starts_with(&kv))
+    };
+    let has_custom_gc = user_tokens
+        .iter()
+        .any(|t| (t.starts_with("-XX:+Use") && t.ends_with("GC")) || *t == "-XX:-UseG1GC");
+
+    let mut flags = Vec::new();
+    if !has_custom_gc {
+        flags.push("-XX:+UseG1GC".to_string());
+        if !has_flag("ParallelRefProcEnabled") {
+            flags.push("-XX:+ParallelRefProcEnabled".to_string());
+        }
+        if !has_flag("MaxGCPauseMillis") {
+            flags.push("-XX:MaxGCPauseMillis=100".to_string());
+        }
+        if !has_flag("UnlockExperimentalVMOptions") {
+            flags.push("-XX:+UnlockExperimentalVMOptions".to_string());
+        }
+        if !has_flag("G1NewSizePercent") {
+            flags.push("-XX:G1NewSizePercent=20".to_string());
+        }
+        if !has_flag("G1MaxNewSizePercent") {
+            flags.push("-XX:G1MaxNewSizePercent=40".to_string());
+        }
+        if ram_mb >= 4096 && !has_flag("G1HeapRegionSize") {
+            flags.push("-XX:G1HeapRegionSize=16M".to_string());
+        }
+        if !has_flag("G1ReservePercent") {
+            flags.push("-XX:G1ReservePercent=15".to_string());
+        }
+        if !has_flag("UseStringDeduplication") {
+            flags.push("-XX:+UseStringDeduplication".to_string());
+        }
+    }
+    if !has_flag("SoftRefLRUPolicyMSPerMB") {
+        flags.push("-XX:SoftRefLRUPolicyMSPerMB=0".to_string());
+    }
+    if java_major >= 25 && !has_flag("UseCompactObjectHeaders") {
+        flags.push("-XX:+UseCompactObjectHeaders".to_string());
+    }
+    flags
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_full_jvm_and_game_args(
     profile: &GameProfile,
@@ -837,6 +897,7 @@ pub(crate) fn build_full_jvm_and_game_args(
     legacy_mc_args_override: Option<&str>,
     authlib_jvm_args: &[String],
     quick_play_server: Option<&str>,
+    java_major: u32,
 ) -> Vec<String> {
     let cp_sep = if cfg!(windows) { ";" } else { ":" };
     let mut cp_entries: Vec<String> = vanilla
@@ -850,10 +911,13 @@ pub(crate) fn build_full_jvm_and_game_args(
     let classpath_str = cp_entries.join(cp_sep);
 
     let ram_mb = profile.ram_mb.max(1024);
-    let mut args = vec![
-        format!("-Xmx{ram_mb}M"),
-        format!("-Xms{}M", (ram_mb / 2).clamp(512, 4096)),
-    ];
+    let xms_mb = if ram_mb >= 2048 { 1024 } else { 512 };
+    let mut args = vec![format!("-Xmx{ram_mb}M"), format!("-Xms{xms_mb}M")];
+    args.extend(default_client_jvm_flags(
+        java_major,
+        ram_mb,
+        &profile.jvm_args,
+    ));
 
     // Preserve BOTH user-configured JVM arguments AND loader JVM arguments!
     for token in profile.jvm_args.split_whitespace() {
