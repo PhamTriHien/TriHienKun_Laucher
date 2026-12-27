@@ -1,4 +1,6 @@
-use crate::fx3d::{gaming_card_3d, paint_glowing_progress_bar, sliding_pill_tabs, VectorIcon};
+use crate::fx3d::{
+    gaming_card_3d, paint_glowing_progress_bar, sliding_pill_tabs, RpgModalExt, VectorIcon,
+};
 use crate::state::{
     LauncherAppState, ModSyncClientStoredConfig, ModSyncHostStoredConfig, ModSyncUiTab,
 };
@@ -24,7 +26,7 @@ pub fn render_mod_sync_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
         .resizable(true)
         .constrain_to(safe_rect)
         .open(&mut open)
-        .show(ctx, |ui| {
+        .show_rpg(ctx, |ui| {
             let scroll_w = ui.available_width();
             ui.set_width(scroll_w);
             ScrollArea::vertical()

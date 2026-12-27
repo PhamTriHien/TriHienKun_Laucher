@@ -1,4 +1,4 @@
-use crate::fx3d::{gaming_card_3d, paint_icon_3d, Icon3dKind, VectorIcon};
+use crate::fx3d::{gaming_card_3d, paint_icon_3d, rpg_slot_well, Icon3dKind, VectorIcon};
 use crate::state::{LauncherAppState, TextureSlot};
 use crate::theme::{ACCENT_AMBER, ACCENT_BLUE, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_VIOLET};
 use crate::views::{
@@ -405,42 +405,40 @@ fn render_account_list(app: &mut LauncherAppState, ui: &mut egui::Ui) {
 
             if let Some(sess) = app.accounts.device_session.clone() {
                 ui.add_space(8.0);
-                Frame::popup(ui.style())
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spinner();
-                            ui.label(app.i18n.tr(
-                                "Nhập mã này trên trang Microsoft:",
-                                "Enter this code on Microsoft's page:",
-                            ));
-                            ui.label(
-                                RichText::new(&sess.user_code)
-                                    .monospace()
-                                    .size(18.0)
-                                    .strong()
-                                    .color(ACCENT_EMERALD),
-                            );
-                            if secondary_icon_button(
-                                ui,
-                                VectorIcon::Copy,
-                                app.i18n.tr("Sao chép mã", "Copy Code"),
-                            )
-                            .clicked()
-                            {
-                                app.copy_text_with_toast(ui.ctx(), sess.user_code.clone());
-                            }
-                            if secondary_icon_button(
-                                ui,
-                                VectorIcon::ExternalLink,
-                                app.i18n.tr("Mở trang", "Open Browser"),
-                            )
-                            .clicked()
-                            {
-                                let _ = crate::dialogs::open_external_url(&sess.verification_uri);
-                            }
-                        });
+                rpg_slot_well(ui, Margin::same(12), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        ui.label(app.i18n.tr(
+                            "Nhập mã này trên trang Microsoft:",
+                            "Enter this code on Microsoft's page:",
+                        ));
+                        ui.label(
+                            RichText::new(&sess.user_code)
+                                .monospace()
+                                .size(18.0)
+                                .strong()
+                                .color(ACCENT_EMERALD),
+                        );
+                        if secondary_icon_button(
+                            ui,
+                            VectorIcon::Copy,
+                            app.i18n.tr("Sao chép mã", "Copy Code"),
+                        )
+                        .clicked()
+                        {
+                            app.copy_text_with_toast(ui.ctx(), sess.user_code.clone());
+                        }
+                        if secondary_icon_button(
+                            ui,
+                            VectorIcon::ExternalLink,
+                            app.i18n.tr("Mở trang", "Open Browser"),
+                        )
+                        .clicked()
+                        {
+                            let _ = crate::dialogs::open_external_url(&sess.verification_uri);
+                        }
                     });
+                });
             }
 
             if app.accounts.desktop_challenge.is_some() {

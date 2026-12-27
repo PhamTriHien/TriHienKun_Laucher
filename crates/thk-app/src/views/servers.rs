@@ -1,20 +1,17 @@
 use crate::fx3d::{
-    gaming_card_3d, paint_glowing_progress_bar, paint_icon_3d, sliding_pill_tabs,
-    tactile_button_3d, ButtonStyle3d, Icon3dKind, VectorIcon,
+    gaming_card_3d, paint_glowing_progress_bar, paint_icon_3d, paint_rpg_slot_rect, rpg_slot_well,
+    sliding_pill_tabs, tactile_button_3d, ButtonStyle3d, Icon3dKind, VectorIcon,
 };
 use crate::state::{LauncherAppState, ServerTab, VirtualPortUiMode};
 use crate::theme::{
     readable_accent_ink, ACCENT_AMBER, ACCENT_BLUE, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_RED,
-    ACCENT_VIOLET, BG_SLOT_LIGHT, BORDER_GAME_OUTER_LIGHT, TEXT_INK_LIGHT,
+    ACCENT_VIOLET, TEXT_INK_LIGHT,
 };
 use crate::views::{
     badge, danger_icon_button, format_bytes, format_duration_hms, format_room_code_preview,
     primary_icon_button, render_virtual_host_active_ui, secondary_button, secondary_icon_button,
 };
-use egui::{
-    pos2, vec2, Color32, CornerRadius, Frame, Margin, Rect, RichText, ScrollArea, Sense, Stroke,
-    StrokeKind,
-};
+use egui::{pos2, vec2, Color32, Frame, Margin, Rect, RichText, ScrollArea, Sense};
 use std::collections::{BTreeMap, HashSet};
 use thk_core::models::{ContentKind, Language, ManagedServer, ProviderSource};
 use thk_core::I18n;
@@ -63,22 +60,18 @@ fn paint_addon_thumbnail(
     ui: &mut egui::Ui,
     tex_opt: Option<&egui::TextureHandle>,
     size: f32,
-    accent: Color32,
+    _accent: Color32,
 ) {
     if let Some(tex) = tex_opt {
-        let radius = CornerRadius::same(8);
         let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-        let slot_bg = if ui.visuals().dark_mode {
-            Color32::from_rgb(20, 29, 44)
-        } else {
-            BG_SLOT_LIGHT
-        };
-        ui.painter().rect_filled(rect, radius, slot_bg);
+        paint_rpg_slot_rect(ui.painter(), rect, ui.visuals().dark_mode);
 
+        let inset = (size * 0.08).clamp(2.5, 4.5);
+        let img_rect = rect.shrink(inset);
         let sz = tex.size_vec2();
-        if sz.x > 0.0 && sz.y > 0.0 && rect.width() > 0.0 && rect.height() > 0.0 {
+        if sz.x > 0.0 && sz.y > 0.0 && img_rect.width() > 0.0 && img_rect.height() > 0.0 {
             let src_aspect = sz.x / sz.y;
-            let dst_aspect = rect.width() / rect.height();
+            let dst_aspect = img_rect.width() / img_rect.height();
             let uv = if src_aspect > dst_aspect {
                 let vis_w = dst_aspect / src_aspect;
                 let pad = (1.0 - vis_w) * 0.5;
@@ -89,19 +82,9 @@ fn paint_addon_thumbnail(
                 Rect::from_min_max(pos2(0.0, pad), pos2(1.0, 1.0 - pad))
             };
             ui.painter()
-                .with_clip_rect(rect)
-                .image(tex.id(), rect, uv, Color32::WHITE);
+                .with_clip_rect(img_rect)
+                .image(tex.id(), img_rect, uv, Color32::WHITE);
         }
-
-        ui.painter().rect_stroke(
-            rect,
-            radius,
-            Stroke::new(
-                1.0,
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 145),
-            ),
-            StrokeKind::Inside,
-        );
     } else {
         paint_icon_3d(ui, size, Icon3dKind::PluginPlug, false);
     }
@@ -1020,77 +1003,61 @@ fn render_tab_console(
     }
 
     let dark = ui.visuals().dark_mode;
-    let console_bg = if dark {
-        Color32::from_rgb(18, 26, 40)
-    } else {
-        Color32::from_rgb(225, 236, 248)
-    };
-    let console_stroke = if dark {
-        Stroke::new(1.0, Color32::from_rgb(56, 78, 110))
-    } else {
-        Stroke::new(1.2, BORDER_GAME_OUTER_LIGHT)
-    };
     let default_log_fg = if dark {
-        Color32::from_rgb(224, 234, 246)
+        Color32::from_rgb(236, 228, 214)
     } else {
         TEXT_INK_LIGHT
     };
 
-    Frame::group(ui.style())
-        .fill(console_bg)
-        .stroke(console_stroke)
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let console_h = if unified_scroll {
-                (viewport_h - 110.0).clamp(200.0, 620.0)
-            } else if inline_command_bar {
-                (ui.available_height() - 56.0).max(96.0)
-            } else {
-                ui.available_height().max(72.0)
-            };
-            let console_scroll_w = ui.available_width();
-            let row_h = ui.text_style_height(&egui::TextStyle::Monospace).max(14.0);
-            ScrollArea::vertical()
-                .id_salt("server_console_scroll")
-                .max_height(console_h)
-                .min_scrolled_height(console_h)
-                .auto_shrink([false, false])
-                .stick_to_bottom(true)
-                .show_rows(ui, row_h, lines.len().max(1), |ui, range| {
-                    ui.set_max_width(console_scroll_w);
-                    if lines.is_empty() {
-                        ui.label(
-                            RichText::new(app.i18n.tr(
-                                "Máy chủ chưa có nhật ký hoạt động.",
-                                "No server console output yet.",
-                            ))
-                            .monospace()
-                            .weak(),
-                        );
-                        return;
-                    }
-                    for idx in range {
-                        if let Some(line) = lines.get(idx) {
-                            let col = if line.contains("ERROR") || line.contains("SEVERE") {
-                                readable_accent_ink(ACCENT_RED, dark)
-                            } else if line.contains("WARN") {
-                                readable_accent_ink(ACCENT_AMBER, dark)
-                            } else if line.starts_with("> ") {
-                                readable_accent_ink(ACCENT_EMERALD, dark)
-                            } else {
-                                default_log_fg
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(line).monospace().size(12.0).color(col),
-                                )
+    rpg_slot_well(ui, Margin::same(12), |ui| {
+        ui.set_width(ui.available_width());
+        let console_h = if unified_scroll {
+            (viewport_h - 110.0).clamp(200.0, 620.0)
+        } else if inline_command_bar {
+            (ui.available_height() - 56.0).max(96.0)
+        } else {
+            ui.available_height().max(72.0)
+        };
+        let console_scroll_w = ui.available_width();
+        let row_h = ui.text_style_height(&egui::TextStyle::Monospace).max(14.0);
+        ScrollArea::vertical()
+            .id_salt("server_console_scroll")
+            .max_height(console_h)
+            .min_scrolled_height(console_h)
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show_rows(ui, row_h, lines.len().max(1), |ui, range| {
+                ui.set_max_width(console_scroll_w);
+                if lines.is_empty() {
+                    ui.label(
+                        RichText::new(app.i18n.tr(
+                            "Máy chủ chưa có nhật ký hoạt động.",
+                            "No server console output yet.",
+                        ))
+                        .monospace()
+                        .weak(),
+                    );
+                    return;
+                }
+                for idx in range {
+                    if let Some(line) = lines.get(idx) {
+                        let col = if line.contains("ERROR") || line.contains("SEVERE") {
+                            readable_accent_ink(ACCENT_RED, dark)
+                        } else if line.contains("WARN") {
+                            readable_accent_ink(ACCENT_AMBER, dark)
+                        } else if line.starts_with("> ") {
+                            readable_accent_ink(ACCENT_EMERALD, dark)
+                        } else {
+                            default_log_fg
+                        };
+                        ui.add(
+                            egui::Label::new(RichText::new(line).monospace().size(12.0).color(col))
                                 .truncate(),
-                            );
-                        }
+                        );
                     }
-                });
-        });
+                }
+            });
+    });
 
     if inline_command_bar {
         ui.add_space(6.0);

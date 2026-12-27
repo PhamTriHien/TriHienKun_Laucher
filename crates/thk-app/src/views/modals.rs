@@ -1,6 +1,6 @@
 use crate::fx3d::{
-    gaming_card_3d, paint_glowing_progress_bar, paint_icon_3d, sliding_pill_tabs,
-    tactile_button_3d, ButtonStyle3d, Icon3dKind, VectorIcon,
+    gaming_card_3d, paint_glowing_progress_bar, paint_icon_3d, rpg_slot_well, sliding_pill_tabs,
+    tactile_button_3d, ButtonStyle3d, Icon3dKind, RpgModalExt, VectorIcon,
 };
 use crate::state::{
     DeleteTarget, LauncherAppState, NewServerSourceMode, OptimizationSuggestionDraft,
@@ -85,7 +85,7 @@ fn render_initial_setup_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
         .clamp(150.0, 500.0)
         .min((safe_w - 8.0).max(120.0));
     let max_modal_h = (safe_rect.height() - 36.0).max(120.0);
-    egui::Modal::new(egui::Id::unique("thk_initial_setup_modal")).show(ctx, |ui| {
+    egui::Modal::new(egui::Id::unique("thk_initial_setup_modal")).show_rpg(ctx, |ui| {
         ui.set_width(modal_w);
         ScrollArea::vertical()
             .id_salt("initial_setup_modal_scroll")
@@ -248,7 +248,7 @@ fn render_new_profile_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
         .resizable(true)
         .constrain_to(safe_rect)
         .open(&mut open)
-        .show(ctx, |ui| {
+        .show_rpg(ctx, |ui| {
             ui.set_width(ui.available_width());
             let mut ask_create_profile = false;
             let mut ask_close_profile = false;
@@ -547,7 +547,7 @@ fn render_new_server_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
         .resizable(true)
         .constrain_to(safe_rect)
         .open(&mut open)
-        .show(ctx, |ui| {
+        .show_rpg(ctx, |ui| {
             ui.set_width(ui.available_width());
 
             let creating = app.servers.new_draft.creating;
@@ -846,9 +846,7 @@ fn render_new_server_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                             .as_ref()
                             .map(|(s, _)| s.project_id.clone());
                         let cloud_hits = app.servers.new_draft.cloud_hits.clone();
-                        Frame::group(ui.style())
-                            .inner_margin(Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
+                        rpg_slot_well(ui, Margin::symmetric(10, 8), |ui| {
                                 ui.set_width(ui.available_width());
                                 let max_hit_chars =
                                     ((ui.available_width() - 180.0) / 7.2).clamp(32.0, 96.0)
@@ -1360,7 +1358,7 @@ fn render_java_manager_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
     let mut open = app.show_java_modal;
     let title = app.i18n.tr("Quản lý Java", "Java Manager").to_string();
     let safe_rect = crate::views::safe_content_rect(ctx);
-    let init_rect = centered_window_rect(ctx, vec2(710.0, 560.0));
+    let init_rect = centered_window_rect(ctx, vec2(740.0, 640.0));
     egui::Window::new(title)
         .id(egui::Id::unique("thk_modal_java_manager"))
         .default_rect(init_rect)
@@ -1369,7 +1367,7 @@ fn render_java_manager_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
         .resizable(true)
         .constrain_to(safe_rect)
         .open(&mut open)
-        .show(ctx, |ui| {
+        .show_rpg(ctx, |ui| {
             let scroll_w = ui.available_width();
             ui.set_width(scroll_w);
             ScrollArea::vertical()
@@ -1559,7 +1557,7 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
         .resizable(true)
         .constrain_to(safe_rect)
         .open(&mut open)
-        .show(ctx, |ui| {
+        .show_rpg(ctx, |ui| {
             let scroll_w = ui.available_width();
             ui.set_width(scroll_w);
             ScrollArea::vertical()
@@ -2106,7 +2104,7 @@ fn render_crash_analyzer_modal(app: &mut LauncherAppState, ctx: &egui::Context) 
         .resizable(true)
         .constrain_to(safe_rect)
         .open(&mut keep_open)
-        .show(ctx, |ui| {
+        .show_rpg(ctx, |ui| {
             ui.set_width(ui.available_width());
             egui::Panel::bottom("crash_analyzer_modal_footer")
                 .resizable(false)
@@ -2322,7 +2320,7 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
         .resizable(!compact_portrait)
         .constrain_to(safe_rect)
         .open(&mut open)
-        .show(ctx, |ui| {
+        .show_rpg(ctx, |ui| {
             let modal_w = ui.available_width();
             ui.set_width(modal_w);
             let mut changed = false;
@@ -3361,10 +3359,7 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                         );
                                     if !plain_notes.is_empty() {
                                         ui.add_space(6.0);
-                                        Frame::group(ui.style())
-                                            .corner_radius(egui::CornerRadius::same(8))
-                                            .inner_margin(Margin::symmetric(8, 6))
-                                            .show(ui, |ui| {
+                                        rpg_slot_well(ui, Margin::symmetric(10, 8), |ui| {
                                                 let notes_w = (card_w - 24.0).max(96.0);
                                                 ui.set_width(notes_w);
                                                 ScrollArea::vertical()
@@ -3456,7 +3451,7 @@ fn render_close_confirm_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
     let modal_w = 420.0_f32.min((safe_rect.width() - 24.0).max(140.0));
     let max_modal_h = (safe_rect.height() - 36.0).max(120.0);
     let room_active = app.has_active_online_room();
-    egui::Modal::new(egui::Id::unique("thk_close_confirm_modal")).show(ctx, |ui| {
+    egui::Modal::new(egui::Id::unique("thk_close_confirm_modal")).show_rpg(ctx, |ui| {
         ui.set_width(modal_w);
         ScrollArea::vertical()
             .id_salt("close_confirm_modal_scroll")
@@ -3551,7 +3546,7 @@ fn render_server_regen_room_confirm_modal(app: &mut LauncherAppState, ctx: &egui
     let mut confirm = false;
     let mut cancel = false;
 
-    egui::Modal::new(egui::Id::unique("thk_confirm_regen_room_modal")).show(ctx, |ui| {
+    egui::Modal::new(egui::Id::unique("thk_confirm_regen_room_modal")).show_rpg(ctx, |ui| {
         ui.set_width(modal_w);
         ScrollArea::vertical()
             .id_salt("confirm_regen_room_scroll")
@@ -3622,7 +3617,7 @@ fn render_server_eula_confirm_modal(app: &mut LauncherAppState, ctx: &egui::Cont
     let safe_rect = crate::views::safe_content_rect(ctx);
     let modal_w = 470.0_f32.min((safe_rect.width() - 24.0).max(140.0));
     let max_modal_h = (safe_rect.height() - 36.0).max(120.0);
-    egui::Modal::new(egui::Id::unique("thk_server_eula_confirm_modal")).show(ctx, |ui| {
+    egui::Modal::new(egui::Id::unique("thk_server_eula_confirm_modal")).show_rpg(ctx, |ui| {
         ui.set_width(modal_w);
         ScrollArea::vertical()
             .id_salt("server_eula_confirm_modal_scroll")
@@ -3715,7 +3710,7 @@ fn render_delete_confirm_modal(app: &mut LauncherAppState, ctx: &egui::Context) 
     let safe_rect = crate::views::safe_content_rect(ctx);
     let modal_w = 480.0_f32.min((safe_rect.width() - 24.0).max(140.0));
     let max_modal_h = (safe_rect.height() - 36.0).max(120.0);
-    egui::Modal::new(egui::Id::unique("thk_delete_confirm_modal")).show(ctx, |ui| {
+    egui::Modal::new(egui::Id::unique("thk_delete_confirm_modal")).show_rpg(ctx, |ui| {
         ui.set_width(modal_w);
         ScrollArea::vertical()
             .id_salt("delete_confirm_modal_scroll")
@@ -3903,7 +3898,7 @@ fn render_disk_pack_import_modal(app: &mut LauncherAppState, ctx: &egui::Context
         .resizable(true)
         .constrain_to(safe_rect)
         .order(Order::Foreground)
-        .show(ctx, |ui| {
+        .show_rpg(ctx, |ui| {
             ui.set_width(ui.available_width());
             egui::Panel::bottom("disk_pack_import_footer")
                 .resizable(false)

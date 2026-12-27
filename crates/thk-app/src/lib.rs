@@ -592,12 +592,97 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 *trihienkun-lau
 
         let ctx = egui::Context::default();
         let atlas = crate::ui_assets::ui_textures(&ctx);
+        for plate in [
+            crate::ui_assets::UiButtonPlate::Emerald,
+            crate::ui_assets::UiButtonPlate::Sky,
+            crate::ui_assets::UiButtonPlate::Amber,
+            crate::ui_assets::UiButtonPlate::Ruby,
+            crate::ui_assets::UiButtonPlate::Cerulean,
+            crate::ui_assets::UiButtonPlate::Violet,
+        ] {
+            assert_eq!(atlas.button(plate).size(), [240, 64]);
+        }
         assert_eq!(
             atlas
-                .button(crate::ui_assets::UiButtonPlate::Emerald)
+                .panel(crate::ui_assets::RpgPanelPlate::CardLight)
                 .size(),
-            [240, 64]
+            [192, 192]
         );
+        assert_eq!(
+            atlas
+                .panel(crate::ui_assets::RpgPanelPlate::CardDark)
+                .size(),
+            [192, 192]
+        );
+        assert_eq!(
+            atlas
+                .panel(crate::ui_assets::RpgPanelPlate::CardActiveLight)
+                .size(),
+            [192, 192]
+        );
+        assert_eq!(
+            atlas
+                .panel(crate::ui_assets::RpgPanelPlate::CardActiveDark)
+                .size(),
+            [192, 192]
+        );
+        assert_eq!(
+            atlas
+                .panel(crate::ui_assets::RpgPanelPlate::RailLight)
+                .size(),
+            [192, 192]
+        );
+        assert_eq!(
+            atlas
+                .panel(crate::ui_assets::RpgPanelPlate::RailDark)
+                .size(),
+            [192, 192]
+        );
+        assert_eq!(
+            atlas
+                .panel(crate::ui_assets::RpgPanelPlate::ModalLight)
+                .size(),
+            [224, 224]
+        );
+        assert_eq!(
+            atlas
+                .panel(crate::ui_assets::RpgPanelPlate::ModalDark)
+                .size(),
+            [224, 224]
+        );
+        assert_eq!(
+            atlas
+                .panel(crate::ui_assets::RpgPanelPlate::SlotLight)
+                .size(),
+            [128, 128]
+        );
+        assert_eq!(
+            atlas
+                .panel(crate::ui_assets::RpgPanelPlate::SlotDark)
+                .size(),
+            [128, 128]
+        );
+        assert_eq!(
+            atlas
+                .panel(crate::ui_assets::RpgPanelPlate::BadgePlate)
+                .size(),
+            [128, 40]
+        );
+        assert_eq!(
+            atlas
+                .panel(crate::ui_assets::RpgPanelPlate::ProgressTrack)
+                .size(),
+            [240, 40]
+        );
+        assert_eq!(
+            atlas
+                .panel(crate::ui_assets::RpgPanelPlate::ProgressFill)
+                .size(),
+            [240, 28]
+        );
+        assert_eq!(atlas.divider().size(), [320, 24]);
+        assert_eq!(atlas.backdrop(false).size(), [512, 512]);
+        assert_eq!(atlas.backdrop(true).size(), [512, 512]);
         assert_eq!(crate::ui_assets::UiAssetIcon::ALL.len(), 79);
         for &asset_icon in crate::ui_assets::UiAssetIcon::ALL {
             assert_eq!(

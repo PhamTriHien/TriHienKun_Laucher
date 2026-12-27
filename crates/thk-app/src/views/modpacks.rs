@@ -1,6 +1,7 @@
 use crate::fx3d::{
-    gaming_card_3d, paint_glowing_progress_bar, paint_icon_3d, paint_vector_icon,
-    sliding_pill_tabs, tactile_button_3d, ButtonStyle3d, Icon3dKind, VectorIcon,
+    gaming_card_3d, paint_glowing_progress_bar, paint_icon_3d, paint_rpg_slot_rect,
+    paint_vector_icon, sliding_pill_tabs, tactile_button_3d, ButtonStyle3d, Icon3dKind,
+    RpgModalExt, VectorIcon,
 };
 use crate::state::{
     preferred_server_version_index, LauncherAppState, ModpackDetailTab, ModpackInstallTarget,
@@ -2051,7 +2052,7 @@ fn render_gallery_lightbox_modal(app: &mut LauncherAppState, ctx: &egui::Context
         .resizable(true)
         .constrain_to(screen)
         .order(Order::Foreground)
-        .show(ctx, |ui| {
+        .show_rpg(ctx, |ui| {
             ui.set_width(ui.available_width());
             egui::Panel::bottom("thk_lightbox_footer_panel")
                 .resizable(false)
@@ -2214,7 +2215,7 @@ fn render_install_studio_modal(app: &mut LauncherAppState, ctx: &egui::Context) 
     };
 
     let safe_rect = crate::views::safe_content_rect(ctx);
-    let init_rect = crate::views::centered_window_rect(ctx, vec2(548.0, 560.0));
+    let init_rect = crate::views::centered_window_rect(ctx, vec2(560.0, 650.0));
     egui::Window::new(win_title)
         .id(egui::Id::unique("thk_modpack_install_studio_window"))
         .default_rect(init_rect)
@@ -2223,7 +2224,7 @@ fn render_install_studio_modal(app: &mut LauncherAppState, ctx: &egui::Context) 
         .resizable(true)
         .constrain_to(safe_rect)
         .order(Order::Foreground)
-        .show(ctx, |ui| {
+        .show_rpg(ctx, |ui| {
             ui.set_width(ui.available_width());
 
             if modal_snap.installing {
@@ -2917,33 +2918,19 @@ pub(crate) fn paint_pack_thumbnail(
     ui: &mut egui::Ui,
     tex_opt: Option<&egui::TextureHandle>,
     size: f32,
-    accent: Color32,
+    _accent: Color32,
     active_3d_fallback: bool,
 ) {
     if let Some(tex) = tex_opt {
         let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-        let slot_bg = if ui.visuals().dark_mode {
-            Color32::from_rgb(20, 29, 44)
-        } else {
-            BG_SLOT_LIGHT
-        };
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(10), slot_bg);
+        paint_rpg_slot_rect(ui.painter(), rect, ui.visuals().dark_mode);
+        let inset = (size * 0.08).clamp(2.5, 4.5);
         paint_cover_texture(
             ui.painter(),
-            rect,
+            rect.shrink(inset),
             tex,
-            CornerRadius::same(10),
+            CornerRadius::same(4),
             Color32::WHITE,
-        );
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(10),
-            Stroke::new(
-                1.1,
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150),
-            ),
-            StrokeKind::Inside,
         );
     } else {
         paint_icon_3d(ui, size, Icon3dKind::ModpackCrate, active_3d_fallback);

@@ -1,21 +1,18 @@
 use crate::fx3d::{
-    gaming_card_3d, paint_3d_isometric_bars, paint_icon_3d, sliding_pill_tabs, tactile_button_3d,
-    ButtonStyle3d, Icon3dKind, VectorIcon,
+    gaming_card_3d, paint_3d_isometric_bars, paint_icon_3d, paint_rpg_slot_rect, rpg_slot_well,
+    sliding_pill_tabs, tactile_button_3d, ButtonStyle3d, Icon3dKind, VectorIcon,
 };
 use crate::state::{HomeTab, LauncherAppState, ToastKind};
 use crate::theme::{
     readable_accent_ink, ACCENT_AMBER, ACCENT_BLUE, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_ORANGE,
-    ACCENT_RED, ACCENT_VIOLET, BG_SLOT_LIGHT,
+    ACCENT_RED, ACCENT_VIOLET,
 };
 use crate::views::{
     accent_icon_button, badge, bounded_wrap_label, danger_icon_button, format_bytes,
     format_duration_hms, java_runtime_mode_selector, primary_icon_button, render_motd_spans,
     secondary_button, secondary_icon_button,
 };
-use egui::{
-    pos2, vec2, Color32, CornerRadius, Frame, Margin, Rect, RichText, ScrollArea, Sense, Stroke,
-    StrokeKind, Vec2,
-};
+use egui::{pos2, vec2, Color32, Frame, Margin, Rect, RichText, ScrollArea, Sense, Vec2};
 use std::collections::HashSet;
 use thk_core::models::{ContentKind, JavaRuntimeMode, Language, LoaderType, ProviderSource};
 use thk_launcher::InstanceKey;
@@ -45,24 +42,20 @@ fn paint_square_thumbnail(
     ui: &mut egui::Ui,
     tex_opt: Option<&egui::TextureHandle>,
     size: f32,
-    accent: Color32,
+    _accent: Color32,
     fallback_kind: Icon3dKind,
     active_fallback: bool,
 ) {
     if let Some(tex) = tex_opt {
-        let radius = CornerRadius::same((size * 0.22).round().clamp(5.0, 10.0) as u8);
         let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-        let slot_bg = if ui.visuals().dark_mode {
-            Color32::from_rgb(20, 29, 44)
-        } else {
-            BG_SLOT_LIGHT
-        };
-        ui.painter().rect_filled(rect, radius, slot_bg);
+        paint_rpg_slot_rect(ui.painter(), rect, ui.visuals().dark_mode);
 
+        let inset = (size * 0.08).clamp(2.5, 4.5);
+        let img_rect = rect.shrink(inset);
         let sz = tex.size_vec2();
-        if sz.x > 0.0 && sz.y > 0.0 && rect.width() > 0.0 && rect.height() > 0.0 {
+        if sz.x > 0.0 && sz.y > 0.0 && img_rect.width() > 0.0 && img_rect.height() > 0.0 {
             let src_aspect = sz.x / sz.y;
-            let dst_aspect = rect.width() / rect.height();
+            let dst_aspect = img_rect.width() / img_rect.height();
             let uv = if src_aspect > dst_aspect {
                 let vis_w = dst_aspect / src_aspect;
                 let pad = (1.0 - vis_w) * 0.5;
@@ -73,19 +66,9 @@ fn paint_square_thumbnail(
                 Rect::from_min_max(pos2(0.0, pad), pos2(1.0, 1.0 - pad))
             };
             ui.painter()
-                .with_clip_rect(rect)
-                .image(tex.id(), rect, uv, Color32::WHITE);
+                .with_clip_rect(img_rect)
+                .image(tex.id(), img_rect, uv, Color32::WHITE);
         }
-
-        ui.painter().rect_stroke(
-            rect,
-            radius,
-            Stroke::new(
-                1.0,
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 145),
-            ),
-            StrokeKind::Inside,
-        );
     } else {
         paint_icon_3d(ui, size, fallback_kind, active_fallback);
     }
@@ -2544,40 +2527,38 @@ fn render_tab_logs(
         .collect();
 
     let dark = ui.visuals().dark_mode;
-    Frame::canvas(ui.style())
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            let row_h = ui.text_style_height(&egui::TextStyle::Monospace).max(14.0);
-            let scroll = if let Some(vh) = workspace_viewport_h {
-                let logs_h = (vh - 84.0).clamp(240.0, 640.0);
-                ScrollArea::vertical()
-                    .id_salt("virtualized_game_logs")
-                    .max_height(logs_h)
-                    .min_scrolled_height(logs_h)
-                    .stick_to_bottom(app.home.auto_scroll_logs)
-                    .auto_shrink([false, false])
-            } else {
-                let logs_h = ui.available_height().max(120.0);
-                ScrollArea::vertical()
-                    .id_salt("virtualized_game_logs")
-                    .max_height(logs_h)
-                    .stick_to_bottom(app.home.auto_scroll_logs)
-                    .auto_shrink([false, false])
-            };
-            scroll.show_rows(ui, row_h, filtered.len(), |ui, range| {
-                for idx in range {
-                    let line = filtered[idx];
-                    let col = if line.contains("ERROR") || line.contains("Exception") {
-                        readable_accent_ink(ACCENT_RED, dark)
-                    } else if line.contains("WARN") {
-                        readable_accent_ink(ACCENT_AMBER, dark)
-                    } else {
-                        ui.visuals().text_color()
-                    };
-                    ui.label(RichText::new(line).monospace().size(11.5).color(col));
-                }
-            });
+    rpg_slot_well(ui, Margin::same(12), |ui| {
+        let row_h = ui.text_style_height(&egui::TextStyle::Monospace).max(14.0);
+        let scroll = if let Some(vh) = workspace_viewport_h {
+            let logs_h = (vh - 84.0).clamp(240.0, 640.0);
+            ScrollArea::vertical()
+                .id_salt("virtualized_game_logs")
+                .max_height(logs_h)
+                .min_scrolled_height(logs_h)
+                .stick_to_bottom(app.home.auto_scroll_logs)
+                .auto_shrink([false, false])
+        } else {
+            let logs_h = ui.available_height().max(120.0);
+            ScrollArea::vertical()
+                .id_salt("virtualized_game_logs")
+                .max_height(logs_h)
+                .stick_to_bottom(app.home.auto_scroll_logs)
+                .auto_shrink([false, false])
+        };
+        scroll.show_rows(ui, row_h, filtered.len(), |ui, range| {
+            for idx in range {
+                let line = filtered[idx];
+                let col = if line.contains("ERROR") || line.contains("Exception") {
+                    readable_accent_ink(ACCENT_RED, dark)
+                } else if line.contains("WARN") {
+                    readable_accent_ink(ACCENT_AMBER, dark)
+                } else {
+                    ui.visuals().text_color()
+                };
+                ui.label(RichText::new(line).monospace().size(11.5).color(col));
+            }
         });
+    });
 }
 
 fn render_tab_analytics(

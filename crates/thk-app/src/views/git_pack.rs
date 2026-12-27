@@ -1,6 +1,6 @@
 use crate::fx3d::{
     gaming_card_3d, paint_glowing_progress_bar, paint_icon_3d, sliding_pill_tabs, Icon3dKind,
-    VectorIcon,
+    RpgModalExt, VectorIcon,
 };
 use crate::state::{LauncherAppState, ModpackInstallTarget};
 use crate::theme::{
@@ -271,7 +271,7 @@ pub fn render_git_pack_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
         .resizable(true)
         .constrain_to(safe_rect)
         .order(Order::Foreground)
-        .show(ctx, |ui| {
+        .show_rpg(ctx, |ui| {
             ui.set_width(ui.available_width());
             egui::Panel::bottom("git_pack_clone_footer")
                 .resizable(false)

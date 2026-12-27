@@ -8,33 +8,32 @@ use std::path::Path;
 use std::sync::Arc;
 use thk_core::models::{sanitize_font_scale, AccentPreset, ThemeMode};
 
-// Vibrant Game-Engine Semantic Palette (Daylight & Studio Balanced)
-pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(20, 184, 102);
-pub const ACCENT_EMERALD_GLOW: Color32 = Color32::from_rgb(82, 232, 152);
-pub const ACCENT_CYAN: Color32 = Color32::from_rgb(14, 165, 233);
-pub const ACCENT_BLUE: Color32 = Color32::from_rgb(37, 112, 235);
-pub const ACCENT_VIOLET: Color32 = Color32::from_rgb(124, 58, 237);
-pub const ACCENT_AMBER: Color32 = Color32::from_rgb(234, 138, 12);
-pub const ACCENT_RED: Color32 = Color32::from_rgb(225, 45, 72);
-pub const ACCENT_ORANGE: Color32 = Color32::from_rgb(234, 98, 24);
+// Matte Fantasy RPG Gem & Forged Metal Semantic Palette
+pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(34, 138, 82);
+pub const ACCENT_EMERALD_GLOW: Color32 = Color32::from_rgb(92, 204, 140);
+pub const ACCENT_CYAN: Color32 = Color32::from_rgb(30, 144, 168);
+pub const ACCENT_BLUE: Color32 = Color32::from_rgb(46, 102, 180);
+pub const ACCENT_VIOLET: Color32 = Color32::from_rgb(124, 78, 184);
+pub const ACCENT_AMBER: Color32 = Color32::from_rgb(196, 126, 28);
+pub const ACCENT_RED: Color32 = Color32::from_rgb(182, 48, 62);
+pub const ACCENT_ORANGE: Color32 = Color32::from_rgb(198, 96, 30);
 
-// Bright Sunlit Game-Engine Surfaces (Light Mode - Default)
-pub const BG_SKY_LIGHT: Color32 = Color32::from_rgb(230, 239, 250);
-pub const BG_PANEL_LIGHT: Color32 = Color32::from_rgb(243, 248, 254);
-pub const BG_CARD_LIGHT: Color32 = Color32::from_rgb(252, 254, 255);
-pub const BG_SLOT_LIGHT: Color32 = Color32::from_rgb(222, 233, 246);
-pub const BORDER_GAME_OUTER_LIGHT: Color32 = Color32::from_rgb(154, 177, 205);
-pub const BORDER_GAME_LIP_LIGHT: Color32 = Color32::from_rgb(186, 205, 228);
-pub const BORDER_DARK_CONTOUR: Color32 = Color32::from_rgb(27, 40, 56);
-pub const TEXT_INK_LIGHT: Color32 = Color32::from_rgb(20, 33, 52);
-pub const TEXT_MUTED_LIGHT: Color32 = Color32::from_rgb(74, 95, 122);
+// Citadel Parchment & Carved Sandstone Surfaces (Light Mode - Default)
+pub const BG_SKY_LIGHT: Color32 = Color32::from_rgb(232, 223, 204);
+pub const BG_PANEL_LIGHT: Color32 = Color32::from_rgb(226, 214, 191);
+pub const BG_CARD_LIGHT: Color32 = Color32::from_rgb(246, 240, 226);
+pub const BG_SLOT_LIGHT: Color32 = Color32::from_rgb(212, 199, 174);
+pub const BORDER_GAME_OUTER_LIGHT: Color32 = Color32::from_rgb(145, 118, 82);
+pub const BORDER_GAME_LIP_LIGHT: Color32 = Color32::from_rgb(178, 154, 118);
+pub const BORDER_DARK_CONTOUR: Color32 = Color32::from_rgb(56, 42, 28);
+pub const TEXT_INK_LIGHT: Color32 = Color32::from_rgb(36, 26, 18);
+pub const TEXT_MUTED_LIGHT: Color32 = Color32::from_rgb(98, 80, 58);
 
-// Cobalt Dusk Game-Engine Studio Surfaces (Dark Mode)
-pub const BG_VOID_DARK: Color32 = Color32::from_rgb(24, 34, 50);
-pub const BG_PANEL_DARK: Color32 = Color32::from_rgb(29, 41, 60);
-pub const BG_CARD_DARK: Color32 = Color32::from_rgb(36, 50, 72);
-pub const BG_CARD_ELEVATED_DARK: Color32 = Color32::from_rgb(43, 59, 84);
-pub const BORDER_SUBTLE_DARK: Color32 = Color32::from_rgb(66, 88, 120);
+// Obsidian Citadel & Forged Brass Surfaces (Dark Mode)
+pub const BG_VOID_DARK: Color32 = Color32::from_rgb(22, 24, 32);
+pub const BG_PANEL_DARK: Color32 = Color32::from_rgb(26, 29, 38);
+pub const BG_CARD_DARK: Color32 = Color32::from_rgb(34, 37, 48);
+pub const BORDER_SUBTLE_DARK: Color32 = Color32::from_rgb(112, 94, 68);
 
 pub fn accent_palette(preset: AccentPreset) -> (Color32, Color32) {
     match preset {
@@ -231,70 +230,70 @@ pub fn apply_theme_with_scale(
     style.interaction.resize_grab_radius_corner = 10.0;
     style.animation_time = 0.16;
 
-    let cr_small = CornerRadius::same(8);
-    let cr_med = CornerRadius::same(10);
-    let cr_card = CornerRadius::same(12);
+    let cr_small = CornerRadius::same(5);
+    let cr_med = CornerRadius::same(6);
+    let cr_card = CornerRadius::same(7);
 
     let mut visuals = match mode {
         ThemeMode::Dark => {
             let mut v = Visuals::dark();
-            v.override_text_color = Some(Color32::from_rgb(236, 243, 252));
+            v.override_text_color = Some(Color32::from_rgb(240, 232, 216));
             v.panel_fill = BG_PANEL_DARK;
-            v.window_fill = BG_CARD_DARK;
-            v.extreme_bg_color = Color32::from_rgb(19, 27, 41);
-            v.faint_bg_color = Color32::from_rgb(33, 46, 67);
-            v.code_bg_color = Color32::from_rgb(20, 29, 44);
+            v.window_fill = Color32::from_rgb(35, 38, 49);
+            v.extreme_bg_color = Color32::from_rgb(18, 20, 27);
+            v.faint_bg_color = Color32::from_rgb(30, 33, 44);
+            v.code_bg_color = Color32::from_rgb(18, 20, 27);
             v.window_corner_radius = cr_card;
             v.menu_corner_radius = cr_med;
-            v.window_stroke = Stroke::new(1.5, Color32::from_rgb(76, 102, 138));
+            v.window_stroke = Stroke::new(1.8, Color32::from_rgb(138, 112, 74));
             v.window_shadow = Shadow {
                 offset: [0, 6],
-                blur: 16,
+                blur: 18,
                 spread: 0,
-                color: Color32::from_black_alpha(110),
+                color: Color32::from_black_alpha(135),
             };
             v.popup_shadow = Shadow {
                 offset: [0, 4],
-                blur: 10,
+                blur: 12,
                 spread: 0,
-                color: Color32::from_black_alpha(95),
+                color: Color32::from_black_alpha(115),
             };
 
             v.selection.bg_fill = Color32::from_rgba_unmultiplied(
                 primary_accent.r(),
                 primary_accent.g(),
                 primary_accent.b(),
-                72,
+                78,
             );
-            v.selection.stroke = Stroke::new(1.6, glow_accent);
+            v.selection.stroke = Stroke::new(1.5, glow_accent);
             v.text_cursor.stroke = Stroke::new(2.0, glow_accent);
-            v.hyperlink_color = ACCENT_CYAN;
-            v.warn_fg_color = ACCENT_AMBER;
-            v.error_fg_color = ACCENT_RED;
+            v.hyperlink_color = Color32::from_rgb(104, 198, 218);
+            v.warn_fg_color = Color32::from_rgb(232, 174, 72);
+            v.error_fg_color = Color32::from_rgb(228, 98, 108);
 
             v.widgets.noninteractive = WidgetVisuals {
                 bg_fill: BG_CARD_DARK,
                 weak_bg_fill: BG_PANEL_DARK,
                 bg_stroke: Stroke::new(1.2, BORDER_SUBTLE_DARK),
                 corner_radius: cr_med,
-                fg_stroke: Stroke::new(1.0, Color32::from_rgb(184, 198, 222)),
+                fg_stroke: Stroke::new(1.0, Color32::from_rgb(186, 176, 158)),
                 expansion: 0.0,
             };
             v.widgets.inactive = WidgetVisuals {
-                bg_fill: BG_CARD_ELEVATED_DARK,
-                weak_bg_fill: Color32::from_rgb(38, 53, 76),
-                bg_stroke: Stroke::new(1.2, Color32::from_rgb(74, 98, 132)),
+                bg_fill: Color32::from_rgb(42, 46, 59),
+                weak_bg_fill: Color32::from_rgb(36, 39, 50),
+                bg_stroke: Stroke::new(1.2, Color32::from_rgb(112, 95, 68)),
                 corner_radius: cr_small,
-                fg_stroke: Stroke::new(1.0, Color32::from_rgb(236, 243, 252)),
+                fg_stroke: Stroke::new(1.0, Color32::from_rgb(240, 232, 216)),
                 expansion: 0.0,
             };
             v.widgets.hovered = WidgetVisuals {
-                bg_fill: Color32::from_rgb(50, 68, 96),
-                weak_bg_fill: Color32::from_rgb(45, 62, 88),
-                bg_stroke: Stroke::new(1.6, primary_accent),
+                bg_fill: Color32::from_rgb(54, 58, 72),
+                weak_bg_fill: Color32::from_rgb(48, 52, 66),
+                bg_stroke: Stroke::new(1.5, Color32::from_rgb(196, 158, 92)),
                 corner_radius: cr_small,
-                fg_stroke: Stroke::new(1.2, Color32::WHITE),
-                expansion: 1.0,
+                fg_stroke: Stroke::new(1.2, Color32::from_rgb(252, 246, 234)),
+                expansion: 0.5,
             };
             v.widgets.active = WidgetVisuals {
                 bg_fill: primary_accent,
@@ -305,11 +304,11 @@ pub fn apply_theme_with_scale(
                 expansion: -0.5,
             };
             v.widgets.open = WidgetVisuals {
-                bg_fill: Color32::from_rgb(44, 61, 88),
-                weak_bg_fill: Color32::from_rgb(40, 56, 80),
-                bg_stroke: Stroke::new(1.4, ACCENT_CYAN),
+                bg_fill: Color32::from_rgb(48, 52, 66),
+                weak_bg_fill: Color32::from_rgb(40, 44, 56),
+                bg_stroke: Stroke::new(1.4, Color32::from_rgb(186, 148, 86)),
                 corner_radius: cr_small,
-                fg_stroke: Stroke::new(1.2, Color32::WHITE),
+                fg_stroke: Stroke::new(1.2, Color32::from_rgb(250, 244, 232)),
                 expansion: 0.0,
             };
             v
@@ -318,24 +317,24 @@ pub fn apply_theme_with_scale(
             let mut v = Visuals::light();
             v.override_text_color = Some(TEXT_INK_LIGHT);
             v.panel_fill = BG_PANEL_LIGHT;
-            v.window_fill = BG_CARD_LIGHT;
-            v.extreme_bg_color = BG_SLOT_LIGHT;
-            v.faint_bg_color = Color32::from_rgb(232, 241, 251);
-            v.code_bg_color = Color32::from_rgb(225, 236, 248);
+            v.window_fill = Color32::from_rgb(247, 242, 230);
+            v.extreme_bg_color = Color32::from_rgb(206, 191, 165);
+            v.faint_bg_color = Color32::from_rgb(235, 226, 206);
+            v.code_bg_color = Color32::from_rgb(225, 215, 194);
             v.window_corner_radius = cr_card;
             v.menu_corner_radius = cr_med;
-            v.window_stroke = Stroke::new(1.6, Color32::from_rgb(122, 149, 182));
+            v.window_stroke = Stroke::new(1.8, Color32::from_rgb(138, 108, 72));
             v.window_shadow = Shadow {
-                offset: [0, 4],
-                blur: 10,
+                offset: [0, 5],
+                blur: 14,
                 spread: 0,
-                color: Color32::from_rgba_unmultiplied(24, 42, 68, 34),
+                color: Color32::from_rgba_unmultiplied(42, 30, 18, 48),
             };
             v.popup_shadow = Shadow {
                 offset: [0, 3],
-                blur: 8,
+                blur: 10,
                 spread: 0,
-                color: Color32::from_rgba_unmultiplied(24, 42, 68, 28),
+                color: Color32::from_rgba_unmultiplied(42, 30, 18, 38),
             };
 
             let ink_accent = readable_accent_ink(primary_accent, false);
@@ -343,13 +342,13 @@ pub fn apply_theme_with_scale(
                 primary_accent.r(),
                 primary_accent.g(),
                 primary_accent.b(),
-                48,
+                52,
             );
-            v.selection.stroke = Stroke::new(1.6, ink_accent);
+            v.selection.stroke = Stroke::new(1.5, ink_accent);
             v.text_cursor.stroke = Stroke::new(2.0, ink_accent);
-            v.hyperlink_color = Color32::from_rgb(3, 105, 161);
-            v.warn_fg_color = Color32::from_rgb(180, 83, 9);
-            v.error_fg_color = Color32::from_rgb(185, 28, 28);
+            v.hyperlink_color = Color32::from_rgb(24, 98, 134);
+            v.warn_fg_color = Color32::from_rgb(154, 84, 14);
+            v.error_fg_color = Color32::from_rgb(162, 34, 44);
 
             v.widgets.noninteractive = WidgetVisuals {
                 bg_fill: BG_CARD_LIGHT,
@@ -360,33 +359,33 @@ pub fn apply_theme_with_scale(
                 expansion: 0.0,
             };
             v.widgets.inactive = WidgetVisuals {
-                bg_fill: Color32::from_rgb(235, 243, 252),
-                weak_bg_fill: Color32::from_rgb(228, 238, 249),
-                bg_stroke: Stroke::new(1.3, BORDER_GAME_OUTER_LIGHT),
+                bg_fill: Color32::from_rgb(234, 225, 205),
+                weak_bg_fill: Color32::from_rgb(228, 217, 195),
+                bg_stroke: Stroke::new(1.2, BORDER_GAME_OUTER_LIGHT),
                 corner_radius: cr_small,
                 fg_stroke: Stroke::new(1.1, TEXT_INK_LIGHT),
                 expansion: 0.0,
             };
             v.widgets.hovered = WidgetVisuals {
-                bg_fill: Color32::from_rgb(222, 236, 252),
-                weak_bg_fill: Color32::from_rgb(216, 232, 250),
-                bg_stroke: Stroke::new(1.6, primary_accent),
+                bg_fill: Color32::from_rgb(242, 234, 214),
+                weak_bg_fill: Color32::from_rgb(236, 226, 204),
+                bg_stroke: Stroke::new(1.5, Color32::from_rgb(156, 114, 58)),
                 corner_radius: cr_small,
-                fg_stroke: Stroke::new(1.3, Color32::from_rgb(12, 22, 38)),
-                expansion: 1.0,
+                fg_stroke: Stroke::new(1.3, Color32::from_rgb(24, 16, 10)),
+                expansion: 0.5,
             };
             v.widgets.active = WidgetVisuals {
-                bg_fill: Color32::from_rgb(196, 222, 250),
-                weak_bg_fill: Color32::from_rgb(204, 228, 252),
+                bg_fill: Color32::from_rgb(214, 198, 168),
+                weak_bg_fill: Color32::from_rgb(220, 204, 174),
                 bg_stroke: Stroke::new(1.6, ink_accent),
                 corner_radius: cr_small,
-                fg_stroke: Stroke::new(1.4, Color32::from_rgb(12, 22, 38)),
+                fg_stroke: Stroke::new(1.4, Color32::from_rgb(24, 16, 10)),
                 expansion: -0.5,
             };
             v.widgets.open = WidgetVisuals {
-                bg_fill: Color32::from_rgb(219, 234, 250),
-                weak_bg_fill: Color32::from_rgb(214, 230, 248),
-                bg_stroke: Stroke::new(1.5, primary_accent),
+                bg_fill: Color32::from_rgb(236, 225, 200),
+                weak_bg_fill: Color32::from_rgb(228, 216, 190),
+                bg_stroke: Stroke::new(1.4, Color32::from_rgb(148, 108, 56)),
                 corner_radius: cr_small,
                 fg_stroke: Stroke::new(1.2, TEXT_INK_LIGHT),
                 expansion: 0.0,

@@ -1,6 +1,7 @@
 use egui::{
     epaint::{Mesh, Vertex},
-    pos2, vec2, Color32, ColorImage, Context, Id, Pos2, Rect, TextureHandle, TextureOptions,
+    pos2, vec2, Color32, ColorImage, Context, Id, Pos2, Rect, Shape, TextureHandle, TextureOptions,
+    TextureWrapMode,
 };
 use glam::{Mat3, Vec3};
 use std::sync::{Arc, OnceLock};
@@ -24,6 +25,101 @@ impl UiButtonPlate {
             AccentPreset::Violet => Self::Violet,
             AccentPreset::Amber => Self::Amber,
             AccentPreset::Crimson => Self::Ruby,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RpgPanelPlate {
+    CardLight,
+    CardDark,
+    CardActiveLight,
+    CardActiveDark,
+    RailLight,
+    RailDark,
+    ModalLight,
+    ModalDark,
+    SlotLight,
+    SlotDark,
+    BadgePlate,
+    ProgressTrack,
+    ProgressFill,
+}
+
+impl RpgPanelPlate {
+    pub fn card(dark_mode: bool, selected: bool) -> Self {
+        match (dark_mode, selected) {
+            (false, false) => Self::CardLight,
+            (true, false) => Self::CardDark,
+            (false, true) => Self::CardActiveLight,
+            (true, true) => Self::CardActiveDark,
+        }
+    }
+
+    pub fn rail(dark_mode: bool) -> Self {
+        if dark_mode {
+            Self::RailDark
+        } else {
+            Self::RailLight
+        }
+    }
+
+    pub fn modal(dark_mode: bool) -> Self {
+        if dark_mode {
+            Self::ModalDark
+        } else {
+            Self::ModalLight
+        }
+    }
+
+    pub fn slot(dark_mode: bool) -> Self {
+        if dark_mode {
+            Self::SlotDark
+        } else {
+            Self::SlotLight
+        }
+    }
+
+    /// Source dimensions `(w, h)` and 9-slice border cuts `[left, top, right, bottom]` in source pixels,
+    /// plus default rendered corner caps `[left, top, right, bottom]` in logical points.
+    fn slice_spec(self) -> ([f32; 2], [f32; 4], [f32; 4]) {
+        match self {
+            Self::CardLight | Self::CardDark => (
+                [192.0, 192.0],
+                [36.0, 36.0, 36.0, 36.0],
+                [16.0, 16.0, 16.0, 16.0],
+            ),
+            Self::CardActiveLight | Self::CardActiveDark => (
+                [192.0, 192.0],
+                [40.0, 40.0, 40.0, 40.0],
+                [18.0, 18.0, 18.0, 18.0],
+            ),
+            Self::RailLight | Self::RailDark => (
+                [192.0, 192.0],
+                [34.0, 34.0, 34.0, 34.0],
+                [15.0, 15.0, 15.0, 15.0],
+            ),
+            Self::ModalLight | Self::ModalDark => (
+                [224.0, 224.0],
+                [42.0, 42.0, 42.0, 42.0],
+                [18.0, 18.0, 18.0, 18.0],
+            ),
+            Self::SlotLight | Self::SlotDark => (
+                [128.0, 128.0],
+                [24.0, 24.0, 24.0, 24.0],
+                [10.0, 10.0, 10.0, 10.0],
+            ),
+            Self::BadgePlate => (
+                [128.0, 40.0],
+                [20.0, 10.0, 20.0, 10.0],
+                [9.0, 5.0, 9.0, 5.0],
+            ),
+            Self::ProgressTrack => (
+                [240.0, 40.0],
+                [24.0, 10.0, 24.0, 10.0],
+                [12.0, 5.0, 12.0, 5.0],
+            ),
+            Self::ProgressFill => ([240.0, 28.0], [12.0, 6.0, 12.0, 6.0], [6.0, 3.0, 6.0, 3.0]),
         }
     }
 }
@@ -143,6 +239,22 @@ struct DecodedUiSprites {
     btn_ruby: ColorImage,
     btn_cerulean: ColorImage,
     btn_violet: ColorImage,
+    panel_card_light: ColorImage,
+    panel_card_dark: ColorImage,
+    panel_card_active_light: ColorImage,
+    panel_card_active_dark: ColorImage,
+    panel_rail_light: ColorImage,
+    panel_rail_dark: ColorImage,
+    panel_modal_light: ColorImage,
+    panel_modal_dark: ColorImage,
+    panel_slot_light: ColorImage,
+    panel_slot_dark: ColorImage,
+    badge_plate: ColorImage,
+    bar_progress_track: ColorImage,
+    bar_progress_fill: ColorImage,
+    divider_rpg: ColorImage,
+    bg_rpg_light: ColorImage,
+    bg_rpg_dark: ColorImage,
     icons: Vec<ColorImage>,
 }
 
@@ -153,6 +265,22 @@ pub struct LoadedUiTextures {
     btn_ruby: TextureHandle,
     btn_cerulean: TextureHandle,
     btn_violet: TextureHandle,
+    panel_card_light: TextureHandle,
+    panel_card_dark: TextureHandle,
+    panel_card_active_light: TextureHandle,
+    panel_card_active_dark: TextureHandle,
+    panel_rail_light: TextureHandle,
+    panel_rail_dark: TextureHandle,
+    panel_modal_light: TextureHandle,
+    panel_modal_dark: TextureHandle,
+    panel_slot_light: TextureHandle,
+    panel_slot_dark: TextureHandle,
+    badge_plate: TextureHandle,
+    bar_progress_track: TextureHandle,
+    bar_progress_fill: TextureHandle,
+    divider_rpg: TextureHandle,
+    bg_rpg_light: TextureHandle,
+    bg_rpg_dark: TextureHandle,
     icons: Vec<TextureHandle>,
 }
 
@@ -165,6 +293,36 @@ impl LoadedUiTextures {
             UiButtonPlate::Ruby => &self.btn_ruby,
             UiButtonPlate::Cerulean => &self.btn_cerulean,
             UiButtonPlate::Violet => &self.btn_violet,
+        }
+    }
+
+    pub fn panel(&self, plate: RpgPanelPlate) -> &TextureHandle {
+        match plate {
+            RpgPanelPlate::CardLight => &self.panel_card_light,
+            RpgPanelPlate::CardDark => &self.panel_card_dark,
+            RpgPanelPlate::CardActiveLight => &self.panel_card_active_light,
+            RpgPanelPlate::CardActiveDark => &self.panel_card_active_dark,
+            RpgPanelPlate::RailLight => &self.panel_rail_light,
+            RpgPanelPlate::RailDark => &self.panel_rail_dark,
+            RpgPanelPlate::ModalLight => &self.panel_modal_light,
+            RpgPanelPlate::ModalDark => &self.panel_modal_dark,
+            RpgPanelPlate::SlotLight => &self.panel_slot_light,
+            RpgPanelPlate::SlotDark => &self.panel_slot_dark,
+            RpgPanelPlate::BadgePlate => &self.badge_plate,
+            RpgPanelPlate::ProgressTrack => &self.bar_progress_track,
+            RpgPanelPlate::ProgressFill => &self.bar_progress_fill,
+        }
+    }
+
+    pub fn divider(&self) -> &TextureHandle {
+        &self.divider_rpg
+    }
+
+    pub fn backdrop(&self, dark_mode: bool) -> &TextureHandle {
+        if dark_mode {
+            &self.bg_rpg_dark
+        } else {
+            &self.bg_rpg_light
         }
     }
 
@@ -193,6 +351,40 @@ fn decoded_sprites() -> &'static DecodedUiSprites {
         btn_ruby: decode_png_rgba(include_bytes!("../../../assets/ui/btn_ruby.png")),
         btn_cerulean: decode_png_rgba(include_bytes!("../../../assets/ui/btn_cerulean.png")),
         btn_violet: decode_png_rgba(include_bytes!("../../../assets/ui/btn_violet.png")),
+        panel_card_light: decode_png_rgba(include_bytes!(
+            "../../../assets/ui/panel_card_light.png"
+        )),
+        panel_card_dark: decode_png_rgba(include_bytes!("../../../assets/ui/panel_card_dark.png")),
+        panel_card_active_light: decode_png_rgba(include_bytes!(
+            "../../../assets/ui/panel_card_active_light.png"
+        )),
+        panel_card_active_dark: decode_png_rgba(include_bytes!(
+            "../../../assets/ui/panel_card_active_dark.png"
+        )),
+        panel_rail_light: decode_png_rgba(include_bytes!(
+            "../../../assets/ui/panel_rail_light.png"
+        )),
+        panel_rail_dark: decode_png_rgba(include_bytes!("../../../assets/ui/panel_rail_dark.png")),
+        panel_modal_light: decode_png_rgba(include_bytes!(
+            "../../../assets/ui/panel_modal_light.png"
+        )),
+        panel_modal_dark: decode_png_rgba(include_bytes!(
+            "../../../assets/ui/panel_modal_dark.png"
+        )),
+        panel_slot_light: decode_png_rgba(include_bytes!(
+            "../../../assets/ui/panel_slot_light.png"
+        )),
+        panel_slot_dark: decode_png_rgba(include_bytes!("../../../assets/ui/panel_slot_dark.png")),
+        badge_plate: decode_png_rgba(include_bytes!("../../../assets/ui/badge_plate.png")),
+        bar_progress_track: decode_png_rgba(include_bytes!(
+            "../../../assets/ui/bar_progress_track.png"
+        )),
+        bar_progress_fill: decode_png_rgba(include_bytes!(
+            "../../../assets/ui/bar_progress_fill.png"
+        )),
+        divider_rpg: decode_png_rgba(include_bytes!("../../../assets/ui/divider_rpg.png")),
+        bg_rpg_light: decode_png_rgba(include_bytes!("../../../assets/ui/bg_rpg_light.png")),
+        bg_rpg_dark: decode_png_rgba(include_bytes!("../../../assets/ui/bg_rpg_dark.png")),
         icons: UiAssetIcon::ALL
             .iter()
             .map(|&icon| decode_png_rgba(icon.png_bytes()))
@@ -201,14 +393,20 @@ fn decoded_sprites() -> &'static DecodedUiSprites {
 }
 
 pub fn ui_textures(ctx: &Context) -> Arc<LoadedUiTextures> {
-    let cache_id = Id::unique("thk_loaded_ui_textures_v2");
+    let cache_id = Id::unique("thk_loaded_ui_textures_v3_rpg");
     if let Some(existing) = ctx.data_mut(|d| d.get_temp::<Arc<LoadedUiTextures>>(cache_id)) {
         return existing;
     }
 
     let s = decoded_sprites();
     let opts = TextureOptions::LINEAR;
+    let repeat_opts = TextureOptions {
+        wrap_mode: TextureWrapMode::Repeat,
+        ..TextureOptions::LINEAR
+    };
     let upload = |name: &str, img: &ColorImage| ctx.load_texture(name, img.clone(), opts);
+    let upload_repeat =
+        |name: &str, img: &ColorImage| ctx.load_texture(name, img.clone(), repeat_opts);
 
     let loaded = Arc::new(LoadedUiTextures {
         btn_emerald: upload("thk_ui_btn_emerald", &s.btn_emerald),
@@ -217,6 +415,25 @@ pub fn ui_textures(ctx: &Context) -> Arc<LoadedUiTextures> {
         btn_ruby: upload("thk_ui_btn_ruby", &s.btn_ruby),
         btn_cerulean: upload("thk_ui_btn_cerulean", &s.btn_cerulean),
         btn_violet: upload("thk_ui_btn_violet", &s.btn_violet),
+        panel_card_light: upload("thk_ui_panel_card_light", &s.panel_card_light),
+        panel_card_dark: upload("thk_ui_panel_card_dark", &s.panel_card_dark),
+        panel_card_active_light: upload(
+            "thk_ui_panel_card_active_light",
+            &s.panel_card_active_light,
+        ),
+        panel_card_active_dark: upload("thk_ui_panel_card_active_dark", &s.panel_card_active_dark),
+        panel_rail_light: upload("thk_ui_panel_rail_light", &s.panel_rail_light),
+        panel_rail_dark: upload("thk_ui_panel_rail_dark", &s.panel_rail_dark),
+        panel_modal_light: upload("thk_ui_panel_modal_light", &s.panel_modal_light),
+        panel_modal_dark: upload("thk_ui_panel_modal_dark", &s.panel_modal_dark),
+        panel_slot_light: upload("thk_ui_panel_slot_light", &s.panel_slot_light),
+        panel_slot_dark: upload("thk_ui_panel_slot_dark", &s.panel_slot_dark),
+        badge_plate: upload("thk_ui_badge_plate", &s.badge_plate),
+        bar_progress_track: upload("thk_ui_bar_progress_track", &s.bar_progress_track),
+        bar_progress_fill: upload("thk_ui_bar_progress_fill", &s.bar_progress_fill),
+        divider_rpg: upload("thk_ui_divider_rpg", &s.divider_rpg),
+        bg_rpg_light: upload_repeat("thk_ui_bg_rpg_light", &s.bg_rpg_light),
+        bg_rpg_dark: upload_repeat("thk_ui_bg_rpg_dark", &s.bg_rpg_dark),
         icons: UiAssetIcon::ALL
             .iter()
             .zip(s.icons.iter())
@@ -228,44 +445,47 @@ pub fn ui_textures(ctx: &Context) -> Arc<LoadedUiTextures> {
     loaded
 }
 
-/// Renders a 9-slice scaled tactile game-engine button plate (`240x64` source) with zero corner distortion.
-pub fn paint_nine_slice_button(
-    painter: &egui::Painter,
+fn build_nine_slice_shape(
+    tex_id: egui::TextureId,
     rect: Rect,
-    plate: UiButtonPlate,
+    src_size: [f32; 2],
+    src_borders: [f32; 4],
+    dst_caps: [f32; 4],
     tint: Color32,
-) {
-    if rect.width() < 4.0 || rect.height() < 4.0 {
-        return;
+    border_only: bool,
+) -> Shape {
+    if rect.width() < 2.0 || rect.height() < 2.0 {
+        return Shape::Noop;
     }
-    let atlas = ui_textures(painter.ctx());
-    let tex = atlas.button(plate);
 
-    // Source 240x64: left/right corner bevel = 28px, top rim = 20px, bottom 3D lip = 22px
-    let u = [0.0_f32, 28.0 / 240.0, (240.0 - 28.0) / 240.0, 1.0];
-    let v = [0.0_f32, 20.0 / 64.0, (64.0 - 22.0) / 64.0, 1.0];
+    let [sw, sh] = src_size;
+    let [bl, bt, br, bb] = src_borders;
+    let u = [0.0_f32, bl / sw, (sw - br) / sw, 1.0];
+    let v = [0.0_f32, bt / sh, (sh - bb) / sh, 1.0];
 
-    let scale = (rect.height() / 44.0).clamp(0.42, 1.32);
-    let cap_x = (20.0 * scale).min(rect.width() * 0.45);
-    let cap_top = (13.5 * scale).min(rect.height() * 0.42);
-    let cap_bot = (15.0 * scale).min(rect.height() * 0.45);
+    let max_cx = rect.width() * 0.45;
+    let max_cy = rect.height() * 0.45;
+    let cl = dst_caps[0].min(max_cx);
+    let ct = dst_caps[1].min(max_cy);
+    let cr = dst_caps[2].min(max_cx);
+    let cb = dst_caps[3].min(max_cy);
 
     let xs = [
         rect.left(),
-        rect.left() + cap_x,
-        rect.right() - cap_x,
+        rect.left() + cl,
+        rect.right() - cr,
         rect.right(),
     ];
     let ys = [
         rect.top(),
-        rect.top() + cap_top,
-        rect.bottom() - cap_bot,
+        rect.top() + ct,
+        rect.bottom() - cb,
         rect.bottom(),
     ];
 
-    let mut mesh = Mesh::with_texture(tex.id());
+    let mut mesh = Mesh::with_texture(tex_id);
     mesh.vertices.reserve(16);
-    mesh.indices.reserve(54);
+    mesh.indices.reserve(if border_only { 48 } else { 54 });
 
     for ry in 0..4 {
         for rx in 0..4 {
@@ -279,6 +499,9 @@ pub fn paint_nine_slice_button(
 
     for ry in 0..3_u32 {
         for rx in 0..3_u32 {
+            if border_only && rx == 1 && ry == 1 {
+                continue;
+            }
             let i00 = ry * 4 + rx;
             let i10 = i00 + 1;
             let i01 = i00 + 4;
@@ -288,7 +511,161 @@ pub fn paint_nine_slice_button(
         }
     }
 
-    painter.add(egui::Shape::mesh(mesh));
+    Shape::mesh(mesh)
+}
+
+/// Builds a 9-slice RPG panel mesh ready for deferred `painter.set(bg_idx, ...)` insertion.
+pub fn rpg_panel_shape(ctx: &Context, rect: Rect, plate: RpgPanelPlate, tint: Color32) -> Shape {
+    let atlas = ui_textures(ctx);
+    let tex = atlas.panel(plate);
+    let (src_size, src_borders, dst_caps) = plate.slice_spec();
+    build_nine_slice_shape(tex.id(), rect, src_size, src_borders, dst_caps, tint, false)
+}
+
+/// Builds a hollow 8-quad RPG border frame (skipping the center fill) so native `egui::Window`
+/// titlebars and body contents remain unoccluded while framed in carved stone & bronze corners.
+pub fn rpg_panel_border_shape(
+    ctx: &Context,
+    rect: Rect,
+    plate: RpgPanelPlate,
+    border_cap_pt: f32,
+    tint: Color32,
+) -> Shape {
+    let atlas = ui_textures(ctx);
+    let tex = atlas.panel(plate);
+    let (src_size, src_borders, _) = plate.slice_spec();
+    let caps = [border_cap_pt; 4];
+    build_nine_slice_shape(tex.id(), rect, src_size, src_borders, caps, tint, true)
+}
+
+/// Paints a 9-slice RPG panel directly onto `painter`.
+pub fn paint_rpg_panel(painter: &egui::Painter, rect: Rect, plate: RpgPanelPlate, tint: Color32) {
+    let shape = rpg_panel_shape(painter.ctx(), rect, plate, tint);
+    if !matches!(shape, Shape::Noop) {
+        painter.add(shape);
+    }
+}
+
+/// Paints a seamlessly tiled 512x512 painterly RPG stone/parchment backdrop across `rect`.
+pub fn paint_tiled_rpg_backdrop(
+    painter: &egui::Painter,
+    rect: Rect,
+    dark_mode: bool,
+    tint: Color32,
+) {
+    if rect.width() < 2.0 || rect.height() < 2.0 {
+        return;
+    }
+    let atlas = ui_textures(painter.ctx());
+    let tex = atlas.backdrop(dark_mode);
+    let tile_pt = 420.0_f32;
+    let u0 = rect.left() / tile_pt;
+    let v0 = rect.top() / tile_pt;
+    let u1 = rect.right() / tile_pt;
+    let v1 = rect.bottom() / tile_pt;
+    let mut mesh = Mesh::with_texture(tex.id());
+    mesh.vertices.extend_from_slice(&[
+        Vertex {
+            pos: rect.left_top(),
+            uv: pos2(u0, v0),
+            color: tint,
+        },
+        Vertex {
+            pos: rect.right_top(),
+            uv: pos2(u1, v0),
+            color: tint,
+        },
+        Vertex {
+            pos: rect.right_bottom(),
+            uv: pos2(u1, v1),
+            color: tint,
+        },
+        Vertex {
+            pos: rect.left_bottom(),
+            uv: pos2(u0, v1),
+            color: tint,
+        },
+    ]);
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Paints the hammered-bronze diamond filigree divider centered horizontally across `rect`
+/// without distorting the central diamond crest (3-slice horizontal mesh).
+pub fn paint_rpg_divider(painter: &egui::Painter, rect: Rect, tint: Color32) {
+    if rect.width() < 16.0 || rect.height() < 2.0 {
+        return;
+    }
+    let atlas = ui_textures(painter.ctx());
+    let tex = atlas.divider();
+    let h = rect.height().clamp(8.0, 14.0);
+    let draw_rect = Rect::from_center_size(rect.center(), vec2(rect.width(), h));
+
+    // Source 320x24: keep center diamond [136..184] (48px wide) aspect-locked in the middle.
+    let u = [0.0_f32, 136.0 / 320.0, 184.0 / 320.0, 1.0];
+    let center_w = (h * (48.0 / 24.0)).min(draw_rect.width() * 0.40);
+    let cx = draw_rect.center().x;
+    let xs = [
+        draw_rect.left(),
+        cx - center_w * 0.5,
+        cx + center_w * 0.5,
+        draw_rect.right(),
+    ];
+    let ys = [draw_rect.top(), draw_rect.bottom()];
+
+    let mut mesh = Mesh::with_texture(tex.id());
+    mesh.vertices.reserve(8);
+    mesh.indices.reserve(18);
+    for (ry, &y) in ys.iter().enumerate() {
+        let v = ry as f32;
+        for rx in 0..4 {
+            mesh.vertices.push(Vertex {
+                pos: pos2(xs[rx], y),
+                uv: pos2(u[rx], v),
+                color: tint,
+            });
+        }
+    }
+    for rx in 0..3_u32 {
+        let i00 = rx;
+        let i10 = rx + 1;
+        let i01 = rx + 4;
+        let i11 = rx + 5;
+        mesh.indices
+            .extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Renders a 9-slice forged RPG button plate (`240x64` source) with zero corner distortion.
+pub fn paint_nine_slice_button(
+    painter: &egui::Painter,
+    rect: Rect,
+    plate: UiButtonPlate,
+    tint: Color32,
+) {
+    if rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
+    let atlas = ui_textures(painter.ctx());
+    let tex = atlas.button(plate);
+
+    let scale = (rect.height() / 42.0).clamp(0.45, 1.25);
+    let cap_x = (17.0 * scale).min(rect.width() * 0.42);
+    let cap_y = (10.5 * scale).min(rect.height() * 0.42);
+
+    let shape = build_nine_slice_shape(
+        tex.id(),
+        rect,
+        [240.0, 64.0],
+        [32.0, 16.0, 32.0, 16.0],
+        [cap_x, cap_y, cap_x, cap_y],
+        tint,
+        false,
+    );
+    if !matches!(shape, Shape::Noop) {
+        painter.add(shape);
+    }
 }
 
 /// Projects a stylized 3D icon onto a real-time 3D perspective-tilted quad with floating motion.
@@ -352,5 +729,5 @@ pub fn paint_tilted_ai_icon(
         },
     ]);
     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-    painter.add(egui::Shape::mesh(mesh));
+    painter.add(Shape::mesh(mesh));
 }

@@ -8,19 +8,19 @@ pub mod modpacks;
 pub mod servers;
 
 use crate::fx3d::{
-    gaming_card_3d, paint_gaming_3d_backdrop, paint_glowing_progress_bar, paint_icon_3d,
-    paint_vector_icon, section_enter_offset, tactile_button_3d, ButtonStyle3d, Icon3dKind,
-    VectorIcon,
+    gaming_card_3d, lerp_color, paint_gaming_3d_backdrop, paint_glowing_progress_bar,
+    paint_icon_3d, paint_rpg_rail_panel, paint_vector_icon, rpg_divider, section_enter_offset,
+    tactile_button_3d, ButtonStyle3d, Icon3dKind, VectorIcon,
 };
 use crate::state::{ActiveSection, LauncherAppState, ToastKind};
 use crate::theme::{
     accent_palette, readable_accent_ink, ACCENT_AMBER, ACCENT_BLUE, ACCENT_CYAN, ACCENT_EMERALD,
-    ACCENT_ORANGE, ACCENT_RED, ACCENT_VIOLET, BG_PANEL_DARK, BG_PANEL_LIGHT, BG_SKY_LIGHT,
-    BG_VOID_DARK, TEXT_INK_LIGHT,
+    ACCENT_ORANGE, ACCENT_RED, ACCENT_VIOLET, BG_SKY_LIGHT, BG_VOID_DARK, TEXT_INK_LIGHT,
 };
+use crate::ui_assets::{rpg_panel_shape, RpgPanelPlate};
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense,
-    Stroke, Vec2,
+    Shape, Vec2,
 };
 use thk_network::{MotdSpan, VirtualPortClientInfo, VirtualPortHostInfo};
 
@@ -317,377 +317,388 @@ fn render_left_nav_rail(app: &mut LauncherAppState, ui: &mut egui::Ui, insets: S
         top: margin_i8(14.0 + insets.top),
         bottom: margin_i8(14.0 + insets.bottom),
     };
+    let dark = ui.visuals().dark_mode;
     egui::Panel::left("thk_left_nav_rail")
         .resizable(!cfg!(target_os = "android"))
         .default_size(def_nav_w)
         .size_range(min_nav_w..=max_nav_w)
-        .frame(Frame::side_top_panel(ui.style()).inner_margin(rail_margin))
+        .frame(Frame::NONE)
         .show(ui, |ui| {
-            locked_panel_body(ui, |ui| {
-                let nav_scroll_w = ui.available_width();
-                egui::ScrollArea::vertical()
-                    .id_salt("navigation_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_max_width(nav_scroll_w);
-                        gaming_card_3d(
-                            ui,
-                            "nav_brand_showcase",
-                            false,
-                            primary_accent,
-                            Margin::symmetric(10, 8),
-                            |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    paint_icon_3d(ui, 40.0, Icon3dKind::BrandVoxelCore, true);
-                                    let right_w = ui.available_width().max(40.0);
-                                    ui.vertical(|ui| {
-                                        ui.set_max_width(right_w);
-                                        let dark = ui.visuals().dark_mode;
-                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                        ui.label(
-                                            RichText::new("TriHienKun")
-                                                .strong()
-                                                .size(16.0)
-                                                .color(readable_accent_ink(primary_accent, dark)),
-                                        );
-                                        ui.label(
-                                            RichText::new("Laucher")
-                                                .size(11.4)
-                                                .strong()
-                                                .color(readable_accent_ink(ACCENT_CYAN, dark)),
-                                        );
-                                    });
-                                });
-                            },
-                        );
-
-                        ui.add_space(10.0);
-
-                        let nav_items = [
-                            (
-                                ActiveSection::Home,
-                                Icon3dKind::HomePortal,
-                                primary_accent,
-                                app.i18n.t("nav.home").to_string(),
-                            ),
-                            (
-                                ActiveSection::Modpacks,
-                                Icon3dKind::ModpackCrate,
-                                ACCENT_AMBER,
-                                app.i18n.t("nav.modpacks").to_string(),
-                            ),
-                            (
-                                ActiveSection::Servers,
-                                Icon3dKind::ServerBladeTower,
-                                ACCENT_CYAN,
-                                app.i18n.t("nav.servers").to_string(),
-                            ),
-                            (
-                                ActiveSection::Accounts,
-                                Icon3dKind::AccountCharacter,
-                                ACCENT_VIOLET,
-                                app.i18n.t("nav.accounts").to_string(),
-                            ),
-                        ];
-
-                        for (sec, icon_kind, accent, label) in nav_items {
-                            let is_active = app.section == sec;
-                            let card_resp = section_navigation_card(
-                                ui, sec, &label, icon_kind, accent, is_active,
-                            );
-                            if card_resp.clicked() {
-                                app.set_section(sec);
-                            }
-                            ui.add_space(2.0);
-                        }
-
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(app.i18n.tr("Công cụ hệ thống", "System tools"))
-                                .size(11.5)
-                                .weak()
-                                .strong(),
-                        );
-                        ui.add_space(4.0);
-
-                        let tools: [(u8, Icon3dKind, Color32, String); 3] = [
-                            (
-                                1,
-                                Icon3dKind::JavaReactor,
-                                ACCENT_ORANGE,
-                                app.i18n.t("nav.java").to_string(),
-                            ),
-                            (
-                                2,
-                                Icon3dKind::LanRadar,
-                                ACCENT_CYAN,
-                                app.i18n.t("nav.lan").to_string(),
-                            ),
-                            (
-                                3,
-                                Icon3dKind::SettingsGyro,
-                                ACCENT_VIOLET,
-                                app.i18n.t("nav.settings").to_string(),
-                            ),
-                        ];
-
-                        for (tool_id, icon_kind, accent, label) in tools {
-                            let lan_live = tool_id == 2
-                                && (app.has_active_online_room() || app.lan_modal.scanner_active);
-                            let is_open = match tool_id {
-                                1 => app.show_java_modal,
-                                2 => app.show_lan_modal || lan_live,
-                                _ => app.show_settings_modal,
-                            };
-                            let eff_accent = if lan_live && !app.show_lan_modal {
-                                ACCENT_EMERALD
-                            } else {
-                                accent
-                            };
-                            let (_, resp) = gaming_card_3d(
-                                ui,
-                                ("nav_tool_card", tool_id),
-                                is_open,
-                                eff_accent,
-                                Margin::symmetric(10, 5),
-                                |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        paint_icon_3d(ui, 25.0, icon_kind, is_open);
-                                        ui.add_space(4.0);
-                                        let rt = RichText::new(&label).size(12.8).strong();
-                                        if ui.available_width() < 116.0 {
-                                            ui.add(egui::Label::new(rt).truncate());
-                                        } else {
-                                            bounded_wrap_label(
-                                                ui,
-                                                rt,
-                                                ui.available_width().max(44.0),
-                                            );
-                                        }
-                                    });
-                                },
-                            );
-                            let resp = resp.interact(Sense::click());
-                            resp.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::Role::Button,
-                                    ui.is_enabled(),
-                                    &label,
-                                )
-                            });
-                            if resp.clicked() {
-                                app.click_sfx();
-                                match tool_id {
-                                    1 => app.open_java_manager(),
-                                    2 => app.open_lan_share_modal(),
-                                    _ => {
-                                        app.show_settings_modal = true;
-                                        app.refresh_cache_size();
-                                        app.refresh_recovery_artifacts(false);
-                                    }
-                                }
-                            }
-                            ui.add_space(2.0);
-                        }
-
-                        #[cfg(not(target_os = "android"))]
-                        {
-                            let mw_title =
-                                app.i18n.tr("Cửa sổ Đa nhiệm", "Multi-Window").to_string();
-                            let (_, mw_resp) = gaming_card_3d(
-                                ui,
-                                "nav_multiwindow_card",
-                                app.detached.secondary_workspace_open,
-                                ACCENT_BLUE,
-                                Margin::symmetric(10, 5),
-                                |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        paint_icon_3d(
-                                            ui,
-                                            25.0,
-                                            Icon3dKind::MultiWindow,
-                                            app.detached.secondary_workspace_open,
-                                        );
-                                        ui.add_space(4.0);
-                                        let rt = RichText::new(&mw_title).size(12.8).strong();
-                                        if ui.available_width() < 116.0 {
-                                            ui.add(egui::Label::new(rt).truncate());
-                                        } else {
-                                            bounded_wrap_label(
-                                                ui,
-                                                rt,
-                                                ui.available_width().max(44.0),
-                                            );
-                                        }
-                                    });
-                                },
-                            );
-                            let mw_resp = mw_resp.interact(Sense::click());
-                            mw_resp.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::Role::Button,
-                                    ui.is_enabled(),
-                                    &mw_title,
-                                )
-                            });
-                            if mw_resp.clicked() {
-                                app.click_sfx();
-                                app.detached.secondary_workspace_open =
-                                    !app.detached.secondary_workspace_open;
-                            }
-                            ui.add_space(2.0);
-                        }
-
-                        #[cfg(target_os = "android")]
-                        {
-                            let rot_title =
-                                app.i18n.tr("Xoay màn hình", "Rotate Screen").to_string();
-                            let mode_lbl = app
-                                .mobile_orientation_label(app.settings.mobile_orientation)
-                                .to_string();
-                            let (_, rot_resp) = gaming_card_3d(
-                                ui,
-                                "nav_mobile_rotate_card",
-                                false,
-                                ACCENT_EMERALD,
-                                Margin::symmetric(10, 5),
-                                |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        paint_icon_3d(ui, 24.0, Icon3dKind::ScreenRotate, false);
-                                        ui.add_space(4.0);
-                                        let right_w = ui.available_width().max(44.0);
-                                        ui.vertical(|ui| {
-                                            ui.set_max_width(right_w);
-                                            bounded_wrap_label(
-                                                ui,
-                                                RichText::new(&rot_title).size(12.4).strong(),
-                                                right_w,
-                                            );
-                                            badge(ui, &mode_lbl, ACCENT_EMERALD);
-                                        });
-                                    });
-                                },
-                            );
-                            let rot_resp = rot_resp.interact(Sense::click());
-                            rot_resp.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::Role::Button,
-                                    ui.is_enabled(),
-                                    &rot_title,
-                                )
-                            });
-                            if rot_resp.clicked() {
-                                app.click_sfx();
-                                app.cycle_mobile_orientation();
-                            }
-                            ui.add_space(2.0);
-
-                            let pad_title = app
-                                .i18n
-                                .tr("Màn hình Game & Phím", "Game Screen & Controls")
-                                .to_string();
-                            let (_, pad_resp) = gaming_card_3d(
-                                ui,
-                                "nav_mobile_game_screen_card",
-                                app.mobile_game.screen_open,
-                                ACCENT_CYAN,
-                                Margin::symmetric(10, 5),
-                                |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        paint_icon_3d(
-                                            ui,
-                                            24.0,
-                                            Icon3dKind::MobileGamepad,
-                                            app.mobile_game.screen_open,
-                                        );
-                                        ui.add_space(4.0);
-                                        let right_w = ui.available_width().max(44.0);
-                                        ui.vertical(|ui| {
-                                            ui.set_max_width(right_w);
-                                            bounded_wrap_label(
-                                                ui,
-                                                RichText::new(&pad_title).size(12.4).strong(),
-                                                right_w,
-                                            );
-                                        });
-                                    });
-                                },
-                            );
-                            let pad_resp = pad_resp.interact(Sense::click());
-                            pad_resp.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::Role::Button,
-                                    ui.is_enabled(),
-                                    &pad_title,
-                                )
-                            });
-                            if pad_resp.clicked() {
-                                app.click_sfx();
-                                app.open_mobile_game_screen(false);
-                            }
-                            ui.add_space(2.0);
-                        }
-
-                        ui.add_space(14.0);
-                        ui.vertical(|ui| {
-                            ui.set_max_width(ui.available_width());
-                            ui.label(
-                                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                    .size(10.8)
-                                    .weak(),
-                            );
-                            ui.add_space(4.0);
-                            let sel_acct = app.selected_account().cloned();
+            paint_rpg_rail_panel(ui.painter(), ui.max_rect(), dark);
+            Frame::NONE.inner_margin(rail_margin).show(ui, |ui| {
+                locked_panel_body(ui, |ui| {
+                    let nav_scroll_w = ui.available_width();
+                    egui::ScrollArea::vertical()
+                        .id_salt("navigation_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_max_width(nav_scroll_w);
                             gaming_card_3d(
                                 ui,
-                                "nav_active_player_hud",
-                                sel_acct.is_some(),
-                                ACCENT_EMERALD,
-                                Margin::symmetric(10, 7),
+                                "nav_brand_showcase",
+                                false,
+                                primary_accent,
+                                Margin::symmetric(10, 8),
                                 |ui| {
-                                    let hud_w = ui.available_width();
-                                    ui.set_width(hud_w);
-                                    if let Some(acct) = sel_acct {
-                                        let dark = ui.visuals().dark_mode;
-                                        ui.horizontal_wrapped(|ui| {
-                                            bounded_wrap_label(
-                                                ui,
-                                                RichText::new(&acct.username)
-                                                    .size(13.0)
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        paint_icon_3d(ui, 40.0, Icon3dKind::BrandVoxelCore, true);
+                                        let right_w = ui.available_width().max(40.0);
+                                        ui.vertical(|ui| {
+                                            ui.set_max_width(right_w);
+                                            let dark = ui.visuals().dark_mode;
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            ui.label(
+                                                RichText::new("TriHienKun")
                                                     .strong()
+                                                    .size(16.0)
                                                     .color(readable_accent_ink(
-                                                        ACCENT_EMERALD,
+                                                        primary_accent,
                                                         dark,
                                                     )),
-                                                (hud_w - 4.0).max(40.0),
                                             );
-                                            badge(ui, acct.account_type.as_str(), ACCENT_BLUE);
+                                            ui.label(
+                                                RichText::new("Laucher")
+                                                    .size(11.4)
+                                                    .strong()
+                                                    .color(readable_accent_ink(ACCENT_CYAN, dark)),
+                                            );
                                         });
-                                    } else {
-                                        bounded_wrap_label(
-                                            ui,
-                                            RichText::new(
-                                                app.i18n.tr(
-                                                    "Chưa chọn tài khoản",
-                                                    "No account selected",
-                                                ),
-                                            )
-                                            .size(11.8)
-                                            .weak(),
-                                            hud_w.max(40.0),
-                                        );
-                                    }
+                                    });
                                 },
                             );
+
+                            ui.add_space(10.0);
+
+                            let nav_items = [
+                                (
+                                    ActiveSection::Home,
+                                    Icon3dKind::HomePortal,
+                                    primary_accent,
+                                    app.i18n.t("nav.home").to_string(),
+                                ),
+                                (
+                                    ActiveSection::Modpacks,
+                                    Icon3dKind::ModpackCrate,
+                                    ACCENT_AMBER,
+                                    app.i18n.t("nav.modpacks").to_string(),
+                                ),
+                                (
+                                    ActiveSection::Servers,
+                                    Icon3dKind::ServerBladeTower,
+                                    ACCENT_CYAN,
+                                    app.i18n.t("nav.servers").to_string(),
+                                ),
+                                (
+                                    ActiveSection::Accounts,
+                                    Icon3dKind::AccountCharacter,
+                                    ACCENT_VIOLET,
+                                    app.i18n.t("nav.accounts").to_string(),
+                                ),
+                            ];
+
+                            for (sec, icon_kind, accent, label) in nav_items {
+                                let is_active = app.section == sec;
+                                let card_resp = section_navigation_card(
+                                    ui, sec, &label, icon_kind, accent, is_active,
+                                );
+                                if card_resp.clicked() {
+                                    app.set_section(sec);
+                                }
+                                ui.add_space(2.0);
+                            }
+
+                            ui.add_space(6.0);
+                            rpg_divider(ui);
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(app.i18n.tr("Công cụ hệ thống", "System tools"))
+                                    .size(11.5)
+                                    .weak()
+                                    .strong(),
+                            );
+                            ui.add_space(4.0);
+
+                            let tools: [(u8, Icon3dKind, Color32, String); 3] = [
+                                (
+                                    1,
+                                    Icon3dKind::JavaReactor,
+                                    ACCENT_ORANGE,
+                                    app.i18n.t("nav.java").to_string(),
+                                ),
+                                (
+                                    2,
+                                    Icon3dKind::LanRadar,
+                                    ACCENT_CYAN,
+                                    app.i18n.t("nav.lan").to_string(),
+                                ),
+                                (
+                                    3,
+                                    Icon3dKind::SettingsGyro,
+                                    ACCENT_VIOLET,
+                                    app.i18n.t("nav.settings").to_string(),
+                                ),
+                            ];
+
+                            for (tool_id, icon_kind, accent, label) in tools {
+                                let lan_live = tool_id == 2
+                                    && (app.has_active_online_room()
+                                        || app.lan_modal.scanner_active);
+                                let is_open = match tool_id {
+                                    1 => app.show_java_modal,
+                                    2 => app.show_lan_modal || lan_live,
+                                    _ => app.show_settings_modal,
+                                };
+                                let eff_accent = if lan_live && !app.show_lan_modal {
+                                    ACCENT_EMERALD
+                                } else {
+                                    accent
+                                };
+                                let (_, resp) = gaming_card_3d(
+                                    ui,
+                                    ("nav_tool_card", tool_id),
+                                    is_open,
+                                    eff_accent,
+                                    Margin::symmetric(10, 5),
+                                    |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            paint_icon_3d(ui, 25.0, icon_kind, is_open);
+                                            ui.add_space(4.0);
+                                            let rt = RichText::new(&label).size(12.8).strong();
+                                            if ui.available_width() < 116.0 {
+                                                ui.add(egui::Label::new(rt).truncate());
+                                            } else {
+                                                bounded_wrap_label(
+                                                    ui,
+                                                    rt,
+                                                    ui.available_width().max(44.0),
+                                                );
+                                            }
+                                        });
+                                    },
+                                );
+                                let resp = resp.interact(Sense::click());
+                                resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::Role::Button,
+                                        ui.is_enabled(),
+                                        &label,
+                                    )
+                                });
+                                if resp.clicked() {
+                                    app.click_sfx();
+                                    match tool_id {
+                                        1 => app.open_java_manager(),
+                                        2 => app.open_lan_share_modal(),
+                                        _ => {
+                                            app.show_settings_modal = true;
+                                            app.refresh_cache_size();
+                                            app.refresh_recovery_artifacts(false);
+                                        }
+                                    }
+                                }
+                                ui.add_space(2.0);
+                            }
+
+                            #[cfg(not(target_os = "android"))]
+                            {
+                                let mw_title =
+                                    app.i18n.tr("Cửa sổ Đa nhiệm", "Multi-Window").to_string();
+                                let (_, mw_resp) = gaming_card_3d(
+                                    ui,
+                                    "nav_multiwindow_card",
+                                    app.detached.secondary_workspace_open,
+                                    ACCENT_BLUE,
+                                    Margin::symmetric(10, 5),
+                                    |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            paint_icon_3d(
+                                                ui,
+                                                25.0,
+                                                Icon3dKind::MultiWindow,
+                                                app.detached.secondary_workspace_open,
+                                            );
+                                            ui.add_space(4.0);
+                                            let rt = RichText::new(&mw_title).size(12.8).strong();
+                                            if ui.available_width() < 116.0 {
+                                                ui.add(egui::Label::new(rt).truncate());
+                                            } else {
+                                                bounded_wrap_label(
+                                                    ui,
+                                                    rt,
+                                                    ui.available_width().max(44.0),
+                                                );
+                                            }
+                                        });
+                                    },
+                                );
+                                let mw_resp = mw_resp.interact(Sense::click());
+                                mw_resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::Role::Button,
+                                        ui.is_enabled(),
+                                        &mw_title,
+                                    )
+                                });
+                                if mw_resp.clicked() {
+                                    app.click_sfx();
+                                    app.detached.secondary_workspace_open =
+                                        !app.detached.secondary_workspace_open;
+                                }
+                                ui.add_space(2.0);
+                            }
+
+                            #[cfg(target_os = "android")]
+                            {
+                                let rot_title =
+                                    app.i18n.tr("Xoay màn hình", "Rotate Screen").to_string();
+                                let mode_lbl = app
+                                    .mobile_orientation_label(app.settings.mobile_orientation)
+                                    .to_string();
+                                let (_, rot_resp) = gaming_card_3d(
+                                    ui,
+                                    "nav_mobile_rotate_card",
+                                    false,
+                                    ACCENT_EMERALD,
+                                    Margin::symmetric(10, 5),
+                                    |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            paint_icon_3d(
+                                                ui,
+                                                24.0,
+                                                Icon3dKind::ScreenRotate,
+                                                false,
+                                            );
+                                            ui.add_space(4.0);
+                                            let right_w = ui.available_width().max(44.0);
+                                            ui.vertical(|ui| {
+                                                ui.set_max_width(right_w);
+                                                bounded_wrap_label(
+                                                    ui,
+                                                    RichText::new(&rot_title).size(12.4).strong(),
+                                                    right_w,
+                                                );
+                                                badge(ui, &mode_lbl, ACCENT_EMERALD);
+                                            });
+                                        });
+                                    },
+                                );
+                                let rot_resp = rot_resp.interact(Sense::click());
+                                rot_resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::Role::Button,
+                                        ui.is_enabled(),
+                                        &rot_title,
+                                    )
+                                });
+                                if rot_resp.clicked() {
+                                    app.click_sfx();
+                                    app.cycle_mobile_orientation();
+                                }
+                                ui.add_space(2.0);
+
+                                let pad_title = app
+                                    .i18n
+                                    .tr("Màn hình Game & Phím", "Game Screen & Controls")
+                                    .to_string();
+                                let (_, pad_resp) = gaming_card_3d(
+                                    ui,
+                                    "nav_mobile_game_screen_card",
+                                    app.mobile_game.screen_open,
+                                    ACCENT_CYAN,
+                                    Margin::symmetric(10, 5),
+                                    |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            paint_icon_3d(
+                                                ui,
+                                                24.0,
+                                                Icon3dKind::MobileGamepad,
+                                                app.mobile_game.screen_open,
+                                            );
+                                            ui.add_space(4.0);
+                                            let right_w = ui.available_width().max(44.0);
+                                            ui.vertical(|ui| {
+                                                ui.set_max_width(right_w);
+                                                bounded_wrap_label(
+                                                    ui,
+                                                    RichText::new(&pad_title).size(12.4).strong(),
+                                                    right_w,
+                                                );
+                                            });
+                                        });
+                                    },
+                                );
+                                let pad_resp = pad_resp.interact(Sense::click());
+                                pad_resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::Role::Button,
+                                        ui.is_enabled(),
+                                        &pad_title,
+                                    )
+                                });
+                                if pad_resp.clicked() {
+                                    app.click_sfx();
+                                    app.open_mobile_game_screen(false);
+                                }
+                                ui.add_space(2.0);
+                            }
+
+                            ui.add_space(14.0);
+                            ui.vertical(|ui| {
+                                ui.set_max_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                        .size(10.8)
+                                        .weak(),
+                                );
+                                ui.add_space(4.0);
+                                let sel_acct = app.selected_account().cloned();
+                                gaming_card_3d(
+                                    ui,
+                                    "nav_active_player_hud",
+                                    sel_acct.is_some(),
+                                    ACCENT_EMERALD,
+                                    Margin::symmetric(10, 7),
+                                    |ui| {
+                                        let hud_w = ui.available_width();
+                                        ui.set_width(hud_w);
+                                        if let Some(acct) = sel_acct {
+                                            let dark = ui.visuals().dark_mode;
+                                            ui.horizontal_wrapped(|ui| {
+                                                bounded_wrap_label(
+                                                    ui,
+                                                    RichText::new(&acct.username)
+                                                        .size(13.0)
+                                                        .strong()
+                                                        .color(readable_accent_ink(
+                                                            ACCENT_EMERALD,
+                                                            dark,
+                                                        )),
+                                                    (hud_w - 4.0).max(40.0),
+                                                );
+                                                badge(ui, acct.account_type.as_str(), ACCENT_BLUE);
+                                            });
+                                        } else {
+                                            bounded_wrap_label(
+                                                ui,
+                                                RichText::new(app.i18n.tr(
+                                                    "Chưa chọn tài khoản",
+                                                    "No account selected",
+                                                ))
+                                                .size(11.8)
+                                                .weak(),
+                                                hud_w.max(40.0),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
                         });
-                    });
+                });
             });
         });
 }
@@ -718,7 +729,6 @@ fn portrait_header_tool_btn(
 fn render_portrait_top_bar(app: &mut LauncherAppState, ui: &mut egui::Ui, insets: SafeAreaInsets) {
     let primary_accent = accent_palette(app.settings.accent_preset).0;
     let dark = ui.visuals().dark_mode;
-    let panel_fill = if dark { BG_PANEL_DARK } else { BG_PANEL_LIGHT };
     let bar_margin = Margin {
         left: margin_i8(10.0 + insets.left),
         right: margin_i8(10.0 + insets.right),
@@ -729,125 +739,124 @@ fn render_portrait_top_bar(app: &mut LauncherAppState, ui: &mut egui::Ui, insets
     egui::Panel::top("thk_portrait_top_bar")
         .resizable(false)
         .exact_size(48.0 + insets.top)
-        .frame(
-            Frame::side_top_panel(ui.style())
-                .fill(panel_fill)
-                .inner_margin(bar_margin),
-        )
+        .frame(Frame::NONE)
         .show(ui, |ui| {
-            let ultra_compact = ui.available_width() < 290.0;
-            ui.horizontal_centered(|ui| {
-                paint_icon_3d(
-                    ui,
-                    if ultra_compact { 22.0 } else { 28.0 },
-                    Icon3dKind::BrandVoxelCore,
-                    true,
-                );
-                if !ultra_compact {
-                    ui.label(
-                        RichText::new("TriHienKun")
-                            .size(14.5)
-                            .strong()
-                            .color(readable_accent_ink(primary_accent, dark)),
+            paint_rpg_rail_panel(ui.painter(), ui.max_rect(), dark);
+            Frame::NONE.inner_margin(bar_margin).show(ui, |ui| {
+                let ultra_compact = ui.available_width() < 290.0;
+                ui.horizontal_centered(|ui| {
+                    paint_icon_3d(
+                        ui,
+                        if ultra_compact { 22.0 } else { 28.0 },
+                        Icon3dKind::BrandVoxelCore,
+                        true,
                     );
-                }
-                if ui.available_width() > 210.0 {
-                    if let Some(acct) = app.selected_account() {
-                        let short_u = modpacks::truncate_chars(&acct.username, 10);
-                        badge(ui, &short_u, ACCENT_EMERALD);
-                    }
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = if ultra_compact { 3.0 } else { 5.0 };
-
-                    let set_lbl = app.i18n.t("nav.settings").to_string();
-                    if portrait_header_tool_btn(
-                        ui,
-                        "pt_tool_settings",
-                        Icon3dKind::SettingsGyro,
-                        app.show_settings_modal,
-                        ACCENT_VIOLET,
-                        &set_lbl,
-                        ultra_compact,
-                    ) {
-                        app.click_sfx();
-                        app.show_settings_modal = true;
-                        app.refresh_cache_size();
-                        app.refresh_recovery_artifacts(false);
-                    }
-
-                    #[cfg(target_os = "android")]
-                    {
-                        let rot_lbl = format!(
-                            "{}: {}",
-                            app.i18n.tr("Xoay màn hình", "Rotate"),
-                            app.mobile_orientation_label(app.settings.mobile_orientation)
+                    if !ultra_compact {
+                        ui.label(
+                            RichText::new("TriHienKun")
+                                .size(14.5)
+                                .strong()
+                                .color(readable_accent_ink(primary_accent, dark)),
                         );
-                        if portrait_header_tool_btn(
-                            ui,
-                            "pt_tool_rotate",
-                            Icon3dKind::ScreenRotate,
-                            false,
-                            ACCENT_EMERALD,
-                            &rot_lbl,
-                            ultra_compact,
-                        ) {
-                            app.click_sfx();
-                            app.cycle_mobile_orientation();
+                    }
+                    if ui.available_width() > 210.0 {
+                        if let Some(acct) = app.selected_account() {
+                            let short_u = modpacks::truncate_chars(&acct.username, 10);
+                            badge(ui, &short_u, ACCENT_EMERALD);
                         }
                     }
 
-                    #[cfg(not(target_os = "android"))]
-                    {
-                        let mw_lbl = app.i18n.tr("Cửa sổ Đa nhiệm", "Multi-Window").to_string();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = if ultra_compact { 3.0 } else { 5.0 };
+
+                        let set_lbl = app.i18n.t("nav.settings").to_string();
                         if portrait_header_tool_btn(
                             ui,
-                            "pt_tool_multiwin",
-                            Icon3dKind::MultiWindow,
-                            app.detached.secondary_workspace_open,
-                            ACCENT_BLUE,
-                            &mw_lbl,
+                            "pt_tool_settings",
+                            Icon3dKind::SettingsGyro,
+                            app.show_settings_modal,
+                            ACCENT_VIOLET,
+                            &set_lbl,
                             ultra_compact,
                         ) {
                             app.click_sfx();
-                            app.detached.secondary_workspace_open =
-                                !app.detached.secondary_workspace_open;
+                            app.show_settings_modal = true;
+                            app.refresh_cache_size();
+                            app.refresh_recovery_artifacts(false);
                         }
-                    }
 
-                    let lan_lbl = app.i18n.t("nav.lan").to_string();
-                    let lan_live = app.has_active_online_room() || app.lan_modal.scanner_active;
-                    if portrait_header_tool_btn(
-                        ui,
-                        "pt_tool_lan",
-                        Icon3dKind::LanRadar,
-                        app.show_lan_modal || lan_live,
-                        if lan_live && !app.show_lan_modal {
-                            ACCENT_EMERALD
-                        } else {
-                            ACCENT_CYAN
-                        },
-                        &lan_lbl,
-                        ultra_compact,
-                    ) {
-                        app.click_sfx();
-                        app.open_lan_share_modal();
-                    }
+                        #[cfg(target_os = "android")]
+                        {
+                            let rot_lbl = format!(
+                                "{}: {}",
+                                app.i18n.tr("Xoay màn hình", "Rotate"),
+                                app.mobile_orientation_label(app.settings.mobile_orientation)
+                            );
+                            if portrait_header_tool_btn(
+                                ui,
+                                "pt_tool_rotate",
+                                Icon3dKind::ScreenRotate,
+                                false,
+                                ACCENT_EMERALD,
+                                &rot_lbl,
+                                ultra_compact,
+                            ) {
+                                app.click_sfx();
+                                app.cycle_mobile_orientation();
+                            }
+                        }
 
-                    let java_lbl = app.i18n.t("nav.java").to_string();
-                    if portrait_header_tool_btn(
-                        ui,
-                        "pt_tool_java",
-                        Icon3dKind::JavaReactor,
-                        app.show_java_modal,
-                        ACCENT_ORANGE,
-                        &java_lbl,
-                        ultra_compact,
-                    ) {
-                        app.click_sfx();
-                        app.open_java_manager();
-                    }
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let mw_lbl = app.i18n.tr("Cửa sổ Đa nhiệm", "Multi-Window").to_string();
+                            if portrait_header_tool_btn(
+                                ui,
+                                "pt_tool_multiwin",
+                                Icon3dKind::MultiWindow,
+                                app.detached.secondary_workspace_open,
+                                ACCENT_BLUE,
+                                &mw_lbl,
+                                ultra_compact,
+                            ) {
+                                app.click_sfx();
+                                app.detached.secondary_workspace_open =
+                                    !app.detached.secondary_workspace_open;
+                            }
+                        }
+
+                        let lan_lbl = app.i18n.t("nav.lan").to_string();
+                        let lan_live = app.has_active_online_room() || app.lan_modal.scanner_active;
+                        if portrait_header_tool_btn(
+                            ui,
+                            "pt_tool_lan",
+                            Icon3dKind::LanRadar,
+                            app.show_lan_modal || lan_live,
+                            if lan_live && !app.show_lan_modal {
+                                ACCENT_EMERALD
+                            } else {
+                                ACCENT_CYAN
+                            },
+                            &lan_lbl,
+                            ultra_compact,
+                        ) {
+                            app.click_sfx();
+                            app.open_lan_share_modal();
+                        }
+
+                        let java_lbl = app.i18n.t("nav.java").to_string();
+                        if portrait_header_tool_btn(
+                            ui,
+                            "pt_tool_java",
+                            Icon3dKind::JavaReactor,
+                            app.show_java_modal,
+                            ACCENT_ORANGE,
+                            &java_lbl,
+                            ultra_compact,
+                        ) {
+                            app.click_sfx();
+                            app.open_java_manager();
+                        }
+                    });
                 });
             });
         });
@@ -860,7 +869,6 @@ fn render_portrait_bottom_dock(
 ) {
     let primary_accent = accent_palette(app.settings.accent_preset).0;
     let dark = ui.visuals().dark_mode;
-    let panel_fill = if dark { BG_PANEL_DARK } else { BG_PANEL_LIGHT };
     let corner_x = if insets.bottom > 0.0 {
         (insets.bottom * 0.22).min(5.0)
     } else {
@@ -869,192 +877,224 @@ fn render_portrait_bottom_dock(
     let dock_margin = Margin {
         left: margin_i8(8.0 + insets.left + corner_x),
         right: margin_i8(8.0 + insets.right + corner_x),
-        top: 5,
-        bottom: margin_i8(5.0 + insets.bottom),
+        top: 4,
+        bottom: margin_i8(4.0 + insets.bottom),
     };
 
     egui::Panel::bottom("thk_portrait_bottom_dock")
         .resizable(false)
-        .exact_size(60.0 + insets.bottom)
-        .frame(
-            Frame::side_top_panel(ui.style())
-                .fill(panel_fill)
-                .inner_margin(dock_margin),
-        )
+        .exact_size(64.0 + insets.bottom)
+        .frame(Frame::NONE)
         .show(ui, |ui| {
-            let items = [
-                (
-                    ActiveSection::Home,
-                    Icon3dKind::HomePortal,
-                    primary_accent,
-                    app.i18n.tr("Trang chủ", "Home").to_string(),
-                    app.i18n.t("nav.home").to_string(),
-                ),
-                (
-                    ActiveSection::Modpacks,
-                    Icon3dKind::ModpackCrate,
-                    ACCENT_AMBER,
-                    app.i18n.tr("Modpack", "Packs").to_string(),
-                    app.i18n.t("nav.modpacks").to_string(),
-                ),
-                (
-                    ActiveSection::Servers,
-                    Icon3dKind::ServerBladeTower,
-                    ACCENT_CYAN,
-                    app.i18n.tr("Máy chủ", "Servers").to_string(),
-                    app.i18n.t("nav.servers").to_string(),
-                ),
-                (
-                    ActiveSection::Accounts,
-                    Icon3dKind::AccountCharacter,
-                    ACCENT_VIOLET,
-                    app.i18n.tr("Tài khoản", "Accounts").to_string(),
-                    app.i18n.t("nav.accounts").to_string(),
-                ),
-            ];
+            paint_rpg_rail_panel(ui.painter(), ui.max_rect(), dark);
+            Frame::NONE.inner_margin(dock_margin).show(ui, |ui| {
+                let items = [
+                    (
+                        ActiveSection::Home,
+                        Icon3dKind::HomePortal,
+                        primary_accent,
+                        app.i18n.tr("Trang chủ", "Home").to_string(),
+                        app.i18n.t("nav.home").to_string(),
+                    ),
+                    (
+                        ActiveSection::Modpacks,
+                        Icon3dKind::ModpackCrate,
+                        ACCENT_AMBER,
+                        app.i18n.tr("Modpack", "Packs").to_string(),
+                        app.i18n.t("nav.modpacks").to_string(),
+                    ),
+                    (
+                        ActiveSection::Servers,
+                        Icon3dKind::ServerBladeTower,
+                        ACCENT_CYAN,
+                        app.i18n.tr("Máy chủ", "Servers").to_string(),
+                        app.i18n.t("nav.servers").to_string(),
+                    ),
+                    (
+                        ActiveSection::Accounts,
+                        Icon3dKind::AccountCharacter,
+                        ACCENT_VIOLET,
+                        app.i18n.tr("Tài khoản", "Accounts").to_string(),
+                        app.i18n.t("nav.accounts").to_string(),
+                    ),
+                ];
 
-            let col_count = if cfg!(target_os = "android") { 5 } else { 4 };
-            ui.columns(col_count, |cols| {
-                for (idx, (sec, icon_kind, accent, short_lbl, a11y_lbl)) in
-                    items.into_iter().enumerate()
-                {
-                    let is_active = app.section == sec;
-                    let col_ui = &mut cols[idx];
-                    let col_w = col_ui.available_width();
-                    let card_pad = if col_w < 46.0 {
-                        Margin::symmetric(2, 5)
-                    } else if col_w < 70.0 {
-                        Margin::symmetric(3, 3)
-                    } else {
-                        Margin::symmetric(4, 3)
-                    };
-                    let (_, resp) = gaming_card_3d(
-                        col_ui,
-                        ("pt_dock_sec", sec as u8),
-                        is_active,
-                        accent,
-                        card_pad,
-                        |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.vertical_centered(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                let fg = if is_active && ui.visuals().dark_mode {
-                                    Color32::WHITE
-                                } else if is_active {
-                                    TEXT_INK_LIGHT
-                                } else {
-                                    ui.visuals().text_color()
-                                };
-                                if col_w < 46.0 {
-                                    paint_icon_3d(ui, 20.0, icon_kind, is_active);
-                                } else if col_w < 70.0 {
-                                    paint_icon_3d(ui, 19.0, icon_kind, is_active);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&short_lbl).size(9.4).strong().color(fg),
-                                        )
-                                        .truncate(),
-                                    );
-                                } else {
-                                    paint_icon_3d(ui, 22.0, icon_kind, is_active);
-                                    ui.label(
-                                        RichText::new(&short_lbl).size(10.8).strong().color(fg),
-                                    );
-                                }
-                            });
-                        },
-                    );
-                    let resp = resp.interact(Sense::click());
-                    resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::Role::Button,
-                            col_ui.is_enabled(),
-                            &a11y_lbl,
-                        )
-                    });
-                    col_ui.ctx().accesskit_node_builder(resp.id, |node| {
-                        node.set_aria_current(if is_active {
-                            egui::accesskit::AriaCurrent::Page
+                let col_count = if cfg!(target_os = "android") { 5 } else { 4 };
+                ui.columns(col_count, |cols| {
+                    for (idx, (sec, icon_kind, accent, short_lbl, a11y_lbl)) in
+                        items.into_iter().enumerate()
+                    {
+                        let is_active = app.section == sec;
+                        let col_ui = &mut cols[idx];
+                        let col_w = col_ui.available_width();
+                        let card_pad = if col_w < 46.0 {
+                            Margin {
+                                left: 2,
+                                right: 2,
+                                top: 4,
+                                bottom: 6,
+                            }
+                        } else if col_w < 70.0 {
+                            Margin {
+                                left: 3,
+                                right: 3,
+                                top: 3,
+                                bottom: 6,
+                            }
                         } else {
-                            egui::accesskit::AriaCurrent::False
+                            Margin {
+                                left: 4,
+                                right: 4,
+                                top: 3,
+                                bottom: 7,
+                            }
+                        };
+                        let (_, resp) = gaming_card_3d(
+                            col_ui,
+                            ("pt_dock_sec", sec as u8),
+                            is_active,
+                            accent,
+                            card_pad,
+                            |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.vertical_centered(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    let fg = if is_active && ui.visuals().dark_mode {
+                                        Color32::WHITE
+                                    } else if is_active {
+                                        TEXT_INK_LIGHT
+                                    } else {
+                                        ui.visuals().text_color()
+                                    };
+                                    if col_w < 46.0 {
+                                        paint_icon_3d(ui, 19.0, icon_kind, is_active);
+                                    } else if col_w < 70.0 {
+                                        paint_icon_3d(ui, 18.0, icon_kind, is_active);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&short_lbl)
+                                                    .size(9.4)
+                                                    .strong()
+                                                    .color(fg),
+                                            )
+                                            .truncate(),
+                                        );
+                                    } else {
+                                        paint_icon_3d(ui, 18.5, icon_kind, is_active);
+                                        ui.label(
+                                            RichText::new(&short_lbl).size(10.2).strong().color(fg),
+                                        );
+                                    }
+                                });
+                            },
+                        );
+                        let resp = resp.interact(Sense::click());
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                col_ui.is_enabled(),
+                                &a11y_lbl,
+                            )
                         });
-                    });
-                    if resp.clicked() {
-                        app.set_section(sec);
-                    }
-                }
-
-                #[cfg(target_os = "android")]
-                {
-                    let col_ui = &mut cols[4];
-                    let col_w = col_ui.available_width();
-                    let card_pad = if col_w < 46.0 {
-                        Margin::symmetric(2, 5)
-                    } else if col_w < 70.0 {
-                        Margin::symmetric(3, 3)
-                    } else {
-                        Margin::symmetric(4, 3)
-                    };
-                    let pad_lbl = app.i18n.tr("Chơi Game", "Game").to_string();
-                    let pad_a11y = app
-                        .i18n
-                        .tr("Màn hình Game & Phím", "Game Screen & Controls")
-                        .to_string();
-                    let (_, resp) = gaming_card_3d(
-                        col_ui,
-                        "pt_dock_mobile_game",
-                        app.mobile_game.screen_open,
-                        ACCENT_EMERALD,
-                        card_pad,
-                        |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.vertical_centered(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                if col_w < 46.0 {
-                                    paint_icon_3d(
-                                        ui,
-                                        20.0,
-                                        Icon3dKind::MobileGamepad,
-                                        app.mobile_game.screen_open,
-                                    );
-                                } else if col_w < 70.0 {
-                                    paint_icon_3d(
-                                        ui,
-                                        19.0,
-                                        Icon3dKind::MobileGamepad,
-                                        app.mobile_game.screen_open,
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&pad_lbl).size(9.4).strong(),
-                                        )
-                                        .truncate(),
-                                    );
-                                } else {
-                                    paint_icon_3d(
-                                        ui,
-                                        22.0,
-                                        Icon3dKind::MobileGamepad,
-                                        app.mobile_game.screen_open,
-                                    );
-                                    ui.label(RichText::new(&pad_lbl).size(10.8).strong());
-                                }
+                        col_ui.ctx().accesskit_node_builder(resp.id, |node| {
+                            node.set_aria_current(if is_active {
+                                egui::accesskit::AriaCurrent::Page
+                            } else {
+                                egui::accesskit::AriaCurrent::False
                             });
-                        },
-                    );
-                    let resp = resp.interact(Sense::click());
-                    resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::Role::Button,
-                            col_ui.is_enabled(),
-                            &pad_a11y,
-                        )
-                    });
-                    if resp.clicked() {
-                        app.click_sfx();
-                        app.open_mobile_game_screen(false);
+                        });
+                        if resp.clicked() {
+                            app.set_section(sec);
+                        }
                     }
-                }
+
+                    #[cfg(target_os = "android")]
+                    {
+                        let col_ui = &mut cols[4];
+                        let col_w = col_ui.available_width();
+                        let card_pad = if col_w < 46.0 {
+                            Margin {
+                                left: 2,
+                                right: 2,
+                                top: 4,
+                                bottom: 6,
+                            }
+                        } else if col_w < 70.0 {
+                            Margin {
+                                left: 3,
+                                right: 3,
+                                top: 3,
+                                bottom: 6,
+                            }
+                        } else {
+                            Margin {
+                                left: 4,
+                                right: 4,
+                                top: 3,
+                                bottom: 7,
+                            }
+                        };
+                        let pad_lbl = app.i18n.tr("Chơi Game", "Game").to_string();
+                        let pad_a11y = app
+                            .i18n
+                            .tr("Màn hình Game & Phím", "Game Screen & Controls")
+                            .to_string();
+                        let (_, resp) = gaming_card_3d(
+                            col_ui,
+                            "pt_dock_mobile_game",
+                            app.mobile_game.screen_open,
+                            ACCENT_EMERALD,
+                            card_pad,
+                            |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.vertical_centered(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    if col_w < 46.0 {
+                                        paint_icon_3d(
+                                            ui,
+                                            19.0,
+                                            Icon3dKind::MobileGamepad,
+                                            app.mobile_game.screen_open,
+                                        );
+                                    } else if col_w < 70.0 {
+                                        paint_icon_3d(
+                                            ui,
+                                            18.0,
+                                            Icon3dKind::MobileGamepad,
+                                            app.mobile_game.screen_open,
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&pad_lbl).size(9.4).strong(),
+                                            )
+                                            .truncate(),
+                                        );
+                                    } else {
+                                        paint_icon_3d(
+                                            ui,
+                                            18.5,
+                                            Icon3dKind::MobileGamepad,
+                                            app.mobile_game.screen_open,
+                                        );
+                                        ui.label(RichText::new(&pad_lbl).size(10.2).strong());
+                                    }
+                                });
+                            },
+                        );
+                        let resp = resp.interact(Sense::click());
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                col_ui.is_enabled(),
+                                &pad_a11y,
+                            )
+                        });
+                        if resp.clicked() {
+                            app.click_sfx();
+                            app.open_mobile_game_screen(false);
+                        }
+                    }
+                });
             });
         });
 }
@@ -1092,53 +1132,49 @@ pub fn render_detached_viewports(
                 return;
             }
 
-            let panel_fill = if dark_mode {
-                BG_PANEL_DARK
-            } else {
-                BG_PANEL_LIGHT
-            };
             egui::Panel::top("thk_sec_vp_topbar")
                 .resizable(false)
-                .frame(
-                    Frame::side_top_panel(ui.style())
-                        .fill(panel_fill)
-                        .inner_margin(Margin::symmetric(12, 7)),
-                )
+                .frame(Frame::NONE)
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        paint_icon_3d(ui, 26.0, Icon3dKind::MultiWindow, true);
-                        let tabs = [
-                            (
-                                ActiveSection::Home,
-                                VectorIcon::HomeNav,
-                                app.i18n.t("nav.home").to_string(),
-                            ),
-                            (
-                                ActiveSection::Modpacks,
-                                VectorIcon::ModpacksNav,
-                                app.i18n.t("nav.modpacks").to_string(),
-                            ),
-                            (
-                                ActiveSection::Servers,
-                                VectorIcon::ServersNav,
-                                app.i18n.t("nav.servers").to_string(),
-                            ),
-                            (
-                                ActiveSection::Accounts,
-                                VectorIcon::AccountsNav,
-                                app.i18n.t("nav.accounts").to_string(),
-                            ),
-                        ];
-                        if let Some(next_sec) = crate::fx3d::sliding_pill_tabs(
-                            ui,
-                            "sec_vp_nav_tabs",
-                            &tabs,
-                            app.detached.secondary_section,
-                        ) {
-                            app.click_sfx();
-                            app.detached.secondary_section = next_sec;
-                        }
-                    });
+                    paint_rpg_rail_panel(ui.painter(), ui.max_rect(), dark_mode);
+                    Frame::NONE
+                        .inner_margin(Margin::symmetric(12, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                paint_icon_3d(ui, 26.0, Icon3dKind::MultiWindow, true);
+                                let tabs = [
+                                    (
+                                        ActiveSection::Home,
+                                        VectorIcon::HomeNav,
+                                        app.i18n.t("nav.home").to_string(),
+                                    ),
+                                    (
+                                        ActiveSection::Modpacks,
+                                        VectorIcon::ModpacksNav,
+                                        app.i18n.t("nav.modpacks").to_string(),
+                                    ),
+                                    (
+                                        ActiveSection::Servers,
+                                        VectorIcon::ServersNav,
+                                        app.i18n.t("nav.servers").to_string(),
+                                    ),
+                                    (
+                                        ActiveSection::Accounts,
+                                        VectorIcon::AccountsNav,
+                                        app.i18n.t("nav.accounts").to_string(),
+                                    ),
+                                ];
+                                if let Some(next_sec) = crate::fx3d::sliding_pill_tabs(
+                                    ui,
+                                    "sec_vp_nav_tabs",
+                                    &tabs,
+                                    app.detached.secondary_section,
+                                ) {
+                                    app.click_sfx();
+                                    app.detached.secondary_section = next_sec;
+                                }
+                            });
+                        });
                 });
 
             let compact = is_compact_portrait(ui.max_rect());
@@ -1295,162 +1331,86 @@ fn render_bottom_status_bar(
         bottom: margin_i8(8.0 + bottom_pad),
     };
 
+    let dark = ui.visuals().dark_mode;
     egui::Panel::bottom("thk_bottom_progress_bar")
         .resizable(false)
         .size_range((48.0 + bottom_pad)..=220.0)
-        .frame(Frame::side_top_panel(ui.style()).inner_margin(bar_margin))
+        .frame(Frame::NONE)
         .show(ui, |ui| {
-            ui.set_min_height(32.0);
-            let full_w = ui.available_width();
-            ui.set_max_width(full_w);
-            ui.horizontal_wrapped(|ui| {
-                if let Some(ref prog) = app.active_progress {
-                    let frac = (prog.percent / 100.0).clamp(0.0, 1.0);
-                    let speed = format!("{}/s", format_bytes(prog.bytes_per_sec));
-                    let bar_w = (full_w * 0.28).clamp(88.0, 240.0);
-                    paint_glowing_progress_bar(ui, frac, bar_w, 18.0);
-                    ui.add_space(6.0);
-                    let display_phase = if prog.phase == "app-update" {
-                        app.i18n.tr("Cập nhật", "Update").to_string()
-                    } else {
-                        prog.phase.clone()
-                    };
-                    badge(ui, &display_phase, ACCENT_CYAN);
-                    if extra_tasks > 0 {
-                        badge(ui, &format!("+{extra_tasks}"), ACCENT_AMBER);
+            paint_rpg_rail_panel(ui.painter(), ui.max_rect(), dark);
+            Frame::NONE.inner_margin(bar_margin).show(ui, |ui| {
+                ui.set_min_height(32.0);
+                let full_w = ui.available_width();
+                ui.set_max_width(full_w);
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(ref prog) = app.active_progress {
+                        let frac = (prog.percent / 100.0).clamp(0.0, 1.0);
+                        let speed = format!("{}/s", format_bytes(prog.bytes_per_sec));
+                        let bar_w = (full_w * 0.28).clamp(88.0, 240.0);
+                        paint_glowing_progress_bar(ui, frac, bar_w, 18.0);
+                        ui.add_space(6.0);
+                        let display_phase = if prog.phase == "app-update" {
+                            app.i18n.tr("Cập nhật", "Update").to_string()
+                        } else {
+                            prog.phase.clone()
+                        };
+                        badge(ui, &display_phase, ACCENT_CYAN);
+                        if extra_tasks > 0 {
+                            badge(ui, &format!("+{extra_tasks}"), ACCENT_AMBER);
+                        }
+                        let summary = if prog.phase == "app-update" && prog.total_bytes > 0 {
+                            format!(
+                                "{} / {} ({:.0}%)",
+                                format_bytes(prog.downloaded_bytes),
+                                format_bytes(prog.total_bytes),
+                                prog.percent.clamp(0.0, 100.0)
+                            )
+                        } else {
+                            format!(
+                                "{} ({}/{})",
+                                prog.message, prog.completed_files, prog.total_files
+                            )
+                        };
+                        ui.label(RichText::new(summary).size(12.2).strong());
+                        badge(ui, &speed, ACCENT_EMERALD);
+                    } else if let Some(ref msg) = app.busy_message {
+                        ui.spinner();
+                        ui.label(RichText::new(msg).size(12.5).strong());
+                    } else if let Some(mp_title) = minimized_mp_title
+                        .as_ref()
+                        .or(minimized_disk_title.as_ref())
+                        .or(minimized_git_title.as_ref())
+                    {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(format!(
+                                "{}: {mp_title}",
+                                app.i18n
+                                    .tr("Đang chuẩn bị cài đặt", "Preparing installation")
+                            ))
+                            .size(12.4)
+                            .strong(),
+                        );
                     }
-                    let summary = if prog.phase == "app-update" && prog.total_bytes > 0 {
-                        format!(
-                            "{} / {} ({:.0}%)",
-                            format_bytes(prog.downloaded_bytes),
-                            format_bytes(prog.total_bytes),
-                            prog.percent.clamp(0.0, 100.0)
-                        )
-                    } else {
-                        format!(
-                            "{} ({}/{})",
-                            prog.message, prog.completed_files, prog.total_files
-                        )
-                    };
-                    ui.label(RichText::new(summary).size(12.2).strong());
-                    badge(ui, &speed, ACCENT_EMERALD);
-                } else if let Some(ref msg) = app.busy_message {
-                    ui.spinner();
-                    ui.label(RichText::new(msg).size(12.5).strong());
-                } else if let Some(mp_title) = minimized_mp_title
-                    .as_ref()
-                    .or(minimized_disk_title.as_ref())
-                    .or(minimized_git_title.as_ref())
-                {
-                    ui.spinner();
-                    ui.label(
-                        RichText::new(format!(
-                            "{}: {mp_title}",
-                            app.i18n
-                                .tr("Đang chuẩn bị cài đặt", "Preparing installation")
-                        ))
-                        .size(12.4)
-                        .strong(),
-                    );
-                }
 
-                if let Some(ref room_lbl) = active_room_badge {
-                    if secondary_icon_button(ui, VectorIcon::RoomSignal, room_lbl).clicked() {
-                        app.click_sfx();
-                        app.open_lan_share_modal();
+                    if let Some(ref room_lbl) = active_room_badge {
+                        if secondary_icon_button(ui, VectorIcon::RoomSignal, room_lbl).clicked() {
+                            app.click_sfx();
+                            app.open_lan_share_modal();
+                        }
                     }
-                }
 
-                if can_cancel
-                    || minimized_mp_title.is_some()
-                    || minimized_disk_title.is_some()
-                    || minimized_git_title.is_some()
-                {
-                    let has_reopen = minimized_mp_title.is_some()
+                    if can_cancel
+                        || minimized_mp_title.is_some()
                         || minimized_disk_title.is_some()
-                        || minimized_git_title.is_some();
-                    let min_right_w =
-                        (if has_reopen { 268.0 } else { 108.0 }) * app.settings.font_scale.max(1.0);
-                    let render_actions = |app: &mut LauncherAppState, ui: &mut egui::Ui| {
-                        if minimized_mp_title.is_some()
-                            && secondary_icon_button(
-                                ui,
-                                VectorIcon::ModpacksNav,
-                                app.i18n.tr("Mở cửa sổ cài đặt", "Show Installer"),
-                            )
-                            .clicked()
-                        {
-                            app.click_sfx();
-                            if let Some(m) = app.modpacks.install_modal.as_mut() {
-                                m.minimized = false;
-                            }
-                        } else if minimized_disk_title.is_some()
-                            && secondary_icon_button(
-                                ui,
-                                VectorIcon::ImportPack,
-                                app.i18n.tr("Mở cửa sổ nhập gói", "Show Importer"),
-                            )
-                            .clicked()
-                        {
-                            app.click_sfx();
-                            if let Some(m) = app.disk_pack_modal.as_mut() {
-                                m.minimized = false;
-                            }
-                        } else if minimized_git_title.is_some()
-                            && secondary_icon_button(
-                                ui,
-                                VectorIcon::GitBranch,
-                                app.i18n.tr("Mở cửa sổ Git Modpack", "Show Git Cloner"),
-                            )
-                            .clicked()
-                        {
-                            app.click_sfx();
-                            if let Some(m) = app.git_pack_modal.as_mut() {
-                                m.minimized = false;
-                            }
-                        }
-                        if can_cancel
-                            && danger_icon_button(
-                                ui,
-                                VectorIcon::Close,
-                                app.i18n.tr("Hủy", "Cancel"),
-                            )
-                            .clicked()
-                        {
-                            app.click_sfx();
-                            if app.can_cancel_primary_task() {
-                                app.cancel_primary_active_task();
-                            } else if minimized_mp_title.is_some() {
-                                app.cancel_modpack_modal_install();
-                            } else if minimized_disk_title.is_some() {
-                                app.cancel_disk_pack_import();
-                            } else if minimized_git_title.is_some() {
-                                app.cancel_git_pack_clone();
-                            }
-                        }
-                    };
-
-                    if ui.available_width() >= min_right_w {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if can_cancel
-                                && danger_icon_button(
-                                    ui,
-                                    VectorIcon::Close,
-                                    app.i18n.tr("Hủy", "Cancel"),
-                                )
-                                .clicked()
-                            {
-                                app.click_sfx();
-                                if app.can_cancel_primary_task() {
-                                    app.cancel_primary_active_task();
-                                } else if minimized_mp_title.is_some() {
-                                    app.cancel_modpack_modal_install();
-                                } else if minimized_disk_title.is_some() {
-                                    app.cancel_disk_pack_import();
-                                } else if minimized_git_title.is_some() {
-                                    app.cancel_git_pack_clone();
-                                }
-                            }
+                        || minimized_git_title.is_some()
+                    {
+                        let has_reopen = minimized_mp_title.is_some()
+                            || minimized_disk_title.is_some()
+                            || minimized_git_title.is_some();
+                        let min_right_w = (if has_reopen { 268.0 } else { 108.0 })
+                            * app.settings.font_scale.max(1.0);
+                        let render_actions = |app: &mut LauncherAppState, ui: &mut egui::Ui| {
                             if minimized_mp_title.is_some()
                                 && secondary_icon_button(
                                     ui,
@@ -1488,11 +1448,91 @@ fn render_bottom_status_bar(
                                     m.minimized = false;
                                 }
                             }
-                        });
-                    } else {
-                        render_actions(app, ui);
+                            if can_cancel
+                                && danger_icon_button(
+                                    ui,
+                                    VectorIcon::Close,
+                                    app.i18n.tr("Hủy", "Cancel"),
+                                )
+                                .clicked()
+                            {
+                                app.click_sfx();
+                                if app.can_cancel_primary_task() {
+                                    app.cancel_primary_active_task();
+                                } else if minimized_mp_title.is_some() {
+                                    app.cancel_modpack_modal_install();
+                                } else if minimized_disk_title.is_some() {
+                                    app.cancel_disk_pack_import();
+                                } else if minimized_git_title.is_some() {
+                                    app.cancel_git_pack_clone();
+                                }
+                            }
+                        };
+
+                        if ui.available_width() >= min_right_w {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if can_cancel
+                                    && danger_icon_button(
+                                        ui,
+                                        VectorIcon::Close,
+                                        app.i18n.tr("Hủy", "Cancel"),
+                                    )
+                                    .clicked()
+                                {
+                                    app.click_sfx();
+                                    if app.can_cancel_primary_task() {
+                                        app.cancel_primary_active_task();
+                                    } else if minimized_mp_title.is_some() {
+                                        app.cancel_modpack_modal_install();
+                                    } else if minimized_disk_title.is_some() {
+                                        app.cancel_disk_pack_import();
+                                    } else if minimized_git_title.is_some() {
+                                        app.cancel_git_pack_clone();
+                                    }
+                                }
+                                if minimized_mp_title.is_some()
+                                    && secondary_icon_button(
+                                        ui,
+                                        VectorIcon::ModpacksNav,
+                                        app.i18n.tr("Mở cửa sổ cài đặt", "Show Installer"),
+                                    )
+                                    .clicked()
+                                {
+                                    app.click_sfx();
+                                    if let Some(m) = app.modpacks.install_modal.as_mut() {
+                                        m.minimized = false;
+                                    }
+                                } else if minimized_disk_title.is_some()
+                                    && secondary_icon_button(
+                                        ui,
+                                        VectorIcon::ImportPack,
+                                        app.i18n.tr("Mở cửa sổ nhập gói", "Show Importer"),
+                                    )
+                                    .clicked()
+                                {
+                                    app.click_sfx();
+                                    if let Some(m) = app.disk_pack_modal.as_mut() {
+                                        m.minimized = false;
+                                    }
+                                } else if minimized_git_title.is_some()
+                                    && secondary_icon_button(
+                                        ui,
+                                        VectorIcon::GitBranch,
+                                        app.i18n.tr("Mở cửa sổ Git Modpack", "Show Git Cloner"),
+                                    )
+                                    .clicked()
+                                {
+                                    app.click_sfx();
+                                    if let Some(m) = app.git_pack_modal.as_mut() {
+                                        m.minimized = false;
+                                    }
+                                }
+                            });
+                        } else {
+                            render_actions(app, ui);
+                        }
                     }
-                }
+                });
             });
         });
     true
@@ -1533,10 +1573,10 @@ pub(crate) fn render_auto_update_banner(
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             ui.set_max_width(max_w);
-            Frame::popup(ui.style())
-                .stroke(Stroke::new(1.5, accent))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(12, 10))
+            let dark = ui.visuals().dark_mode;
+            let bg_idx = ui.painter().add(Shape::Noop);
+            let banner_resp = Frame::NONE
+                .inner_margin(Margin::symmetric(15, 13))
                 .show(ui, |ui| {
                     let inner_w = (max_w - 24.0).max(120.0);
                     ui.set_max_width(inner_w);
@@ -1670,6 +1710,16 @@ pub(crate) fn render_auto_update_banner(
                         });
                     }
                 });
+            let brect = banner_resp.response.rect;
+            ui.painter().set(
+                bg_idx,
+                rpg_panel_shape(ui.ctx(), brect, RpgPanelPlate::modal(dark), Color32::WHITE),
+            );
+            let bar = Rect::from_center_size(
+                pos2(brect.left() + 5.0, brect.center().y),
+                vec2(3.5, (brect.height() * 0.55).clamp(16.0, 44.0)),
+            );
+            ui.painter().rect_filled(bar, CornerRadius::same(2), accent);
         });
 }
 
@@ -1717,39 +1767,56 @@ fn render_toast_overlay(
                         ToastKind::Error => (ACCENT_RED, VectorIcon::ErrorCircle),
                         ToastKind::Info => (ACCENT_CYAN, VectorIcon::InfoCircle),
                     };
-                    let frame_resp = Frame::popup(ui.style())
-                        .stroke(Stroke::new(1.5, border_col))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(12, 9))
-                        .show(ui, |ui| {
-                            ui.set_max_width(inner_w);
-                            ui.horizontal(|ui| {
-                                let (ic_rect, _) =
-                                    ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                                paint_vector_icon(ui.painter(), ic_rect, v_icon, border_col);
-                                bounded_wrap_label(
-                                    ui,
-                                    RichText::new(&toast.text).size(12.2).strong(),
-                                    text_w,
-                                );
-                                let (close_rect, close_resp) =
-                                    ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-                                let close_col = if close_resp.hovered() {
-                                    border_col
-                                } else {
-                                    ui.visuals().weak_text_color()
-                                };
-                                paint_vector_icon(
-                                    ui.painter(),
-                                    close_rect.shrink(3.0),
-                                    VectorIcon::Close,
-                                    close_col,
-                                );
-                                if close_resp.clicked() {
-                                    dismiss_idx = Some(idx);
-                                }
+                    let dark = ui.visuals().dark_mode;
+                    let bg_idx = ui.painter().add(Shape::Noop);
+                    let frame_resp =
+                        Frame::NONE
+                            .inner_margin(Margin::symmetric(14, 11))
+                            .show(ui, |ui| {
+                                ui.set_max_width(inner_w);
+                                ui.horizontal(|ui| {
+                                    let (ic_rect, _) =
+                                        ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                                    paint_vector_icon(ui.painter(), ic_rect, v_icon, border_col);
+                                    bounded_wrap_label(
+                                        ui,
+                                        RichText::new(&toast.text).size(12.2).strong(),
+                                        text_w,
+                                    );
+                                    let (close_rect, close_resp) =
+                                        ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                                    let close_col = if close_resp.hovered() {
+                                        border_col
+                                    } else {
+                                        ui.visuals().weak_text_color()
+                                    };
+                                    paint_vector_icon(
+                                        ui.painter(),
+                                        close_rect.shrink(3.0),
+                                        VectorIcon::Close,
+                                        close_col,
+                                    );
+                                    if close_resp.clicked() {
+                                        dismiss_idx = Some(idx);
+                                    }
+                                });
                             });
-                        });
+                    let trect = frame_resp.response.rect;
+                    ui.painter().set(
+                        bg_idx,
+                        rpg_panel_shape(
+                            ui.ctx(),
+                            trect,
+                            RpgPanelPlate::modal(dark),
+                            Color32::WHITE,
+                        ),
+                    );
+                    let bar = Rect::from_center_size(
+                        pos2(trect.left() + 5.0, trect.center().y),
+                        vec2(3.5, (trect.height() * 0.55).clamp(14.0, 32.0)),
+                    );
+                    ui.painter()
+                        .rect_filled(bar, CornerRadius::same(2), border_col);
                     if frame_resp.response.hovered() {
                         hovered_idx = Some(idx);
                     }
@@ -1831,23 +1898,13 @@ pub fn danger_icon_button(
 
 pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
     let dark = ui.visuals().dark_mode;
-    let fg = readable_accent_ink(color, dark);
+    let fg = if dark {
+        readable_accent_ink(color, true)
+    } else {
+        lerp_color(readable_accent_ink(color, false), TEXT_INK_LIGHT, 0.34)
+    };
     let label = RichText::new(text).size(11.0).color(fg).strong();
-    let fill_alpha = if dark { 42 } else { 28 };
-    let border_alpha = if dark { 195 } else { 175 };
-    let frame = Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(
-            color.r(),
-            color.g(),
-            color.b(),
-            fill_alpha,
-        ))
-        .stroke(Stroke::new(
-            1.1,
-            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), border_alpha),
-        ))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(7, 2));
+    let frame = Frame::NONE.inner_margin(Margin::symmetric(7, 2));
     let frame_margin = frame.total_margin().sum();
     let mut job = egui::text::LayoutJob::default();
     label.clone().append_to(
@@ -1872,11 +1929,17 @@ pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
     } else {
         (None, unwrapped_size)
     };
+    let plate_tint = if dark {
+        lerp_color(Color32::from_rgb(46, 48, 58), color, 0.32)
+    } else {
+        lerp_color(Color32::from_rgb(255, 252, 244), color, 0.14)
+    };
     ui.allocate_ui_with_layout(
         text_size + frame_margin,
         Layout::left_to_right(Align::Center),
         |ui| {
-            frame.show(ui, |ui| {
+            let bg_idx = ui.painter().add(Shape::Noop);
+            let inner = frame.show(ui, |ui| {
                 if let Some(galley) = galley_opt {
                     ui.set_max_width(inner_cap_w);
                     ui.add(egui::Label::new(galley));
@@ -1884,6 +1947,15 @@ pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
                     ui.add(egui::Label::new(label).extend());
                 }
             });
+            ui.painter().set(
+                bg_idx,
+                rpg_panel_shape(
+                    ui.ctx(),
+                    inner.response.rect,
+                    RpgPanelPlate::BadgePlate,
+                    plate_tint,
+                ),
+            );
         },
     );
 }

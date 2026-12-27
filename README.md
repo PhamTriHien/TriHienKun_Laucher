@@ -74,7 +74,7 @@ Tải gói phát hành mới nhất được biên dịch tự động trên CI 
 
 ## Toàn cảnh giao diện
 
-Toàn bộ ảnh giao diện dưới đây được kết xuất trực tiếp từ bộ dựng đồ họa `wgpu` của **TriHienKun Laucher `v1.0.18`** (cùng ảnh chạy Forge thực tế trên thiết bị Android).
+Toàn bộ ảnh giao diện dưới đây được kết xuất trực tiếp từ bộ dựng đồ họa `wgpu` của **TriHienKun Laucher `v1.0.19`** với bộ tài sản **RPG thủ công 9-slice** (cùng ảnh chạy Forge thực tế trên thiết bị Android).
 
 ### 1. Trang chủ, Quản trị Profile & Chế độ tối
 
@@ -106,7 +106,7 @@ Quản lý nhiều Profile song song với 9 thẻ công cụ độc lập, đ�
 <p align="center">
   <img src="docs/screenshots/desktop-dark-mode.png" alt="Chế độ tối Cobalt Dusk" width="100%" />
   <br />
-  <sub><b>Chế độ tối Cobalt Dusk</b> — Tối ưu độ tương phản khi chơi game ban đêm, kết hợp 6 bảng màu nhấn và tỷ lệ chữ 50%–200%.</sub>
+  <sub><b>Chế độ tối Obsidian Citadel</b> — Khung đá obsidian chạm khắc, viền đồng cổ và nút bấm kim loại mờ tối ưu độ tương phản ban đêm.</sub>
 </p>
 
 ---
@@ -268,7 +268,7 @@ Giao diện tự động thích ứng bố cục màn hình dọc (Thanh công c
 
 ## Kiến trúc & Cấu trúc mã nguồn
 
-Dự án được tổ chức theo mô hình **Cargo Workspace 10 crates** (**`103` tệp Rust**, **`0` tệp C/C++**, **`85` tài sản giao diện 3D nhúng trực tiếp** và **`15` tệp vỏ `.java` mỏng** trên Android):
+Dự án được tổ chức theo mô hình **Cargo Workspace 10 crates** (**`103` tệp Rust**, **`0` tệp C/C++**, **`101` tài sản giao diện RPG & 3D nhúng trực tiếp** gồm 79 biểu tượng, 6 nút bấm kim loại/đá mờ và 16 khung panel/slot/thanh tiến trình/nền 9-slice, cùng **`15` tệp vỏ `.java` mỏng** trên Android):
 
 - **An toàn bộ nhớ nghiêm ngặt**: Toàn bộ **9 crates cốt lõi** áp dụng `#![deny(unsafe_code)]`; mọi tương tác FFI/JNI cấp thấp trên Android (`mallopt`, `dlopen`/`dlsym`, `JNI_CreateJavaVM`, cầu nối `:game` và overlay) đều được cô lập vào `crates/thk-android-ffi` kèm bọc `std::panic::catch_unwind`.
 - **Đồ họa GPU & Runtime bất đồng bộ gốc**: Giao diện dựng trên `eframe 0.37` / `egui 0.37` / `wgpu 30` (DX12, Vulkan, Metal, OpenGL ES 3), toàn bộ mạng HTTP/2, QUIC P2P (`iroh`), FTP, SQLite `WAL` và quản lý tiến trình chạy bất đồng bộ trên `tokio` không chặn khung hình UI.
@@ -297,7 +297,7 @@ flowchart TD
 trihienkun-laucher/
 ├── Cargo.toml                  # Cấu hình Cargo Workspace (10 crates, Rust 2021)
 ├── android/                    # Vỏ Android Activity/Service mỏng (.java) & tài nguyên đóng gói APK
-├── assets/                     # 85 tài sản giao diện 3D PNG, biểu tượng & ngôn ngữ vi/en
+├── assets/                     # 101 tài sản giao diện RPG 9-slice & biểu tượng 3D, ngôn ngữ vi/en
 ├── scripts/                    # Kịch bản đóng gói APK arm64-v8a căn chỉnh 16 KB
 ├── crates/
 │   ├── thk-core/               # Mô hình miền, SafePath, SQLite WAL, DownloadManager, nén/giải nén, i18n

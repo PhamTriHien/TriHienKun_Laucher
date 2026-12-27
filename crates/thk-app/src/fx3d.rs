@@ -1,11 +1,13 @@
 use crate::theme::{
-    accent_palette, active_accent_preset, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, BG_CARD_DARK,
-    BG_CARD_ELEVATED_DARK, BG_CARD_LIGHT, BG_SLOT_LIGHT, BORDER_GAME_LIP_LIGHT,
-    BORDER_GAME_OUTER_LIGHT, TEXT_INK_LIGHT,
+    accent_palette, active_accent_preset, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, TEXT_INK_LIGHT,
 };
 #[cfg(test)]
 use crate::theme::{ACCENT_BLUE, ACCENT_ORANGE};
-use crate::ui_assets::{paint_nine_slice_button, paint_tilted_ai_icon, UiAssetIcon, UiButtonPlate};
+use crate::ui_assets::{
+    paint_nine_slice_button, paint_rpg_divider, paint_rpg_panel, paint_tiled_rpg_backdrop,
+    paint_tilted_ai_icon, rpg_panel_border_shape, rpg_panel_shape, RpgPanelPlate, UiAssetIcon,
+    UiButtonPlate,
+};
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, Response, Sense, Shape,
     Stroke, StrokeKind, Ui, Vec2,
@@ -1033,13 +1035,147 @@ pub fn paint_vector_icon(painter: &egui::Painter, rect: Rect, icon: VectorIcon, 
     );
 }
 
+pub fn rpg_divider(ui: &mut Ui) {
+    let w = ui.available_width().max(24.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 12.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let tint = if ui.visuals().dark_mode {
+        Color32::from_rgba_unmultiplied(238, 224, 198, 225)
+    } else {
+        Color32::from_rgba_unmultiplied(240, 232, 220, 235)
+    };
+    paint_rpg_divider(ui.painter(), rect, tint);
+}
+
+pub fn paint_rpg_rail_panel(painter: &egui::Painter, rect: Rect, dark_mode: bool) {
+    paint_rpg_panel(
+        painter,
+        rect,
+        RpgPanelPlate::rail(dark_mode),
+        Color32::WHITE,
+    );
+}
+
+pub fn paint_rpg_slot_rect(painter: &egui::Painter, rect: Rect, dark_mode: bool) {
+    paint_rpg_panel(
+        painter,
+        rect,
+        RpgPanelPlate::slot(dark_mode),
+        Color32::WHITE,
+    );
+}
+
+pub fn rpg_slot_well<R>(
+    ui: &mut Ui,
+    inner_margin: egui::Margin,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let dark = ui.visuals().dark_mode;
+    let bg_idx = ui.painter().add(Shape::Noop);
+    let inner = egui::Frame::NONE
+        .inner_margin(inner_margin)
+        .show(ui, add_contents);
+    let shape = rpg_panel_shape(
+        ui.ctx(),
+        inner.response.rect,
+        RpgPanelPlate::slot(dark),
+        Color32::WHITE,
+    );
+    ui.painter().set(bg_idx, shape);
+    inner.inner
+}
+
+pub fn paint_rpg_modal_chrome(ctx: &egui::Context, layer_id: egui::LayerId, rect: Rect) {
+    let dark = ctx.theme() == egui::Theme::Dark;
+    let border_cap = if rect.width() < 360.0 || rect.height() < 220.0 {
+        11.0
+    } else {
+        14.0
+    };
+    let shape = rpg_panel_border_shape(
+        ctx,
+        rect,
+        RpgPanelPlate::modal(dark),
+        border_cap,
+        Color32::WHITE,
+    );
+    if !matches!(shape, Shape::Noop) {
+        ctx.layer_painter(layer_id).add(shape);
+    }
+}
+
+pub trait RpgModalExt {
+    type Output<R>;
+    fn show_rpg<R>(
+        self,
+        ctx: &egui::Context,
+        add_contents: impl FnOnce(&mut Ui) -> R,
+    ) -> Self::Output<R>;
+}
+
+impl RpgModalExt for egui::Window<'_> {
+    type Output<R> = Option<egui::InnerResponse<Option<R>>>;
+
+    fn show_rpg<R>(
+        self,
+        ctx: &egui::Context,
+        add_contents: impl FnOnce(&mut Ui) -> R,
+    ) -> Self::Output<R> {
+        let resp = self.show(ctx, add_contents);
+        if let Some(ref ir) = resp {
+            paint_rpg_modal_chrome(ctx, ir.response.layer_id, ir.response.rect);
+        }
+        resp
+    }
+}
+
+impl RpgModalExt for egui::Modal {
+    type Output<R> = egui::ModalResponse<R>;
+
+    fn show_rpg<R>(
+        self,
+        ctx: &egui::Context,
+        add_contents: impl FnOnce(&mut Ui) -> R,
+    ) -> Self::Output<R> {
+        let resp = self.show(ctx, add_contents);
+        paint_rpg_modal_chrome(ctx, resp.response.layer_id, resp.response.rect);
+        resp
+    }
+}
+
 pub fn paint_gaming_3d_backdrop(ui: &Ui, rect: Rect, dark_mode: bool, has_custom_bg: bool) {
-    if !ui.is_rect_visible(rect) || is_low_ram_mode() {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
+    let painter = ui.painter_at(rect);
+
+    // Seamless hand-painted Citadel Parchment (Light) or Obsidian Fortress (Dark) stone surface.
+    if !has_custom_bg {
+        paint_tiled_rpg_backdrop(&painter, rect, dark_mode, Color32::WHITE);
+    }
+
+    // Subtle warm sunlit / torchlit vignette framing the workspace edges.
+    let edge_col = if dark_mode {
+        Color32::from_rgba_unmultiplied(8, 9, 14, if has_custom_bg { 36 } else { 82 })
+    } else {
+        Color32::from_rgba_unmultiplied(108, 86, 56, if has_custom_bg { 18 } else { 32 })
+    };
+    painter.rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(4.0, edge_col),
+        StrokeKind::Inside,
+    );
+
+    if is_low_ram_mode() {
         return;
     }
 
     let t = ui.input(|i| i.time) as f32;
-    ui.ctx().request_repaint_after(Duration::from_millis(24));
+    ui.ctx().request_repaint_after(Duration::from_millis(32));
 
     let pointer_norm = ui
         .input(|i| i.pointer.hover_pos())
@@ -1050,89 +1186,56 @@ pub fn paint_gaming_3d_backdrop(ui: &Ui, rect: Rect, dark_mode: bool, has_custom
         })
         .unwrap_or(Vec2::ZERO);
 
-    let painter = ui.painter_at(rect);
-    let alpha_mul = if has_custom_bg { 0.38 } else { 1.0 };
+    let alpha_mul = if has_custom_bg { 0.34 } else { 1.0 };
 
-    // Sunlit Sky / Cobalt Studio Ambient Lights (Parallax Layer 1)
-    let (sun_col, breeze_col) = if dark_mode {
+    // Subtle torchlight / golden lantern ambient warmth (never neon plastic)
+    let (warm_col, rune_col) = if dark_mode {
         (
-            Color32::from_rgba_unmultiplied(56, 152, 255, (24.0 * alpha_mul) as u8),
-            Color32::from_rgba_unmultiplied(20, 184, 102, (20.0 * alpha_mul) as u8),
+            Color32::from_rgba_unmultiplied(214, 152, 68, (18.0 * alpha_mul) as u8),
+            Color32::from_rgba_unmultiplied(46, 156, 98, (14.0 * alpha_mul) as u8),
         )
     } else {
         (
-            Color32::from_rgba_unmultiplied(253, 214, 112, (38.0 * alpha_mul) as u8),
-            Color32::from_rgba_unmultiplied(125, 211, 252, (42.0 * alpha_mul) as u8),
+            Color32::from_rgba_unmultiplied(255, 232, 172, (34.0 * alpha_mul) as u8),
+            Color32::from_rgba_unmultiplied(178, 146, 96, (18.0 * alpha_mul) as u8),
         )
     };
     painter.circle_filled(
         pos2(
-            rect.right() - rect.width() * 0.14 - pointer_norm.x * 24.0,
-            rect.top() + rect.height() * 0.14 - pointer_norm.y * 16.0,
+            rect.right() - rect.width() * 0.14 - pointer_norm.x * 20.0,
+            rect.top() + rect.height() * 0.14 - pointer_norm.y * 14.0,
         ),
         rect.width().max(rect.height()) * 0.28,
-        sun_col,
+        warm_col,
     );
     painter.circle_filled(
         pos2(
-            rect.left() + rect.width() * 0.18 - pointer_norm.x * 16.0,
-            rect.bottom() - rect.height() * 0.14 - pointer_norm.y * 12.0,
+            rect.left() + rect.width() * 0.18 - pointer_norm.x * 14.0,
+            rect.bottom() - rect.height() * 0.16 - pointer_norm.y * 10.0,
         ),
-        rect.width().max(rect.height()) * 0.26,
-        breeze_col,
+        rect.width().max(rect.height()) * 0.25,
+        rune_col,
     );
 
-    // 3D Perspective Game-Engine Horizon Blueprint Grid (Parallax Layer 2)
-    let horizon_y = rect.bottom() - rect.height() * 0.27 + pointer_norm.y * 10.0;
-    let vanish_x = rect.center().x - pointer_norm.x * 34.0;
-    let grid_alpha = ((if dark_mode { 28.0 } else { 32.0 }) * alpha_mul) as u8;
-    let grid_col = if dark_mode {
-        Color32::from_rgba_unmultiplied(72, 168, 242, grid_alpha)
-    } else {
-        Color32::from_rgba_unmultiplied(74, 138, 212, grid_alpha)
-    };
-
-    for ix in -7..=7 {
-        let top_x = vanish_x + ix as f32 * (rect.width() * 0.022);
-        let bot_x = vanish_x + ix as f32 * (rect.width() * 0.125);
-        painter.line_segment(
-            [pos2(top_x, horizon_y), pos2(bot_x, rect.bottom())],
-            Stroke::new(1.0, grid_col),
-        );
-    }
-
-    let scroll = (t * 0.25).fract();
-    for iz in 0..6 {
-        let u = ((iz as f32 + scroll) / 6.0).powf(1.85);
-        let y = horizon_y + (rect.bottom() - horizon_y) * u;
-        let fade = ((u * (grid_alpha as f32)) as u8).max(4);
-        let row_col =
-            Color32::from_rgba_unmultiplied(grid_col.r(), grid_col.g(), grid_col.b(), fade);
-        painter.line_segment(
-            [pos2(rect.left(), y), pos2(rect.right(), y)],
-            Stroke::new(1.0, row_col),
-        );
-    }
-
-    // Floating 3D Voxel Motes (Parallax Layer 3)
-    for i in 0..14usize {
-        let seed = i as f32 * 1.425;
+    // Gentle floating guild lantern embers / parchment dust motes
+    for i in 0..10usize {
+        let seed = i as f32 * 1.618;
         let depth_layer = (i % 3) as f32 + 1.0;
-        let speed = 0.018 + depth_layer * 0.008;
-        let ux = ((seed * 0.37 + (t * 0.07 + seed).sin() * 0.04).fract() + 1.0).fract();
+        let speed = 0.014 + depth_layer * 0.006;
+        let ux = ((seed * 0.37 + (t * 0.05 + seed).sin() * 0.03).fract() + 1.0).fract();
         let uy = (1.0 - (seed * 0.53 + t * speed).fract()).clamp(0.0, 1.0);
-        let px = rect.left() + ux * rect.width() - pointer_norm.x * (depth_layer * 14.0);
-        let py = rect.top() + uy * rect.height() - pointer_norm.y * (depth_layer * 10.0);
-        let half = 1.7 + depth_layer * 1.1;
-        let spin = t * 0.85 + seed;
+        let px = rect.left() + ux * rect.width() - pointer_norm.x * (depth_layer * 10.0);
+        let py = rect.top() + uy * rect.height() - pointer_norm.y * (depth_layer * 8.0);
+        let half = 1.4 + depth_layer * 0.85;
+        let spin = t * 0.65 + seed;
         let c_a = (((1.0 - (uy - 0.5).abs() * 1.8).clamp(0.15, 1.0))
-            * (if dark_mode { 58.0 } else { 52.0 })
+            * (if dark_mode { 44.0 } else { 36.0 })
             * alpha_mul) as u8;
 
         let mote_col = match i % 3 {
-            0 => Color32::from_rgba_unmultiplied(20, 184, 102, c_a),
-            1 => Color32::from_rgba_unmultiplied(234, 158, 24, c_a),
-            _ => Color32::from_rgba_unmultiplied(14, 165, 233, c_a),
+            0 => Color32::from_rgba_unmultiplied(212, 162, 68, c_a),
+            1 => Color32::from_rgba_unmultiplied(54, 164, 102, c_a),
+            _ => Color32::from_rgba_unmultiplied(186, 134, 72, c_a),
         };
         let dx = spin.cos() * half;
         let dy = spin.sin() * half;
@@ -1163,53 +1266,14 @@ pub fn gaming_card_3d<R>(
         .unwrap_or(false);
     let lift = ui
         .ctx()
-        .animate_bool_with_time(card_id.with("lift"), hover_prev || selected, 0.16);
+        .animate_bool_with_time(card_id.with("lift"), hover_prev || selected, 0.14);
 
-    let base_fill = if dark {
-        if selected {
-            lerp_color(BG_CARD_ELEVATED_DARK, accent, 0.22)
-        } else if hover_prev {
-            BG_CARD_ELEVATED_DARK
-        } else {
-            BG_CARD_DARK
-        }
-    } else if selected {
-        lerp_color(BG_CARD_LIGHT, accent, 0.14)
-    } else if hover_prev {
-        Color32::from_rgb(245, 250, 255)
-    } else {
-        BG_CARD_LIGHT
-    };
+    // Reserve z-order slots strictly BEHIND the card contents for drop shadow + 9-slice RPG tablet.
+    let shadow_idx = ui.painter().add(Shape::Noop);
+    let bg_idx = ui.painter().add(Shape::Noop);
 
-    let stroke_col = if selected {
-        accent
-    } else if hover_prev {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 195)
-    } else if dark {
-        ui.visuals().widgets.noninteractive.bg_stroke.color
-    } else {
-        BORDER_GAME_OUTER_LIGHT
-    };
-
-    let shadow_offset_y = (2.0 + lift * 3.0) as i8;
-    let shadow_alpha = if dark {
-        (80.0 + lift * 45.0) as u8
-    } else {
-        (20.0 + lift * 18.0) as u8
-    };
-
-    let cr = CornerRadius::same(12);
     let inner = egui::Frame::NONE
-        .fill(base_fill)
-        .stroke(Stroke::new(if selected { 1.8 } else { 1.2 }, stroke_col))
-        .corner_radius(cr)
         .inner_margin(inner_margin)
-        .shadow(egui::epaint::Shadow {
-            offset: [0, shadow_offset_y],
-            blur: (8.0 + lift * 6.0) as u8,
-            spread: 0,
-            color: Color32::from_rgba_unmultiplied(20, 38, 64, shadow_alpha),
-        })
         .show(ui, add_contents);
 
     let rect = inner.response.rect;
@@ -1218,81 +1282,38 @@ pub fn gaming_card_3d<R>(
     ui.ctx()
         .data_mut(|d| d.insert_temp(card_id.with("hov"), hovered));
 
-    let painter = ui.painter();
-
-    // Tactile Game-Engine 3D Stepped Bottom Lip & Specular Top Rim
-    let bottom_lip_col = if selected {
-        shade_color(accent, 0.78)
-    } else if dark {
-        Color32::from_rgba_unmultiplied(14, 20, 34, 165)
+    let shadow_alpha = if dark {
+        (92.0 + lift * 38.0) as u8
     } else {
-        BORDER_GAME_LIP_LIGHT
+        (36.0 + lift * 20.0) as u8
     };
-    painter.line_segment(
-        [
-            pos2(rect.left() + 10.0, rect.bottom() - 1.2),
-            pos2(rect.right() - 10.0, rect.bottom() - 1.2),
-        ],
-        Stroke::new(2.0, bottom_lip_col),
-    );
-
-    let bevel_alpha = if dark { 42 } else { 210 };
-    painter.line_segment(
-        [
-            pos2(rect.left() + 12.0, rect.top() + 1.2),
-            pos2(rect.right() - 12.0, rect.top() + 1.2),
-        ],
-        Stroke::new(
-            1.2,
-            Color32::from_rgba_unmultiplied(255, 255, 255, bevel_alpha),
+    let shadow_rect = rect.translate(vec2(0.0, 2.0 + lift * 1.5));
+    ui.painter().set(
+        shadow_idx,
+        Shape::rect_filled(
+            shadow_rect,
+            CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(18, 12, 8, shadow_alpha),
         ),
     );
 
-    if selected && rect.height() >= 24.0 {
-        let pill_h = (rect.height() * 0.48).clamp(12.0, 28.0);
-        let bar =
-            Rect::from_center_size(pos2(rect.left() + 2.5, rect.center().y), vec2(3.5, pill_h));
-        painter.rect_filled(bar, CornerRadius::same(2), accent);
-    }
-
-    if !is_low_ram_mode() {
-        if let Some(p) = pointer.filter(|p| rect.contains(*p)) {
-            let nx = ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-            let smooth_nx = ui
-                .ctx()
-                .animate_value_with_time(card_id.with("sheen_x"), nx, 0.12);
-            let sheen_cx = rect.left() + smooth_nx * rect.width();
-            let half_w = (rect.width() * 0.16).clamp(24.0, 88.0);
-            let x0 = (sheen_cx - half_w).max(rect.left() + 4.0);
-            let x1 = (sheen_cx + half_w).min(rect.right() - 4.0);
-            if x1 > x0 + 4.0 {
-                let sheen_alpha = if dark { 18 } else { 30 };
-                let poly = vec![
-                    pos2(x0, rect.top() + 1.0),
-                    pos2(x1, rect.top() + 1.0),
-                    pos2((x1 - 14.0).max(rect.left() + 4.0), rect.bottom() - 1.0),
-                    pos2((x0 - 14.0).max(rect.left() + 4.0), rect.bottom() - 1.0),
-                ];
-                painter.add(Shape::convex_polygon(
-                    poly,
-                    Color32::from_rgba_unmultiplied(
-                        accent.r(),
-                        accent.g(),
-                        accent.b(),
-                        sheen_alpha,
-                    ),
-                    Stroke::NONE,
-                ));
-                painter.line_segment(
-                    [pos2(x0, rect.top() + 1.0), pos2(x1, rect.top() + 1.0)],
-                    Stroke::new(
-                        1.6,
-                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 195),
-                    ),
-                );
-            }
+    let plate = RpgPanelPlate::card(dark, selected);
+    let plate_tint = if selected {
+        Color32::WHITE
+    } else if hover_prev {
+        if dark {
+            Color32::from_rgb(255, 250, 242)
+        } else {
+            Color32::WHITE
         }
-    }
+    } else if dark {
+        Color32::from_rgb(238, 238, 242)
+    } else {
+        Color32::from_rgb(250, 248, 244)
+    };
+    ui.painter()
+        .set(bg_idx, rpg_panel_shape(ui.ctx(), rect, plate, plate_tint));
+    let _ = accent;
 
     (inner.inner, inner.response)
 }
@@ -1384,40 +1405,40 @@ pub fn tactile_button_3d(
     let (plate, plate_tint, text_col, shadow_col) = match style {
         ButtonStyle3d::PrimaryEmerald | ButtonStyle3d::HeroLaunch => (
             UiButtonPlate::for_accent(active_preset),
-            lerp_color(Color32::from_rgb(242, 248, 252), Color32::WHITE, hover_t),
-            Color32::WHITE,
-            Some(Color32::from_rgba_unmultiplied(12, 28, 44, 185)),
+            lerp_color(Color32::from_rgb(238, 240, 238), Color32::WHITE, hover_t),
+            Color32::from_rgb(250, 246, 236),
+            Some(Color32::from_rgba_unmultiplied(16, 24, 18, 210)),
         ),
         ButtonStyle3d::HeroStop | ButtonStyle3d::DangerRose => (
             UiButtonPlate::Ruby,
-            lerp_color(Color32::from_rgb(244, 244, 248), Color32::WHITE, hover_t),
-            Color32::WHITE,
-            Some(Color32::from_rgba_unmultiplied(52, 10, 22, 190)),
+            lerp_color(Color32::from_rgb(240, 238, 238), Color32::WHITE, hover_t),
+            Color32::from_rgb(252, 245, 240),
+            Some(Color32::from_rgba_unmultiplied(44, 10, 14, 215)),
         ),
         ButtonStyle3d::AccentViolet => (
             UiButtonPlate::Amber,
-            lerp_color(Color32::from_rgb(246, 246, 248), Color32::WHITE, hover_t),
-            Color32::WHITE,
-            Some(Color32::from_rgba_unmultiplied(54, 28, 8, 185)),
+            lerp_color(Color32::from_rgb(242, 240, 236), Color32::WHITE, hover_t),
+            Color32::from_rgb(255, 249, 235),
+            Some(Color32::from_rgba_unmultiplied(48, 24, 6, 220)),
         ),
         ButtonStyle3d::SecondaryGlass => {
             if dark {
                 (
                     UiButtonPlate::Sky,
                     lerp_color(
-                        Color32::from_rgb(84, 108, 144),
-                        Color32::from_rgb(104, 134, 178),
+                        Color32::from_rgb(92, 95, 108),
+                        Color32::from_rgb(116, 120, 136),
                         hover_t,
                     ),
-                    Color32::from_rgb(240, 246, 255),
-                    Some(Color32::from_rgba_unmultiplied(10, 18, 30, 165)),
+                    Color32::from_rgb(242, 236, 222),
+                    Some(Color32::from_rgba_unmultiplied(12, 12, 16, 195)),
                 )
             } else {
                 (
                     UiButtonPlate::Sky,
-                    lerp_color(Color32::from_rgb(245, 250, 255), Color32::WHITE, hover_t),
+                    lerp_color(Color32::from_rgb(246, 244, 240), Color32::WHITE, hover_t),
                     TEXT_INK_LIGHT,
-                    Some(Color32::from_rgba_unmultiplied(255, 255, 255, 165)),
+                    Some(Color32::from_rgba_unmultiplied(255, 250, 238, 160)),
                 )
             }
         }
@@ -1437,33 +1458,20 @@ pub fn tactile_button_3d(
     let painter = ui.painter();
     paint_nine_slice_button(painter, draw_rect, plate, effective_tint);
 
-    // Animated sunlight sweep across HeroLaunch button
+    // Subtle forged bronze-gold inner rim pulse on HeroLaunch (matte RPG, no plastic gloss)
     if style == ButtonStyle3d::HeroLaunch && enabled && !is_low_ram_mode() {
         let t = ui.input(|i| i.time) as f32;
-        ui.ctx().request_repaint_after(Duration::from_millis(20));
-        let sweep = ((t * 0.55).fract() * 1.4) - 0.2;
-        let sx = draw_rect.left() + sweep * draw_rect.width();
-        let x0 = (sx - 15.0).clamp(draw_rect.left() + 6.0, draw_rect.right() - 6.0);
-        let x1 = (sx + 15.0).clamp(draw_rect.left() + 6.0, draw_rect.right() - 6.0);
-        if x1 > x0 + 2.0 {
-            let poly = vec![
-                pos2(x0, draw_rect.top() + 3.0),
-                pos2(x1, draw_rect.top() + 3.0),
-                pos2(
-                    (x1 - 10.0).max(draw_rect.left() + 6.0),
-                    draw_rect.bottom() - 5.0,
-                ),
-                pos2(
-                    (x0 - 10.0).max(draw_rect.left() + 6.0),
-                    draw_rect.bottom() - 5.0,
-                ),
-            ];
-            painter.add(Shape::convex_polygon(
-                poly,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 42),
-                Stroke::NONE,
-            ));
-        }
+        ui.ctx().request_repaint_after(Duration::from_millis(32));
+        let pulse = ((t * 2.1).sin() * 0.5 + 0.5) * 34.0 + 18.0;
+        painter.rect_stroke(
+            draw_rect.shrink(2.5),
+            CornerRadius::same(4),
+            Stroke::new(
+                1.2,
+                Color32::from_rgba_unmultiplied(238, 198, 112, pulse as u8),
+            ),
+            StrokeKind::Inside,
+        );
     }
 
     if resp.has_focus() {
@@ -1552,21 +1560,8 @@ pub fn sliding_pill_tabs<T: Copy + PartialEq>(
     let dark = ui.visuals().dark_mode;
     let mut clicked_tab = None;
 
-    egui::Frame::NONE
-        .fill(if dark {
-            Color32::from_rgb(22, 31, 47)
-        } else {
-            BG_SLOT_LIGHT
-        })
-        .stroke(Stroke::new(
-            1.2,
-            if dark {
-                ui.visuals().widgets.noninteractive.bg_stroke.color
-            } else {
-                BORDER_GAME_OUTER_LIGHT
-            },
-        ))
-        .corner_radius(CornerRadius::same(11))
+    let bg_idx = ui.painter().add(Shape::Noop);
+    let tray_resp = egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(6, 5))
         .show(ui, |ui| {
             let bar_origin = ui.min_rect().min;
@@ -1623,21 +1618,21 @@ pub fn sliding_pill_tabs<T: Copy + PartialEq>(
                     if hovered && !is_sel {
                         ui.painter().rect_filled(
                             rect,
-                            CornerRadius::same(8),
+                            CornerRadius::same(5),
                             if dark {
-                                Color32::from_rgba_unmultiplied(148, 174, 212, 34)
+                                Color32::from_rgba_unmultiplied(196, 158, 92, 34)
                             } else {
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 165)
+                                Color32::from_rgba_unmultiplied(246, 240, 224, 155)
                             },
                         );
                     }
                     let cy = if is_sel {
-                        rect.center().y - 0.6
+                        rect.center().y - 0.5
                     } else {
                         rect.center().y
                     };
                     let fg = if is_sel {
-                        Color32::WHITE
+                        Color32::from_rgb(252, 248, 238)
                     } else if hovered {
                         ui.visuals().strong_text_color()
                     } else {
@@ -1663,7 +1658,7 @@ pub fn sliding_pill_tabs<T: Copy + PartialEq>(
                             Align2::LEFT_CENTER,
                             &title,
                             font.clone(),
-                            Color32::from_rgba_unmultiplied(12, 28, 44, 175),
+                            Color32::from_rgba_unmultiplied(16, 22, 16, 195),
                         );
                     }
                     txt_painter.text(
@@ -1676,6 +1671,15 @@ pub fn sliding_pill_tabs<T: Copy + PartialEq>(
                 }
             });
         });
+    ui.painter().set(
+        bg_idx,
+        rpg_panel_shape(
+            ui.ctx(),
+            tray_resp.response.rect,
+            RpgPanelPlate::slot(dark),
+            Color32::WHITE,
+        ),
+    );
 
     clicked_tab
 }
@@ -1839,81 +1843,45 @@ pub fn paint_3d_isometric_bars(
 }
 
 pub fn paint_glowing_progress_bar(ui: &mut Ui, fraction: f32, width: f32, height: f32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let eff_h = height.max(14.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, eff_h), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let t = ui.input(|i| i.time) as f32;
-    ui.ctx().request_repaint_after(Duration::from_millis(16));
 
-    let dark = ui.visuals().dark_mode;
     let painter = ui.painter();
-    let cr = CornerRadius::same((height * 0.5) as u8);
-    painter.rect_filled(
-        rect,
-        cr,
-        if dark {
-            Color32::from_rgb(18, 26, 40)
-        } else {
-            Color32::from_rgb(208, 222, 240)
-        },
-    );
-    painter.rect_stroke(
-        rect,
-        cr,
-        Stroke::new(
-            1.2,
-            if dark {
-                Color32::from_rgba_unmultiplied(74, 144, 226, 110)
-            } else {
-                BORDER_GAME_OUTER_LIGHT
-            },
-        ),
-        StrokeKind::Inside,
-    );
+    paint_rpg_panel(painter, rect, RpgPanelPlate::ProgressTrack, Color32::WHITE);
 
     let clamped = fraction.clamp(0.0, 1.0);
-    let fill_w = (rect.width() * clamped).max(0.0);
+    let inset_x = (rect.height() * 0.28).clamp(4.0, 8.0);
+    let inset_y = (rect.height() * 0.18).clamp(2.5, 5.0);
+    let inner_rect = rect.shrink2(vec2(inset_x, inset_y));
+    let fill_w = (inner_rect.width() * clamped).max(0.0);
     if fill_w > 2.0 {
-        let fill_rect = Rect::from_min_size(rect.min, vec2(fill_w, rect.height()));
-        painter.rect_filled(fill_rect, cr, ACCENT_EMERALD);
-
-        let pulse_x = fill_rect.left() + (t * 0.9).fract() * fill_w;
-        let glow_w = 24.0f32.min(fill_w * 0.5);
-        let gx0 = (pulse_x - glow_w).max(fill_rect.left());
-        let gx1 = (pulse_x + glow_w).min(fill_rect.right());
-        if gx1 > gx0 + 2.0 {
-            let glow_rect = Rect::from_min_max(
-                pos2(gx0, fill_rect.top() + 1.0),
-                pos2(gx1, fill_rect.bottom() - 1.0),
-            );
-            painter.rect_filled(
-                glow_rect,
-                cr,
-                Color32::from_rgba_unmultiplied(200, 255, 234, 125),
-            );
-        }
+        let fill_rect = Rect::from_min_size(inner_rect.min, vec2(fill_w, inner_rect.height()));
+        let clipped = painter.with_clip_rect(ui.clip_rect().intersect(fill_rect));
+        paint_rpg_panel(
+            &clipped,
+            inner_rect,
+            RpgPanelPlate::ProgressFill,
+            Color32::WHITE,
+        );
     }
 
     let pct_txt = format!("{:.0}%", clamped * 100.0);
-    let fg = if dark || clamped >= 0.48 {
-        painter.text(
-            rect.center() + vec2(0.0, 1.0),
-            Align2::CENTER_CENTER,
-            &pct_txt,
-            FontId::proportional(11.0),
-            Color32::from_rgba_unmultiplied(12, 26, 42, 165),
-        );
-        Color32::WHITE
-    } else {
-        TEXT_INK_LIGHT
-    };
+    painter.text(
+        rect.center() + vec2(0.0, 1.0),
+        Align2::CENTER_CENTER,
+        &pct_txt,
+        FontId::proportional(10.8),
+        Color32::from_rgba_unmultiplied(14, 16, 18, 210),
+    );
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
         pct_txt,
-        FontId::proportional(11.0),
-        fg,
+        FontId::proportional(10.8),
+        Color32::from_rgb(248, 244, 232),
     );
 }
 
