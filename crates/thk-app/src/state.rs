@@ -833,7 +833,9 @@ pub struct ModpackInstallModalState {
 }
 
 pub const MODPACKS_PER_PAGE: usize = 24;
-const MAX_REMOTE_TEXTURES: usize = 180;
+const MAX_REMOTE_TEXTURES: usize = 96;
+const MAX_REMOTE_TEXTURE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REMOTE_TEXTURE_BYTES_LOW_RAM: usize = 4 * 1024 * 1024;
 
 pub struct ModpacksViewState {
     pub provider: ProviderSource,
@@ -866,6 +868,8 @@ pub struct ModpacksViewState {
     pub image_semaphore: Arc<tokio::sync::Semaphore>,
     pub textures: HashMap<String, egui::TextureHandle>,
     pub texture_order: VecDeque<String>,
+    pub texture_bytes: HashMap<String, usize>,
+    pub texture_total_bytes: usize,
     pub pending_textures: HashSet<String>,
     pub failed_textures: HashSet<String>,
     pub md_cache: CommonMarkCache,
@@ -901,9 +905,11 @@ impl Default for ModpacksViewState {
             lightbox_idx: None,
             install_modal: None,
             install_cancel: None,
-            image_semaphore: Arc::new(tokio::sync::Semaphore::new(6)),
+            image_semaphore: Arc::new(tokio::sync::Semaphore::new(3)),
             textures: HashMap::new(),
             texture_order: VecDeque::new(),
+            texture_bytes: HashMap::new(),
+            texture_total_bytes: 0,
             pending_textures: HashSet::new(),
             failed_textures: HashSet::new(),
             md_cache: CommonMarkCache::default(),
@@ -1428,6 +1434,7 @@ pub struct LauncherAppState {
     pub busy_message: Option<String>,
     pub toasts: VecDeque<ToastMessage>,
     pub custom_bg_tex: Option<(PathBuf, egui::TextureHandle)>,
+    pub rpg_backdrop: crate::backdrop::RpgBackdropSlideshow,
     pub cached_dir_bytes: u64,
     pub pending_memory_trim: bool,
     pub font_scale_drag_dirty: bool,
@@ -1638,6 +1645,7 @@ impl LauncherAppState {
             busy_message: None,
             toasts: VecDeque::new(),
             custom_bg_tex: None,
+            rpg_backdrop: crate::backdrop::RpgBackdropSlideshow::new(),
             cached_dir_bytes: 0,
             pending_memory_trim: false,
             font_scale_drag_dirty: false,
@@ -1718,7 +1726,6 @@ impl LauncherAppState {
                 cleanup_stale_update_cache(&stale_updates_dir, current_exe.as_deref());
             });
         }
-        app.search_modpacks();
         if app.settings.auto_check_updates {
             app.check_app_updates_internal(false);
         }
@@ -1881,8 +1888,19 @@ impl LauncherAppState {
 
     pub fn set_section(&mut self, next: ActiveSection) {
         if self.section != next {
+            let prev = self.section;
             self.click_sfx();
             self.section = next;
+            if prev == ActiveSection::Modpacks {
+                self.modpacks.md_cache = CommonMarkCache::default();
+                self.egui_ctx.forget_all_images();
+            }
+            if next == ActiveSection::Modpacks
+                && self.modpacks.hits.is_empty()
+                && !self.modpacks.searching
+            {
+                self.search_modpacks();
+            }
             let any_server_online = self.servers.server_states.values().any(|st| {
                 matches!(
                     st,
@@ -2265,9 +2283,22 @@ impl LauncherAppState {
     pub fn trim_launcher_memory(&mut self, render_state: Option<&egui_wgpu::RenderState>) {
         self.modpacks.textures.clear();
         self.modpacks.texture_order.clear();
+        self.modpacks.texture_bytes.clear();
+        self.modpacks.texture_total_bytes = 0;
         self.modpacks.pending_textures.clear();
+        self.modpacks.failed_textures.clear();
+        self.modpacks.md_cache = CommonMarkCache::default();
+        self.custom_bg_tex = None;
+        self.rpg_backdrop.clear();
+        if self.home.editing_file_rel.is_none() {
+            self.home.editing_file_text.clear();
+            self.home.editing_file_text.shrink_to_fit();
+        }
+        if self.servers.editing_file_rel.is_none() {
+            self.servers.editing_file_text.clear();
+            self.servers.editing_file_text.shrink_to_fit();
+        }
         if self.settings.low_ram_mode {
-            self.custom_bg_tex = None;
             for lines in self.home.instance_logs.values_mut() {
                 if lines.len() > 800 {
                     let excess = lines.len() - 800;
@@ -2283,13 +2314,12 @@ impl LauncherAppState {
                 }
             }
         }
-        if self.section != ActiveSection::Accounts || render_state.is_none() {
-            if let Some(vp) = self.accounts.skin_viewport.as_mut() {
-                vp.release_offscreen_target(render_state);
-            }
-            self.accounts.loaded_viewport_key.clear();
+        if let Some(vp) = self.accounts.skin_viewport.as_mut() {
+            vp.release_offscreen_target(render_state);
         }
+        self.accounts.loaded_viewport_key.clear();
         self.egui_ctx.forget_all_images();
+        self.db.shrink_memory();
     }
 
     pub fn refresh_cache_size(&self) {
@@ -2437,6 +2467,7 @@ impl LauncherAppState {
     pub fn sync_custom_background_texture(&mut self) {
         if self.settings.low_ram_mode {
             self.custom_bg_tex = None;
+            self.rpg_backdrop.clear();
             return;
         }
         let Some(ref bg_path) = self.settings.custom_background_path else {
@@ -2450,14 +2481,17 @@ impl LauncherAppState {
         {
             return;
         }
-        let Ok(dyn_img) = image::open(bg_path) else {
+        let Ok(bytes) = std::fs::read(bg_path) else {
             self.custom_bg_tex = None;
             return;
         };
-        let rgba = dyn_img.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        let color_img =
-            egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
+        let Ok(color_img) = crate::backdrop::decode_backdrop_color_image(
+            &bytes,
+            crate::backdrop::max_backdrop_dimension(&self.egui_ctx),
+        ) else {
+            self.custom_bg_tex = None;
+            return;
+        };
         let tex = self.egui_ctx.load_texture(
             "thk_custom_background",
             color_img,
@@ -2582,6 +2616,8 @@ impl LauncherAppState {
         self.home.selected_profile_id = Some(profile_id.clone());
         self.home.current_rel_dir.clear();
         self.home.editing_file_rel = None;
+        self.home.editing_file_text.clear();
+        self.home.editing_file_text.shrink_to_fit();
         self.home.selected_entries.clear();
         self.home.content_updates.clear();
         self.sync_profile_edit_draft();
@@ -2601,6 +2637,8 @@ impl LauncherAppState {
         self.servers.selected_server_id = Some(server_id.clone());
         self.servers.current_rel_dir.clear();
         self.servers.editing_file_rel = None;
+        self.servers.editing_file_text.clear();
+        self.servers.editing_file_text.shrink_to_fit();
         self.servers.selected_entries.clear();
         self.servers.addon_selected = None;
         self.sync_server_edit_draft();
@@ -11907,14 +11945,34 @@ impl LauncherAppState {
                 AppAsyncEvent::ModpackRemoteImageLoaded { cache_key, image } => {
                     self.modpacks.pending_textures.remove(&cache_key);
                     if let Some(color_img) = image {
+                        let new_bytes = color_img.size[0]
+                            .saturating_mul(color_img.size[1])
+                            .saturating_mul(4);
                         let max_tex = if self.settings.low_ram_mode {
-                            32
+                            24
                         } else {
                             MAX_REMOTE_TEXTURES
                         };
-                        while self.modpacks.textures.len() >= max_tex {
+                        let max_bytes = if self.settings.low_ram_mode {
+                            MAX_REMOTE_TEXTURE_BYTES_LOW_RAM
+                        } else {
+                            MAX_REMOTE_TEXTURE_BYTES
+                        };
+                        if let Some(old_bytes) = self.modpacks.texture_bytes.remove(&cache_key) {
+                            self.modpacks.texture_total_bytes =
+                                self.modpacks.texture_total_bytes.saturating_sub(old_bytes);
+                        }
+                        while !self.modpacks.textures.is_empty()
+                            && (self.modpacks.textures.len() >= max_tex
+                                || self.modpacks.texture_total_bytes.saturating_add(new_bytes)
+                                    > max_bytes)
+                        {
                             if let Some(oldest) = self.modpacks.texture_order.pop_front() {
                                 self.modpacks.textures.remove(&oldest);
+                                if let Some(b) = self.modpacks.texture_bytes.remove(&oldest) {
+                                    self.modpacks.texture_total_bytes =
+                                        self.modpacks.texture_total_bytes.saturating_sub(b);
+                                }
                             } else {
                                 break;
                             }
@@ -11925,6 +11983,11 @@ impl LauncherAppState {
                             egui::TextureOptions::LINEAR,
                         );
                         self.modpacks.textures.insert(cache_key.clone(), tex);
+                        self.modpacks
+                            .texture_bytes
+                            .insert(cache_key.clone(), new_bytes);
+                        self.modpacks.texture_total_bytes =
+                            self.modpacks.texture_total_bytes.saturating_add(new_bytes);
                         self.modpacks.texture_order.push_back(cache_key);
                     } else {
                         self.modpacks.failed_textures.insert(cache_key);
@@ -12861,13 +12924,14 @@ impl LauncherAppState {
                 let cap = if self.settings.low_ram_mode {
                     800
                 } else {
-                    4_000
+                    2_000
                 };
                 let buf = self.home.instance_logs.entry(key).or_default();
-                while buf.len() >= cap {
-                    buf.remove(0);
-                }
                 buf.push(line);
+                if buf.len() >= cap + 128 {
+                    let excess = buf.len() - cap;
+                    buf.drain(0..excess);
+                }
             }
             LauncherEvent::Started { key, pid } => {
                 let task_id = format!("launch:{}:{}", key.profile_id, key.account_id);
@@ -13026,13 +13090,14 @@ impl LauncherAppState {
                 let cap = if self.settings.low_ram_mode {
                     800
                 } else {
-                    5_000
+                    2_500
                 };
                 let buf = self.servers.server_logs.entry(server_id).or_default();
-                while buf.len() >= cap {
-                    buf.remove(0);
-                }
                 buf.push(line);
+                if buf.len() >= cap + 128 {
+                    let excess = buf.len() - cap;
+                    buf.drain(0..excess);
+                }
                 if refresh_known {
                     if let Some(srv) = self.selected_server().cloned() {
                         self.servers.known_players =

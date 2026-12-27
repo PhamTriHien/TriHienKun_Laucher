@@ -74,18 +74,23 @@ pub async fn resolve_minecraft_srv(host: &str, explicit_port: Option<u16>) -> (S
     }
 
     let srv_query = format!("_minecraft._tcp.{}.", host.trim_end_matches('.'));
-    let resolver_opt = Resolver::builder_tokio()
-        .and_then(|b| b.build())
-        .or_else(|_| {
-            Resolver::builder_with_config(
-                hickory_resolver::config::ResolverConfig::udp_and_tcp(
-                    &hickory_resolver::config::CLOUDFLARE,
-                ),
-                hickory_resolver::net::runtime::TokioRuntimeProvider::default(),
-            )
-            .build()
-        });
-    if let Ok(resolver) = resolver_opt {
+    static SHARED_DNS: std::sync::OnceLock<Option<hickory_resolver::TokioResolver>> =
+        std::sync::OnceLock::new();
+    let resolver_opt = SHARED_DNS.get_or_init(|| {
+        Resolver::builder_tokio()
+            .and_then(|b| b.build())
+            .or_else(|_| {
+                Resolver::builder_with_config(
+                    hickory_resolver::config::ResolverConfig::udp_and_tcp(
+                        &hickory_resolver::config::CLOUDFLARE,
+                    ),
+                    hickory_resolver::net::runtime::TokioRuntimeProvider::default(),
+                )
+                .build()
+            })
+            .ok()
+    });
+    if let Some(resolver) = resolver_opt {
         if let Ok(Ok(lookup)) =
             timeout(Duration::from_secs(3), resolver.srv_lookup(srv_query)).await
         {

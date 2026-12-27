@@ -414,8 +414,18 @@ where
             tokio::task::spawn_blocking(move || -> ThkResult<TechnicExtractOutcome> {
                 for (zip_file, expected_md5) in &archives {
                     if let Some(md5_hex) = expected_md5.as_deref().filter(|s| s.len() == 32) {
-                        let bytes = std::fs::read(zip_file)?;
-                        let actual = hex::encode(Md5::digest(&bytes));
+                        use std::io::Read;
+                        let mut f = std::fs::File::open(zip_file)?;
+                        let mut hasher = Md5::new();
+                        let mut buf = [0u8; 64 * 1024];
+                        loop {
+                            let n = f.read(&mut buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            hasher.update(&buf[..n]);
+                        }
+                        let actual = hex::encode(hasher.finalize());
                         if !actual.eq_ignore_ascii_case(md5_hex) {
                             return Err(ThkError::HashMismatch {
                                 file: zip_file.display().to_string(),

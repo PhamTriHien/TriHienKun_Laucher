@@ -887,17 +887,22 @@ pub fn paint_icon_3d(ui: &mut Ui, size: f32, kind: Icon3dKind, active: bool) -> 
     }
 
     let low_ram = is_low_ram_mode();
+    let focused = ui.ctx().input(|i| i.focused);
+    let hovered = resp.hovered();
     let t = if low_ram {
         0.35
     } else {
-        ui.ctx().request_repaint_after(Duration::from_millis(16));
+        if focused {
+            let interval_ms = if hovered { 16 } else { 33 };
+            ui.ctx()
+                .request_repaint_after(Duration::from_millis(interval_ms));
+        }
         ui.input(|i| i.time) as f32
     };
 
     let painter = ui.painter();
     let dark = ui.visuals().dark_mode;
     let c = rect.center();
-    let hovered = resp.hovered();
 
     // Grounded 3D contact shadow beneath floating icon
     let bob_px = if low_ram {
@@ -1175,7 +1180,9 @@ pub fn paint_gaming_3d_backdrop(ui: &Ui, rect: Rect, dark_mode: bool, has_custom
     }
 
     let t = ui.input(|i| i.time) as f32;
-    ui.ctx().request_repaint_after(Duration::from_millis(32));
+    if ui.ctx().input(|i| i.focused) {
+        ui.ctx().request_repaint_after(Duration::from_millis(40));
+    }
 
     let pointer_norm = ui
         .input(|i| i.pointer.hover_pos())
@@ -1461,7 +1468,9 @@ pub fn tactile_button_3d(
     // Subtle forged bronze-gold inner rim pulse on HeroLaunch (matte RPG, no plastic gloss)
     if style == ButtonStyle3d::HeroLaunch && enabled && !is_low_ram_mode() {
         let t = ui.input(|i| i.time) as f32;
-        ui.ctx().request_repaint_after(Duration::from_millis(32));
+        if ui.ctx().input(|i| i.focused) {
+            ui.ctx().request_repaint_after(Duration::from_millis(40));
+        }
         let pulse = ((t * 2.1).sin() * 0.5 + 0.5) * 34.0 + 18.0;
         painter.rect_stroke(
             draw_rect.shrink(2.5),

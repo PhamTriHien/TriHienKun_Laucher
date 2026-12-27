@@ -40,7 +40,6 @@ egui_commonmark.workspace = true
 glam.workspace = true
 image.workspace = true
 rodio.workspace = true
-sysinfo.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 tracing.workspace = true

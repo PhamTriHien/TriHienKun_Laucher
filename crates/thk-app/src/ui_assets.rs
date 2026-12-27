@@ -232,164 +232,194 @@ define_ui_asset_icons! {
     Cube => "icon_cube.png",
 }
 
-struct DecodedUiSprites {
-    btn_emerald: ColorImage,
-    btn_sky: ColorImage,
-    btn_amber: ColorImage,
-    btn_ruby: ColorImage,
-    btn_cerulean: ColorImage,
-    btn_violet: ColorImage,
-    panel_card_light: ColorImage,
-    panel_card_dark: ColorImage,
-    panel_card_active_light: ColorImage,
-    panel_card_active_dark: ColorImage,
-    panel_rail_light: ColorImage,
-    panel_rail_dark: ColorImage,
-    panel_modal_light: ColorImage,
-    panel_modal_dark: ColorImage,
-    panel_slot_light: ColorImage,
-    panel_slot_dark: ColorImage,
-    badge_plate: ColorImage,
-    bar_progress_track: ColorImage,
-    bar_progress_fill: ColorImage,
-    divider_rpg: ColorImage,
-    bg_rpg_light: ColorImage,
-    bg_rpg_dark: ColorImage,
-    icons: Vec<ColorImage>,
-}
-
 pub struct LoadedUiTextures {
-    btn_emerald: TextureHandle,
-    btn_sky: TextureHandle,
-    btn_amber: TextureHandle,
-    btn_ruby: TextureHandle,
-    btn_cerulean: TextureHandle,
-    btn_violet: TextureHandle,
-    panel_card_light: TextureHandle,
-    panel_card_dark: TextureHandle,
-    panel_card_active_light: TextureHandle,
-    panel_card_active_dark: TextureHandle,
-    panel_rail_light: TextureHandle,
-    panel_rail_dark: TextureHandle,
-    panel_modal_light: TextureHandle,
-    panel_modal_dark: TextureHandle,
-    panel_slot_light: TextureHandle,
-    panel_slot_dark: TextureHandle,
-    badge_plate: TextureHandle,
-    bar_progress_track: TextureHandle,
-    bar_progress_fill: TextureHandle,
-    divider_rpg: TextureHandle,
-    bg_rpg_light: TextureHandle,
-    bg_rpg_dark: TextureHandle,
-    icons: Vec<TextureHandle>,
+    btn_emerald: OnceLock<TextureHandle>,
+    btn_sky: OnceLock<TextureHandle>,
+    btn_amber: OnceLock<TextureHandle>,
+    btn_ruby: OnceLock<TextureHandle>,
+    btn_cerulean: OnceLock<TextureHandle>,
+    btn_violet: OnceLock<TextureHandle>,
+    panel_card_light: OnceLock<TextureHandle>,
+    panel_card_dark: OnceLock<TextureHandle>,
+    panel_card_active_light: OnceLock<TextureHandle>,
+    panel_card_active_dark: OnceLock<TextureHandle>,
+    panel_rail_light: OnceLock<TextureHandle>,
+    panel_rail_dark: OnceLock<TextureHandle>,
+    panel_modal_light: OnceLock<TextureHandle>,
+    panel_modal_dark: OnceLock<TextureHandle>,
+    panel_slot_light: OnceLock<TextureHandle>,
+    panel_slot_dark: OnceLock<TextureHandle>,
+    badge_plate: OnceLock<TextureHandle>,
+    bar_progress_track: OnceLock<TextureHandle>,
+    bar_progress_fill: OnceLock<TextureHandle>,
+    divider_rpg: OnceLock<TextureHandle>,
+    bg_rpg_light: OnceLock<TextureHandle>,
+    bg_rpg_dark: OnceLock<TextureHandle>,
+    icons: Vec<OnceLock<TextureHandle>>,
+    ctx: Context,
 }
 
 impl LoadedUiTextures {
+    fn get_or_upload<'a>(
+        &'a self,
+        slot: &'a OnceLock<TextureHandle>,
+        name: &str,
+        bytes: &[u8],
+    ) -> &'a TextureHandle {
+        slot.get_or_init(|| {
+            self.ctx
+                .load_texture(name, decode_png_rgba(bytes), TextureOptions::LINEAR)
+        })
+    }
+
     pub fn button(&self, plate: UiButtonPlate) -> &TextureHandle {
         match plate {
-            UiButtonPlate::Emerald => &self.btn_emerald,
-            UiButtonPlate::Sky => &self.btn_sky,
-            UiButtonPlate::Amber => &self.btn_amber,
-            UiButtonPlate::Ruby => &self.btn_ruby,
-            UiButtonPlate::Cerulean => &self.btn_cerulean,
-            UiButtonPlate::Violet => &self.btn_violet,
+            UiButtonPlate::Emerald => self.get_or_upload(
+                &self.btn_emerald,
+                "thk_ui_btn_emerald",
+                include_bytes!("../../../assets/ui/btn_emerald.png"),
+            ),
+            UiButtonPlate::Sky => self.get_or_upload(
+                &self.btn_sky,
+                "thk_ui_btn_sky",
+                include_bytes!("../../../assets/ui/btn_sky.png"),
+            ),
+            UiButtonPlate::Amber => self.get_or_upload(
+                &self.btn_amber,
+                "thk_ui_btn_amber",
+                include_bytes!("../../../assets/ui/btn_amber.png"),
+            ),
+            UiButtonPlate::Ruby => self.get_or_upload(
+                &self.btn_ruby,
+                "thk_ui_btn_ruby",
+                include_bytes!("../../../assets/ui/btn_ruby.png"),
+            ),
+            UiButtonPlate::Cerulean => self.get_or_upload(
+                &self.btn_cerulean,
+                "thk_ui_btn_cerulean",
+                include_bytes!("../../../assets/ui/btn_cerulean.png"),
+            ),
+            UiButtonPlate::Violet => self.get_or_upload(
+                &self.btn_violet,
+                "thk_ui_btn_violet",
+                include_bytes!("../../../assets/ui/btn_violet.png"),
+            ),
         }
     }
 
     pub fn panel(&self, plate: RpgPanelPlate) -> &TextureHandle {
         match plate {
-            RpgPanelPlate::CardLight => &self.panel_card_light,
-            RpgPanelPlate::CardDark => &self.panel_card_dark,
-            RpgPanelPlate::CardActiveLight => &self.panel_card_active_light,
-            RpgPanelPlate::CardActiveDark => &self.panel_card_active_dark,
-            RpgPanelPlate::RailLight => &self.panel_rail_light,
-            RpgPanelPlate::RailDark => &self.panel_rail_dark,
-            RpgPanelPlate::ModalLight => &self.panel_modal_light,
-            RpgPanelPlate::ModalDark => &self.panel_modal_dark,
-            RpgPanelPlate::SlotLight => &self.panel_slot_light,
-            RpgPanelPlate::SlotDark => &self.panel_slot_dark,
-            RpgPanelPlate::BadgePlate => &self.badge_plate,
-            RpgPanelPlate::ProgressTrack => &self.bar_progress_track,
-            RpgPanelPlate::ProgressFill => &self.bar_progress_fill,
+            RpgPanelPlate::CardLight => self.get_or_upload(
+                &self.panel_card_light,
+                "thk_ui_panel_card_light",
+                include_bytes!("../../../assets/ui/panel_card_light.png"),
+            ),
+            RpgPanelPlate::CardDark => self.get_or_upload(
+                &self.panel_card_dark,
+                "thk_ui_panel_card_dark",
+                include_bytes!("../../../assets/ui/panel_card_dark.png"),
+            ),
+            RpgPanelPlate::CardActiveLight => self.get_or_upload(
+                &self.panel_card_active_light,
+                "thk_ui_panel_card_active_light",
+                include_bytes!("../../../assets/ui/panel_card_active_light.png"),
+            ),
+            RpgPanelPlate::CardActiveDark => self.get_or_upload(
+                &self.panel_card_active_dark,
+                "thk_ui_panel_card_active_dark",
+                include_bytes!("../../../assets/ui/panel_card_active_dark.png"),
+            ),
+            RpgPanelPlate::RailLight => self.get_or_upload(
+                &self.panel_rail_light,
+                "thk_ui_panel_rail_light",
+                include_bytes!("../../../assets/ui/panel_rail_light.png"),
+            ),
+            RpgPanelPlate::RailDark => self.get_or_upload(
+                &self.panel_rail_dark,
+                "thk_ui_panel_rail_dark",
+                include_bytes!("../../../assets/ui/panel_rail_dark.png"),
+            ),
+            RpgPanelPlate::ModalLight => self.get_or_upload(
+                &self.panel_modal_light,
+                "thk_ui_panel_modal_light",
+                include_bytes!("../../../assets/ui/panel_modal_light.png"),
+            ),
+            RpgPanelPlate::ModalDark => self.get_or_upload(
+                &self.panel_modal_dark,
+                "thk_ui_panel_modal_dark",
+                include_bytes!("../../../assets/ui/panel_modal_dark.png"),
+            ),
+            RpgPanelPlate::SlotLight => self.get_or_upload(
+                &self.panel_slot_light,
+                "thk_ui_panel_slot_light",
+                include_bytes!("../../../assets/ui/panel_slot_light.png"),
+            ),
+            RpgPanelPlate::SlotDark => self.get_or_upload(
+                &self.panel_slot_dark,
+                "thk_ui_panel_slot_dark",
+                include_bytes!("../../../assets/ui/panel_slot_dark.png"),
+            ),
+            RpgPanelPlate::BadgePlate => self.get_or_upload(
+                &self.badge_plate,
+                "thk_ui_badge_plate",
+                include_bytes!("../../../assets/ui/badge_plate.png"),
+            ),
+            RpgPanelPlate::ProgressTrack => self.get_or_upload(
+                &self.bar_progress_track,
+                "thk_ui_bar_progress_track",
+                include_bytes!("../../../assets/ui/bar_progress_track.png"),
+            ),
+            RpgPanelPlate::ProgressFill => self.get_or_upload(
+                &self.bar_progress_fill,
+                "thk_ui_bar_progress_fill",
+                include_bytes!("../../../assets/ui/bar_progress_fill.png"),
+            ),
         }
     }
 
     pub fn divider(&self) -> &TextureHandle {
-        &self.divider_rpg
+        self.get_or_upload(
+            &self.divider_rpg,
+            "thk_ui_divider_rpg",
+            include_bytes!("../../../assets/ui/divider_rpg.png"),
+        )
     }
 
     pub fn backdrop(&self, dark_mode: bool) -> &TextureHandle {
+        let repeat_opts = TextureOptions {
+            wrap_mode: TextureWrapMode::Repeat,
+            ..TextureOptions::LINEAR
+        };
         if dark_mode {
-            &self.bg_rpg_dark
+            self.bg_rpg_dark.get_or_init(|| {
+                let img = decode_png_rgba(include_bytes!("../../../assets/ui/bg_rpg_dark.png"));
+                self.ctx
+                    .load_texture("thk_ui_bg_rpg_dark", img, repeat_opts)
+            })
         } else {
-            &self.bg_rpg_light
+            self.bg_rpg_light.get_or_init(|| {
+                let img = decode_png_rgba(include_bytes!("../../../assets/ui/bg_rpg_light.png"));
+                self.ctx
+                    .load_texture("thk_ui_bg_rpg_light", img, repeat_opts)
+            })
         }
     }
 
     pub fn icon(&self, kind: UiAssetIcon) -> &TextureHandle {
-        &self.icons[kind as usize]
+        let slot = &self.icons[kind as usize];
+        self.get_or_upload(slot, kind.texture_name(), kind.png_bytes())
     }
 }
 
 fn decode_png_rgba(bytes: &[u8]) -> ColorImage {
     match image::load_from_memory(bytes) {
         Ok(img) => {
-            let rgba = img.to_rgba8();
+            let rgba = img.into_rgba8();
             let dims = [rgba.width() as usize, rgba.height() as usize];
             ColorImage::from_rgba_unmultiplied(dims, rgba.as_raw())
         }
         Err(_) => ColorImage::filled([4, 4], Color32::TRANSPARENT),
     }
-}
-
-fn decoded_sprites() -> &'static DecodedUiSprites {
-    static DECODED: OnceLock<DecodedUiSprites> = OnceLock::new();
-    DECODED.get_or_init(|| DecodedUiSprites {
-        btn_emerald: decode_png_rgba(include_bytes!("../../../assets/ui/btn_emerald.png")),
-        btn_sky: decode_png_rgba(include_bytes!("../../../assets/ui/btn_sky.png")),
-        btn_amber: decode_png_rgba(include_bytes!("../../../assets/ui/btn_amber.png")),
-        btn_ruby: decode_png_rgba(include_bytes!("../../../assets/ui/btn_ruby.png")),
-        btn_cerulean: decode_png_rgba(include_bytes!("../../../assets/ui/btn_cerulean.png")),
-        btn_violet: decode_png_rgba(include_bytes!("../../../assets/ui/btn_violet.png")),
-        panel_card_light: decode_png_rgba(include_bytes!(
-            "../../../assets/ui/panel_card_light.png"
-        )),
-        panel_card_dark: decode_png_rgba(include_bytes!("../../../assets/ui/panel_card_dark.png")),
-        panel_card_active_light: decode_png_rgba(include_bytes!(
-            "../../../assets/ui/panel_card_active_light.png"
-        )),
-        panel_card_active_dark: decode_png_rgba(include_bytes!(
-            "../../../assets/ui/panel_card_active_dark.png"
-        )),
-        panel_rail_light: decode_png_rgba(include_bytes!(
-            "../../../assets/ui/panel_rail_light.png"
-        )),
-        panel_rail_dark: decode_png_rgba(include_bytes!("../../../assets/ui/panel_rail_dark.png")),
-        panel_modal_light: decode_png_rgba(include_bytes!(
-            "../../../assets/ui/panel_modal_light.png"
-        )),
-        panel_modal_dark: decode_png_rgba(include_bytes!(
-            "../../../assets/ui/panel_modal_dark.png"
-        )),
-        panel_slot_light: decode_png_rgba(include_bytes!(
-            "../../../assets/ui/panel_slot_light.png"
-        )),
-        panel_slot_dark: decode_png_rgba(include_bytes!("../../../assets/ui/panel_slot_dark.png")),
-        badge_plate: decode_png_rgba(include_bytes!("../../../assets/ui/badge_plate.png")),
-        bar_progress_track: decode_png_rgba(include_bytes!(
-            "../../../assets/ui/bar_progress_track.png"
-        )),
-        bar_progress_fill: decode_png_rgba(include_bytes!(
-            "../../../assets/ui/bar_progress_fill.png"
-        )),
-        divider_rpg: decode_png_rgba(include_bytes!("../../../assets/ui/divider_rpg.png")),
-        bg_rpg_light: decode_png_rgba(include_bytes!("../../../assets/ui/bg_rpg_light.png")),
-        bg_rpg_dark: decode_png_rgba(include_bytes!("../../../assets/ui/bg_rpg_dark.png")),
-        icons: UiAssetIcon::ALL
-            .iter()
-            .map(|&icon| decode_png_rgba(icon.png_bytes()))
-            .collect(),
-    })
 }
 
 pub fn ui_textures(ctx: &Context) -> Arc<LoadedUiTextures> {
@@ -398,47 +428,34 @@ pub fn ui_textures(ctx: &Context) -> Arc<LoadedUiTextures> {
         return existing;
     }
 
-    let s = decoded_sprites();
-    let opts = TextureOptions::LINEAR;
-    let repeat_opts = TextureOptions {
-        wrap_mode: TextureWrapMode::Repeat,
-        ..TextureOptions::LINEAR
-    };
-    let upload = |name: &str, img: &ColorImage| ctx.load_texture(name, img.clone(), opts);
-    let upload_repeat =
-        |name: &str, img: &ColorImage| ctx.load_texture(name, img.clone(), repeat_opts);
-
+    let icons = (0..UiAssetIcon::ALL.len())
+        .map(|_| OnceLock::new())
+        .collect();
     let loaded = Arc::new(LoadedUiTextures {
-        btn_emerald: upload("thk_ui_btn_emerald", &s.btn_emerald),
-        btn_sky: upload("thk_ui_btn_sky", &s.btn_sky),
-        btn_amber: upload("thk_ui_btn_amber", &s.btn_amber),
-        btn_ruby: upload("thk_ui_btn_ruby", &s.btn_ruby),
-        btn_cerulean: upload("thk_ui_btn_cerulean", &s.btn_cerulean),
-        btn_violet: upload("thk_ui_btn_violet", &s.btn_violet),
-        panel_card_light: upload("thk_ui_panel_card_light", &s.panel_card_light),
-        panel_card_dark: upload("thk_ui_panel_card_dark", &s.panel_card_dark),
-        panel_card_active_light: upload(
-            "thk_ui_panel_card_active_light",
-            &s.panel_card_active_light,
-        ),
-        panel_card_active_dark: upload("thk_ui_panel_card_active_dark", &s.panel_card_active_dark),
-        panel_rail_light: upload("thk_ui_panel_rail_light", &s.panel_rail_light),
-        panel_rail_dark: upload("thk_ui_panel_rail_dark", &s.panel_rail_dark),
-        panel_modal_light: upload("thk_ui_panel_modal_light", &s.panel_modal_light),
-        panel_modal_dark: upload("thk_ui_panel_modal_dark", &s.panel_modal_dark),
-        panel_slot_light: upload("thk_ui_panel_slot_light", &s.panel_slot_light),
-        panel_slot_dark: upload("thk_ui_panel_slot_dark", &s.panel_slot_dark),
-        badge_plate: upload("thk_ui_badge_plate", &s.badge_plate),
-        bar_progress_track: upload("thk_ui_bar_progress_track", &s.bar_progress_track),
-        bar_progress_fill: upload("thk_ui_bar_progress_fill", &s.bar_progress_fill),
-        divider_rpg: upload("thk_ui_divider_rpg", &s.divider_rpg),
-        bg_rpg_light: upload_repeat("thk_ui_bg_rpg_light", &s.bg_rpg_light),
-        bg_rpg_dark: upload_repeat("thk_ui_bg_rpg_dark", &s.bg_rpg_dark),
-        icons: UiAssetIcon::ALL
-            .iter()
-            .zip(s.icons.iter())
-            .map(|(&icon, img)| upload(icon.texture_name(), img))
-            .collect(),
+        btn_emerald: OnceLock::new(),
+        btn_sky: OnceLock::new(),
+        btn_amber: OnceLock::new(),
+        btn_ruby: OnceLock::new(),
+        btn_cerulean: OnceLock::new(),
+        btn_violet: OnceLock::new(),
+        panel_card_light: OnceLock::new(),
+        panel_card_dark: OnceLock::new(),
+        panel_card_active_light: OnceLock::new(),
+        panel_card_active_dark: OnceLock::new(),
+        panel_rail_light: OnceLock::new(),
+        panel_rail_dark: OnceLock::new(),
+        panel_modal_light: OnceLock::new(),
+        panel_modal_dark: OnceLock::new(),
+        panel_slot_light: OnceLock::new(),
+        panel_slot_dark: OnceLock::new(),
+        badge_plate: OnceLock::new(),
+        bar_progress_track: OnceLock::new(),
+        bar_progress_fill: OnceLock::new(),
+        divider_rpg: OnceLock::new(),
+        bg_rpg_light: OnceLock::new(),
+        bg_rpg_dark: OnceLock::new(),
+        icons,
+        ctx: ctx.clone(),
     });
 
     ctx.data_mut(|d| d.insert_temp(cache_id, loaded.clone()));

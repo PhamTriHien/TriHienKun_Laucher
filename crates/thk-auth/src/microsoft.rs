@@ -90,13 +90,22 @@ fn random_hex_state() -> String {
 }
 
 fn build_http_client() -> ThkResult<Client> {
-    thk_core::downloader::configure_reqwest_client_builder(
-        Client::builder()
-            .user_agent("TriHienKun-Laucher/1.0")
-            .timeout(Duration::from_secs(30)),
-    )
-    .build()
-    .map_err(ThkError::from)
+    static SHARED_AUTH_CLIENT: std::sync::OnceLock<Result<Client, String>> =
+        std::sync::OnceLock::new();
+    match SHARED_AUTH_CLIENT.get_or_init(|| {
+        thk_core::downloader::configure_reqwest_client_builder(
+            Client::builder()
+                .user_agent("TriHienKun-Laucher/1.0")
+                .timeout(Duration::from_secs(30))
+                .pool_max_idle_per_host(4)
+                .pool_idle_timeout(Duration::from_secs(20)),
+        )
+        .build()
+        .map_err(|e| e.to_string())
+    }) {
+        Ok(c) => Ok(c.clone()),
+        Err(msg) => Err(ThkError::Auth(format!("HTTP client init failed: {msg}"))),
+    }
 }
 
 fn open_auth_browser_url(url: &str) -> ThkResult<()> {

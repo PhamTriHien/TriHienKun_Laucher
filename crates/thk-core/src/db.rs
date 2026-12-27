@@ -24,13 +24,20 @@ impl Database {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA busy_timeout = 5000;
+             PRAGMA cache_size = -512;
+             PRAGMA wal_autocheckpoint = 200;",
         )?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
         };
         db.init_schema()?;
         Ok(db)
+    }
+
+    pub fn shrink_memory(&self) {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;");
     }
 
     pub fn open_in_memory() -> ThkResult<Self> {

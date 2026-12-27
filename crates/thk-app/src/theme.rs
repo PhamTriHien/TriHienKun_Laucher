@@ -86,7 +86,6 @@ pub fn install_unicode_fonts(ctx: &egui::Context) {
             "/system/fonts/Roboto-Medium.ttf",
             "/system/fonts/Roboto-Regular.ttf",
             "/system/fonts/RobotoStatic-Regular.ttf",
-            "/system/fonts/NotoSansCJK-Regular.ttc",
         ]
     } else {
         &[
@@ -112,6 +111,10 @@ pub fn install_unicode_fonts(ctx: &egui::Context) {
             if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
                 mono.push("thk_gaming_ui".to_owned());
             }
+            for list in fonts.families.values_mut() {
+                list.retain(|n| n != "Ubuntu-Light");
+            }
+            fonts.font_data.remove("Ubuntu-Light");
             installed_any = true;
             break;
         }
@@ -145,6 +148,10 @@ pub fn install_unicode_fonts(ctx: &egui::Context) {
             if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
                 mono.insert(0, "thk_gaming_mono".to_owned());
             }
+            for list in fonts.families.values_mut() {
+                list.retain(|n| n != "Hack");
+            }
+            fonts.font_data.remove("Hack");
             installed_any = true;
             break;
         }

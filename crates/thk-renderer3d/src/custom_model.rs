@@ -319,6 +319,14 @@ fn pick_primary_geo_entry(entries: &[String]) -> Option<String> {
         .cloned()
 }
 
+fn decode_capped_model_png(bytes: &[u8]) -> Option<RgbaImage> {
+    let mut img = image::load_from_memory(bytes).ok()?;
+    if img.width() > 1024 || img.height() > 1024 {
+        img = img.resize(1024, 1024, image::imageops::FilterType::Triangle);
+    }
+    Some(img.into_rgba8())
+}
+
 fn load_zip_pngs<R: Read + std::io::Seek>(
     archive: &mut zip::ZipArchive<R>,
     png_entries: &[String],
@@ -336,15 +344,19 @@ fn load_zip_pngs<R: Read + std::io::Seek>(
         {
             continue;
         }
-        if let Ok(img) = image::load_from_memory(&bytes) {
-            let rgba = img.to_rgba8();
+        if let Some(rgba) = decode_capped_model_png(&bytes) {
+            let lower = name.to_ascii_lowercase();
             let base = Path::new(name)
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or(name)
                 .to_ascii_lowercase();
-            map.insert(name.to_ascii_lowercase(), rgba.clone());
-            map.entry(base).or_insert(rgba);
+            if base == lower {
+                map.insert(lower, rgba);
+            } else {
+                map.insert(lower, rgba.clone());
+                map.entry(base).or_insert(rgba);
+            }
         }
     }
     map
@@ -368,9 +380,17 @@ fn load_sibling_pngs(path: &Path) -> HashMap<String, RgbaImage> {
         if !is_png {
             continue;
         }
-        if let Ok(img) = image::open(&p) {
-            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                map.insert(fname.to_ascii_lowercase(), img.to_rgba8());
+        let Ok(meta) = fs::metadata(&p) else {
+            continue;
+        };
+        if meta.len() > 16 * 1024 * 1024 {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&p) {
+            if let Some(rgba) = decode_capped_model_png(&bytes) {
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    map.insert(fname.to_ascii_lowercase(), rgba);
+                }
             }
         }
     }

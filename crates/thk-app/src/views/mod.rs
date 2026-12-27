@@ -166,7 +166,6 @@ pub fn render_root_ui(
     }
     let status_bar_visible = render_bottom_status_bar(app, ui, insets, compact_portrait);
 
-    let bg_tex_id = app.custom_bg_tex.as_ref().map(|(_, tex)| tex.id());
     let dark_mode = app.settings.theme == thk_core::models::ThemeMode::Dark;
     let margin = if compact_portrait {
         Margin {
@@ -193,26 +192,6 @@ pub fn render_root_ui(
     } else {
         BG_SKY_LIGHT
     };
-    let central_frame = if bg_tex_id.is_some() {
-        let scrim = if dark_mode {
-            Color32::from_rgba_unmultiplied(20, 29, 44, 212)
-        } else {
-            Color32::from_rgba_unmultiplied(235, 243, 252, 218)
-        };
-        Frame::central_panel(ui.style())
-            .fill(scrim)
-            .inner_margin(margin)
-    } else {
-        Frame::central_panel(ui.style())
-            .fill(base_bg)
-            .inner_margin(margin)
-    };
-
-    let avail = ui.available_rect_before_wrap();
-    if let Some(tex_id) = bg_tex_id {
-        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-        ui.painter().image(tex_id, avail, uv, Color32::WHITE);
-    }
 
     let sec_key = match app.section {
         ActiveSection::Home => 1,
@@ -222,10 +201,42 @@ pub fn render_root_ui(
     };
 
     egui::CentralPanel::default()
-        .frame(central_frame)
+        .frame(Frame::NONE.fill(base_bg).inner_margin(margin))
         .show(ui, |ui| {
             let panel_rect = ui.max_rect();
-            paint_gaming_3d_backdrop(ui, panel_rect, dark_mode, bg_tex_id.is_some());
+            let full_bg_rect = Rect::from_min_max(
+                pos2(
+                    panel_rect.left() - f32::from(margin.left),
+                    panel_rect.top() - f32::from(margin.top),
+                ),
+                pos2(
+                    panel_rect.right() + f32::from(margin.right),
+                    panel_rect.bottom() + f32::from(margin.bottom),
+                ),
+            );
+            let has_scenic_bg = if let Some((_, ref tex)) = app.custom_bg_tex {
+                app.rpg_backdrop.clear();
+                crate::backdrop::paint_cover_backdrop(ui.painter(), full_bg_rect, tex, 1.0);
+                true
+            } else if !app.settings.low_ram_mode {
+                app.rpg_backdrop
+                    .paint(ui.ctx(), ui.painter(), full_bg_rect, dark_mode)
+            } else {
+                app.rpg_backdrop.clear();
+                false
+            };
+
+            if has_scenic_bg {
+                let scrim = if dark_mode {
+                    Color32::from_rgba_unmultiplied(14, 16, 24, 96)
+                } else {
+                    Color32::from_rgba_unmultiplied(246, 238, 222, 92)
+                };
+                ui.painter()
+                    .rect_filled(full_bg_rect, CornerRadius::ZERO, scrim);
+            }
+
+            paint_gaming_3d_backdrop(ui, full_bg_rect, dark_mode, has_scenic_bg);
 
             let (_, y_offset) = section_enter_offset(ui.ctx(), sec_key);
             if y_offset > 0.2 {

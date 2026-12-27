@@ -653,13 +653,16 @@ impl SkinPreviewViewport {
             || (self.target_pitch - self.pitch).abs() > 0.001
             || (self.target_distance - self.distance).abs() > 0.01;
 
-        let continuous = !self.low_power && (self.animate_walk || self.auto_rotate);
-        if continuous || camera_settling {
+        let focused = ui.ctx().input(|i| i.focused);
+        let continuous = focused && !self.low_power && (self.animate_walk || self.auto_rotate);
+        if camera_settling || response.dragged() {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
+        } else if continuous {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
         }
 
         let ppp = ui.ctx().pixels_per_point().max(1.0);
-        let max_px = if self.low_power { 384 } else { 1024 };
+        let max_px = if self.low_power { 384 } else { 640 };
         let px_w = ((rect.width() * ppp) as u32).clamp(128, max_px);
         let px_h = ((rect.height() * ppp) as u32).clamp(128, max_px);
 

@@ -4,9 +4,18 @@ use thk_core::models::SkinVariant;
 use thk_core::{ThkError, ThkResult};
 
 pub fn load_and_normalize_skin_png(bytes: &[u8]) -> ThkResult<RgbaImage> {
-    let dyn_img = image::load_from_memory(bytes)
+    let mut dyn_img = image::load_from_memory(bytes)
         .map_err(|e| ThkError::InvalidInput(format!("Invalid skin PNG image: {e}")))?;
-    let rgba = dyn_img.to_rgba8();
+    if dyn_img.width() > 1024 || dyn_img.height() > 1024 {
+        let target_w = 1024;
+        let target_h = if dyn_img.height() * 2 == dyn_img.width() {
+            512
+        } else {
+            1024
+        };
+        dyn_img = dyn_img.resize_exact(target_w, target_h, image::imageops::FilterType::Nearest);
+    }
+    let rgba = dyn_img.into_rgba8();
     normalize_skin_rgba(rgba)
 }
 

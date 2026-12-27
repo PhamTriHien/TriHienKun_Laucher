@@ -2172,6 +2172,8 @@ fn render_tab_files(
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if secondary_button(ui, app.i18n.tr("Đóng", "Close")).clicked() {
                                 app.home.editing_file_rel = None;
+                                app.home.editing_file_text.clear();
+                                app.home.editing_file_text.shrink_to_fit();
                             }
                             if primary_icon_button(
                                 ui,
@@ -2195,6 +2197,8 @@ fn render_tab_files(
                         }
                         if secondary_button(ui, app.i18n.tr("Đóng", "Close")).clicked() {
                             app.home.editing_file_rel = None;
+                            app.home.editing_file_text.clear();
+                            app.home.editing_file_text.shrink_to_fit();
                         }
                     }
                 });
@@ -2462,19 +2466,7 @@ fn render_tab_logs(
         .selected_account()
         .map(|a| InstanceKey::new(profile.id.clone(), a.id.clone()));
 
-    let lines: Vec<String> = selected_key
-        .as_ref()
-        .and_then(|k| app.home.instance_logs.get(k))
-        .cloned()
-        .or_else(|| {
-            app.home
-                .instance_logs
-                .iter()
-                .find(|(k, _)| k.profile_id == profile.id)
-                .map(|(_, v)| v.clone())
-        })
-        .unwrap_or_default();
-
+    let mut ask_copy_all = false;
     let filter_w = (ui.available_width() * 0.42).clamp(140.0, 240.0);
     ui.horizontal_wrapped(|ui| {
         ui.add(
@@ -2493,16 +2485,7 @@ fn render_tab_logs(
         )
         .clicked()
         {
-            let joined = lines.join("\n");
-            crate::dialogs::sync_clipboard_text(ui.ctx(), &joined);
-            let msg = app
-                .i18n
-                .tr(
-                    "Đã sao chép nhật ký vào Clipboard.",
-                    "Copied logs to clipboard.",
-                )
-                .to_string();
-            app.push_toast(ToastKind::Info, msg);
+            ask_copy_all = true;
         }
 
         #[cfg(not(target_os = "android"))]
@@ -2519,10 +2502,48 @@ fn render_tab_logs(
         }
     });
 
+    if ask_copy_all {
+        let joined = selected_key
+            .as_ref()
+            .and_then(|k| app.home.instance_logs.get(k))
+            .or_else(|| {
+                app.home
+                    .instance_logs
+                    .iter()
+                    .find(|(k, _)| k.profile_id == profile.id)
+                    .map(|(_, v)| v)
+            })
+            .map(|v| v.join("\n"))
+            .unwrap_or_default();
+        crate::dialogs::sync_clipboard_text(ui.ctx(), &joined);
+        let msg = app
+            .i18n
+            .tr(
+                "Đã sao chép nhật ký vào Clipboard.",
+                "Copied logs to clipboard.",
+            )
+            .to_string();
+        app.push_toast(ToastKind::Info, msg);
+    }
+
+    let lines_slice: &[String] = selected_key
+        .as_ref()
+        .and_then(|k| app.home.instance_logs.get(k))
+        .or_else(|| {
+            app.home
+                .instance_logs
+                .iter()
+                .find(|(k, _)| k.profile_id == profile.id)
+                .map(|(_, v)| v)
+        })
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
     ui.add_space(6.0);
     let filter_low = app.home.log_filter.trim().to_ascii_lowercase();
-    let filtered: Vec<&String> = lines
+    let filtered: Vec<&str> = lines_slice
         .iter()
+        .map(String::as_str)
         .filter(|l| filter_low.is_empty() || l.to_ascii_lowercase().contains(&filter_low))
         .collect();
 

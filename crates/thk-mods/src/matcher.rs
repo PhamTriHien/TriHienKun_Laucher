@@ -177,6 +177,71 @@ pub fn delete_local_content(
     Ok(())
 }
 
+pub fn compute_curseforge_fingerprint_file(path: &Path) -> std::io::Result<u32> {
+    use std::io::Read;
+    const M: u32 = 0x5bd1_e995;
+    const R: u32 = 24;
+
+    let mut buf = [0u8; 64 * 1024];
+    let mut filtered_len: u32 = 0;
+    {
+        let mut f = fs::File::open(path)?;
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                if !matches!(b, 9 | 10 | 13 | 32) {
+                    filtered_len = filtered_len.wrapping_add(1);
+                }
+            }
+        }
+    }
+
+    let mut h: u32 = 1 ^ filtered_len;
+    let mut chunk = [0u8; 4];
+    let mut chunk_len = 0usize;
+    let mut f = fs::File::open(path)?;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            if matches!(b, 9 | 10 | 13 | 32) {
+                continue;
+            }
+            chunk[chunk_len] = b;
+            chunk_len += 1;
+            if chunk_len == 4 {
+                let mut k = u32::from_le_bytes(chunk);
+                k = k.wrapping_mul(M);
+                k ^= k >> R;
+                k = k.wrapping_mul(M);
+                h = h.wrapping_mul(M) ^ k;
+                chunk_len = 0;
+            }
+        }
+    }
+
+    if chunk_len == 3 {
+        h ^= (chunk[2] as u32) << 16;
+    }
+    if chunk_len >= 2 {
+        h ^= (chunk[1] as u32) << 8;
+    }
+    if chunk_len >= 1 {
+        h ^= chunk[0] as u32;
+        h = h.wrapping_mul(M);
+    }
+
+    h ^= h >> 13;
+    h = h.wrapping_mul(M);
+    h ^= h >> 15;
+    Ok(h)
+}
+
 pub fn compute_curseforge_fingerprint(bytes: &[u8]) -> u32 {
     const M: u32 = 0x5bd1_e995;
     const R: u32 = 24;
@@ -384,8 +449,7 @@ pub async fn enrich_unmatched_via_curseforge_fingerprint(
                 {
                     continue;
                 }
-                if let Ok(bytes) = fs::read(&path) {
-                    let fp = compute_curseforge_fingerprint(&bytes);
+                if let Ok(fp) = compute_curseforge_fingerprint_file(&path) {
                     let sha1 = sha1_file(&path).unwrap_or_default();
                     map.insert(fp, (base_name, enabled, sha1));
                 }

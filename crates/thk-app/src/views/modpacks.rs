@@ -189,6 +189,8 @@ fn render_top_command_bar(app: &mut LauncherAppState, ui: &mut egui::Ui) {
         app.modpacks.selected = None;
         app.modpacks.selected_preview = None;
         app.modpacks.detail_loading = false;
+        app.modpacks.md_cache = Default::default();
+        ui.ctx().forget_all_images();
         app.search_modpacks();
     }
 
@@ -1394,6 +1396,8 @@ fn render_project_detail_view(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                     app.modpacks.selected = None;
                     app.modpacks.selected_preview = None;
                     app.modpacks.lightbox_idx = None;
+                    app.modpacks.md_cache = Default::default();
+                    ui.ctx().forget_all_images();
                     return;
                 }
 

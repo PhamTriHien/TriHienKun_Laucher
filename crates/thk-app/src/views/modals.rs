@@ -2467,7 +2467,12 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                     .and_then(|p| p.file_name())
                                     .map(|f| f.to_string_lossy().to_string())
                                     .unwrap_or_else(|| {
-                                        app.i18n.tr("Mặc định", "Default").to_string()
+                                        let count = crate::backdrop::RpgBackdropSlideshow::active_slide_count();
+                                        app.i18n.tr(
+                                            &format!("RPG 4K tự đổi ({count} cảnh)"),
+                                            &format!("Auto RPG 4K ({count} scenes)"),
+                                        )
+                                        .to_string()
                                     });
                                 badge(ui, &bg_status, ACCENT_BLUE);
                                 if secondary_icon_button(

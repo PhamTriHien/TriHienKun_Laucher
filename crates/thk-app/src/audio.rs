@@ -6,14 +6,14 @@ use std::fs::File;
 use std::io::BufReader;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
-const SAMPLE_RATE_HZ: u32 = 44_100;
+const SAMPLE_RATE_HZ: u32 = 22_050;
 const SAMPLE_RATE: f32 = SAMPLE_RATE_HZ as f32;
 const BGM_BEAT_SEC: f32 = 0.90;
 const BGM_TOTAL_BEATS: usize = 64;
-const BGM_TOTAL_FRAMES: usize = 2_540_160;
+pub(crate) const BGM_TOTAL_FRAMES: usize = 1_270_080;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoundEffect {
@@ -35,27 +35,49 @@ enum AudioCommand {
 
 #[derive(Clone)]
 pub struct AudioEngine {
-    tx: mpsc::Sender<AudioCommand>,
+    tx: Arc<Mutex<Option<mpsc::Sender<AudioCommand>>>>,
 }
 
 impl AudioEngine {
     pub fn start() -> Self {
-        let (tx, rx) = mpsc::channel::<AudioCommand>();
-        thread::Builder::new()
-            .name("thk-audio-worker".into())
-            .spawn(move || audio_worker_loop(rx))
-            .ok();
-        Self { tx }
+        Self {
+            tx: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn ensure_tx(&self) -> mpsc::Sender<AudioCommand> {
+        let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get_or_insert_with(|| {
+                let (tx, rx) = mpsc::channel::<AudioCommand>();
+                thread::Builder::new()
+                    .name("thk-audio-worker".into())
+                    .spawn(move || audio_worker_loop(rx))
+                    .ok();
+                tx
+            })
+            .clone()
     }
 
     pub fn play_sfx(&self, enabled: bool, effect: SoundEffect) {
         if enabled {
-            let _ = self.tx.send(AudioCommand::PlaySfx(effect));
+            let _ = self.ensure_tx().send(AudioCommand::PlaySfx(effect));
         }
     }
 
     pub fn sync_music(&self, enabled: bool, volume: f32, custom_file: Option<PathBuf>) {
-        let _ = self.tx.send(AudioCommand::ConfigureMusic {
+        if !enabled {
+            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref tx) = *guard {
+                let _ = tx.send(AudioCommand::ConfigureMusic {
+                    enabled: false,
+                    volume: volume.clamp(0.0, 1.0),
+                    custom_file,
+                });
+            }
+            return;
+        }
+        let _ = self.ensure_tx().send(AudioCommand::ConfigureMusic {
             enabled,
             volume: volume.clamp(0.0, 1.0),
             custom_file,
@@ -63,7 +85,10 @@ impl AudioEngine {
     }
 
     pub fn shutdown(&self) {
-        let _ = self.tx.send(AudioCommand::Shutdown);
+        let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = guard.take() {
+            let _ = tx.send(AudioCommand::Shutdown);
+        }
     }
 }
 
@@ -436,8 +461,9 @@ pub(crate) fn synthesize_ambient_loop() -> Vec<f32> {
         render_celesta_note(&mut dry, beat, midi, vel, pan);
     }
 
-    // 5. Circular ping-pong tape delay + stereo concert hall reverb + soft mastering
-    apply_circular_echo_and_hall_reverb(&dry)
+    // 5. In-place circular ping-pong tape delay + stereo concert hall reverb + soft mastering
+    apply_circular_echo_and_hall_reverb_in_place(&mut dry);
+    dry
 }
 
 fn render_felt_piano_note(
@@ -760,9 +786,8 @@ impl AllPass {
     }
 }
 
-fn apply_circular_echo_and_hall_reverb(dry: &[f32]) -> Vec<f32> {
-    let total_frames = dry.len() / 2;
-    let mut out = vec![0.0_f32; dry.len()];
+fn apply_circular_echo_and_hall_reverb_in_place(buf: &mut [f32]) {
+    let total_frames = buf.len() / 2;
 
     let echo_l_len = (0.675 * SAMPLE_RATE) as usize;
     let echo_r_len = (0.900 * SAMPLE_RATE) as usize;
@@ -779,19 +804,19 @@ fn apply_circular_echo_and_hall_reverb(dry: &[f32]) -> Vec<f32> {
     let mut pre_pos = 0usize;
 
     let mut combs_l = [
-        DampedComb::new(1559, 0.80, 0.36),
-        DampedComb::new(1789, 0.80, 0.36),
-        DampedComb::new(2063, 0.80, 0.36),
-        DampedComb::new(2381, 0.80, 0.36),
+        DampedComb::new(787, 0.80, 0.36),
+        DampedComb::new(887, 0.80, 0.36),
+        DampedComb::new(1031, 0.80, 0.36),
+        DampedComb::new(1193, 0.80, 0.36),
     ];
     let mut combs_r = [
-        DampedComb::new(1583, 0.80, 0.36),
-        DampedComb::new(1811, 0.80, 0.36),
-        DampedComb::new(2089, 0.80, 0.36),
-        DampedComb::new(2411, 0.80, 0.36),
+        DampedComb::new(797, 0.80, 0.36),
+        DampedComb::new(907, 0.80, 0.36),
+        DampedComb::new(1049, 0.80, 0.36),
+        DampedComb::new(1201, 0.80, 0.36),
     ];
-    let mut ap_l = [AllPass::new(227, 0.5), AllPass::new(557, 0.5)];
-    let mut ap_r = [AllPass::new(241, 0.5), AllPass::new(577, 0.5)];
+    let mut ap_l = [AllPass::new(113, 0.5), AllPass::new(277, 0.5)];
+    let mut ap_r = [AllPass::new(127, 0.5), AllPass::new(283, 0.5)];
 
     let warmup_frames = (5.0 * SAMPLE_RATE) as usize;
     let total_passes = warmup_frames + total_frames;
@@ -800,8 +825,8 @@ fn apply_circular_echo_and_hall_reverb(dry: &[f32]) -> Vec<f32> {
     for step in 0..total_passes {
         let frame = (start_offset + step) % total_frames;
         let idx = frame * 2;
-        let in_l = dry[idx];
-        let in_r = dry[idx + 1];
+        let in_l = buf[idx];
+        let in_r = buf[idx + 1];
 
         let dl = echo_l[echo_pos_l];
         let dr = echo_r[echo_pos_r];
@@ -837,17 +862,16 @@ fn apply_circular_echo_and_hall_reverb(dry: &[f32]) -> Vec<f32> {
         }
 
         if step >= warmup_frames {
-            let out_frame = step - warmup_frames;
-            let out_idx = out_frame * 2;
-            out[out_idx] = post_echo_l * 0.78 + wet_l * 0.22 + wet_r * 0.04;
-            out[out_idx + 1] = post_echo_r * 0.78 + wet_r * 0.22 + wet_l * 0.04;
+            // Once warmup finishes, `frame == step - warmup_frames`, so `buf[idx..idx+2]` is never read again.
+            buf[idx] = post_echo_l * 0.78 + wet_l * 0.22 + wet_r * 0.04;
+            buf[idx + 1] = post_echo_r * 0.78 + wet_r * 0.22 + wet_l * 0.04;
         }
     }
 
     // Remove DC offset and normalize peak cleanly to 0.72 (-2.85 dBFS)
     let mut sum_l = 0.0_f64;
     let mut sum_r = 0.0_f64;
-    for &[l, r] in out.as_chunks::<2>().0 {
+    for &[l, r] in buf.as_chunks::<2>().0 {
         sum_l += l as f64;
         sum_r += r as f64;
     }
@@ -855,16 +879,14 @@ fn apply_circular_echo_and_hall_reverb(dry: &[f32]) -> Vec<f32> {
     let dc_r = (sum_r / total_frames.max(1) as f64) as f32;
 
     let mut peak = 1e-6_f32;
-    for [l, r] in out.as_chunks_mut::<2>().0 {
+    for [l, r] in buf.as_chunks_mut::<2>().0 {
         *l -= dc_l;
         *r -= dc_r;
         peak = peak.max(l.abs()).max(r.abs());
     }
 
     let gain = (0.72 / peak).min(2.5);
-    for s in &mut out {
+    for s in buf.iter_mut() {
         *s = (*s * gain).clamp(-0.98, 0.98);
     }
-
-    out
 }

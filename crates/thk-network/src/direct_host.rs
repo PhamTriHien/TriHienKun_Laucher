@@ -355,14 +355,25 @@ pub fn detect_local_network_snapshot_with_bridge(
     }
 }
 
+fn shared_probe_http_client() -> Option<reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            configure_reqwest_client_builder(
+                reqwest::Client::builder()
+                    .user_agent(USER_AGENT)
+                    .timeout(Duration::from_millis(2200))
+                    .pool_max_idle_per_host(2)
+                    .pool_idle_timeout(Duration::from_secs(15)),
+            )
+            .build()
+            .ok()
+        })
+        .clone()
+}
+
 pub async fn fetch_public_ipv4_address() -> Option<Ipv4Addr> {
-    let client = configure_reqwest_client_builder(
-        reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_millis(2200)),
-    )
-    .build()
-    .ok()?;
+    let client = shared_probe_http_client()?;
 
     for endpoint in [
         "https://api4.ipify.org",
@@ -693,12 +704,7 @@ async fn discover_and_map_upnp_port(
         );
     }
 
-    let Ok(http) = configure_reqwest_client_builder(
-        reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_millis(2000)),
-    )
-    .build() else {
+    let Some(http) = shared_probe_http_client() else {
         return (
             UpnpPortStatus::Unavailable("HTTP client init failed".to_string()),
             None,
@@ -808,12 +814,7 @@ async fn discover_and_map_upnp_port(
 }
 
 async fn release_upnp_lease(lease: ActiveUpnpLease) {
-    let Ok(http) = configure_reqwest_client_builder(
-        reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_millis(1500)),
-    )
-    .build() else {
+    let Some(http) = shared_probe_http_client() else {
         return;
     };
     let body = format!(

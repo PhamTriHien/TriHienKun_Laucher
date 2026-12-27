@@ -978,13 +978,6 @@ fn render_tab_console(
     viewport_h: f32,
     inline_command_bar: bool,
 ) {
-    let lines = app
-        .servers
-        .server_logs
-        .get(&srv.id)
-        .cloned()
-        .unwrap_or_default();
-
     #[cfg(not(target_os = "android"))]
     if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
         ui.horizontal_wrapped(|ui| {
@@ -1008,6 +1001,19 @@ fn render_tab_console(
     } else {
         TEXT_INK_LIGHT
     };
+    let empty_msg = app
+        .i18n
+        .tr(
+            "Máy chủ chưa có nhật ký hoạt động.",
+            "No server console output yet.",
+        )
+        .to_string();
+    let lines: &[String] = app
+        .servers
+        .server_logs
+        .get(&srv.id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
     rpg_slot_well(ui, Margin::same(12), |ui| {
         ui.set_width(ui.available_width());
@@ -1029,14 +1035,7 @@ fn render_tab_console(
             .show_rows(ui, row_h, lines.len().max(1), |ui, range| {
                 ui.set_max_width(console_scroll_w);
                 if lines.is_empty() {
-                    ui.label(
-                        RichText::new(app.i18n.tr(
-                            "Máy chủ chưa có nhật ký hoạt động.",
-                            "No server console output yet.",
-                        ))
-                        .monospace()
-                        .weak(),
-                    );
+                    ui.label(RichText::new(&empty_msg).monospace().weak());
                     return;
                 }
                 for idx in range {
@@ -1220,6 +1219,8 @@ fn render_tab_files(
                     }
                     if secondary_button(ui, app.i18n.tr("Đóng trình sửa", "Close")).clicked() {
                         app.servers.editing_file_rel = None;
+                        app.servers.editing_file_text.clear();
+                        app.servers.editing_file_text.shrink_to_fit();
                     }
                 });
                 ui.add_space(6.0);

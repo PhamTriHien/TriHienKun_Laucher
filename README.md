@@ -74,11 +74,11 @@ Tải gói phát hành mới nhất được biên dịch tự động trên CI 
 
 ## Toàn cảnh giao diện
 
-Toàn bộ ảnh giao diện dưới đây được kết xuất trực tiếp từ bộ dựng đồ họa `wgpu` của **TriHienKun Laucher `v1.0.19`** với bộ tài sản **RPG thủ công 9-slice** (cùng ảnh chạy Forge thực tế trên thiết bị Android).
+Toàn bộ ảnh giao diện dưới đây được kết xuất trực tiếp từ bộ dựng đồ họa `wgpu` của **TriHienKun Laucher `v1.0.20`** với bộ tài sản **RPG thủ công 9-slice** kết hợp 8 cảnh nền thế giới Minecraft RPG 4K tự luân phiên mượt (cùng ảnh chạy Forge thực tế trên thiết bị Android).
 
 ### 1. Trang chủ, Quản trị Profile & Chế độ tối
 
-Quản lý nhiều Profile song song với 9 thẻ công cụ độc lập, đề xuất tự động bộ mod tối ưu FPS, trình duyệt tệp an toàn (`SafePath`), biểu đồ giờ chơi Voxel 3D và chuyển đổi tức thì sang giao diện tối **Cobalt Dusk**.
+Quản lý nhiều Profile song song với 9 thẻ công cụ độc lập, đề xuất tự động bộ mod tối ưu FPS, trình duyệt tệp an toàn (`SafePath`), biểu đồ giờ chơi Voxel 3D và chuyển đổi tức thì sang giao diện tối **Obsidian Citadel**.
 
 <table>
   <tr>
@@ -268,7 +268,7 @@ Giao diện tự động thích ứng bố cục màn hình dọc (Thanh công c
 
 ## Kiến trúc & Cấu trúc mã nguồn
 
-Dự án được tổ chức theo mô hình **Cargo Workspace 10 crates** (**`103` tệp Rust**, **`0` tệp C/C++**, **`101` tài sản giao diện RPG & 3D nhúng trực tiếp** gồm 79 biểu tượng, 6 nút bấm kim loại/đá mờ và 16 khung panel/slot/thanh tiến trình/nền 9-slice, cùng **`15` tệp vỏ `.java` mỏng** trên Android):
+Dự án được tổ chức theo mô hình **Cargo Workspace 10 crates** (**`104` tệp Rust**, **`0` tệp C/C++**, **`109` tài sản giao diện RPG & 4K nhúng trực tiếp** gồm 79 biểu tượng, 6 nút bấm kim loại/đá mờ, 16 khung panel/slot/thanh tiến trình 9-slice và 8 cảnh thế giới Minecraft RPG 4K tự luân phiên, cùng **`15` tệp vỏ `.java` mỏng** trên Android):
 
 - **An toàn bộ nhớ nghiêm ngặt**: Toàn bộ **9 crates cốt lõi** áp dụng `#![deny(unsafe_code)]`; mọi tương tác FFI/JNI cấp thấp trên Android (`mallopt`, `dlopen`/`dlsym`, `JNI_CreateJavaVM`, cầu nối `:game` và overlay) đều được cô lập vào `crates/thk-android-ffi` kèm bọc `std::panic::catch_unwind`.
 - **Đồ họa GPU & Runtime bất đồng bộ gốc**: Giao diện dựng trên `eframe 0.37` / `egui 0.37` / `wgpu 30` (DX12, Vulkan, Metal, OpenGL ES 3), toàn bộ mạng HTTP/2, QUIC P2P (`iroh`), FTP, SQLite `WAL` và quản lý tiến trình chạy bất đồng bộ trên `tokio` không chặn khung hình UI.
@@ -297,7 +297,7 @@ flowchart TD
 trihienkun-laucher/
 ├── Cargo.toml                  # Cấu hình Cargo Workspace (10 crates, Rust 2021)
 ├── android/                    # Vỏ Android Activity/Service mỏng (.java) & tài nguyên đóng gói APK
-├── assets/                     # 101 tài sản giao diện RPG 9-slice & biểu tượng 3D, ngôn ngữ vi/en
+├── assets/                     # 109 tài sản giao diện RPG 9-slice, 8 cảnh Minecraft RPG 4K & biểu tượng 3D, ngôn ngữ vi/en
 ├── scripts/                    # Kịch bản đóng gói APK arm64-v8a căn chỉnh 16 KB
 ├── crates/
 │   ├── thk-core/               # Mô hình miền, SafePath, SQLite WAL, DownloadManager, nén/giải nén, i18n

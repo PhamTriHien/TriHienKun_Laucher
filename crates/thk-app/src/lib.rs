@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 mod audio;
+mod backdrop;
 mod dialogs;
 mod fx3d;
 mod pack_install;
@@ -26,10 +27,81 @@ const LAUNCHER_PREV_LOG_FILE_NAME: &str = "launcher.prev.log";
 const MAX_LAUNCHER_LOG_BYTES: u64 = 4 * 1024 * 1024;
 static PANIC_HOOK_ONCE: Once = Once::new();
 
+#[cfg(target_os = "windows")]
+fn select_windows_wgpu_backends(rt_handle: &tokio::runtime::Handle) -> egui_wgpu::wgpu::Backends {
+    if let Some(env_backends) = egui_wgpu::wgpu::Backends::from_env() {
+        return env_backends;
+    }
+    let mut desc = egui_wgpu::wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = egui_wgpu::wgpu::Backends::VULKAN;
+    let probe = egui_wgpu::wgpu::Instance::new(desc);
+    let has_vulkan_gpu = rt_handle
+        .block_on(
+            probe.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions {
+                power_preference: egui_wgpu::wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                ..Default::default()
+            }),
+        )
+        .is_ok();
+    if has_vulkan_gpu {
+        egui_wgpu::wgpu::Backends::VULKAN
+    } else {
+        egui_wgpu::wgpu::Backends::DX12 | egui_wgpu::wgpu::Backends::GL
+    }
+}
+
+fn build_low_memory_wgpu_configuration(
+    android_gl_only: bool,
+    rt_handle: &tokio::runtime::Handle,
+) -> egui_wgpu::WgpuConfiguration {
+    let _ = rt_handle;
+    let mut create_new = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    if android_gl_only {
+        create_new.instance_descriptor.backends = egui_wgpu::wgpu::Backends::GL;
+    } else {
+        #[cfg(target_os = "windows")]
+        {
+            create_new.instance_descriptor.backends = select_windows_wgpu_backends(rt_handle);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            create_new.instance_descriptor.backends =
+                egui_wgpu::wgpu::Backends::from_env().unwrap_or(egui_wgpu::wgpu::Backends::METAL);
+        }
+    }
+    create_new.power_preference = egui_wgpu::wgpu::PowerPreference::from_env()
+        .unwrap_or(egui_wgpu::wgpu::PowerPreference::LowPower);
+    create_new.device_descriptor = Arc::new(|adapter| {
+        let base_limits = if adapter.get_info().backend == egui_wgpu::wgpu::Backend::Gl {
+            egui_wgpu::wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            egui_wgpu::wgpu::Limits::default()
+        };
+        let max_dim = adapter.limits().max_texture_dimension_2d.clamp(2048, 8192);
+        egui_wgpu::wgpu::DeviceDescriptor {
+            label: Some("thk egui wgpu device"),
+            required_limits: egui_wgpu::wgpu::Limits {
+                max_texture_dimension_2d: max_dim,
+                ..base_limits
+            },
+            memory_hints: egui_wgpu::wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        }
+    });
+    egui_wgpu::WgpuConfiguration {
+        wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(create_new),
+        surface: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+        ..Default::default()
+    }
+}
+
 struct TriHienKunApp {
     state: LauncherAppState,
     tray: Option<TrayController>,
     shutdown_completed: bool,
+    was_minimized: bool,
 }
 
 impl TriHienKunApp {
@@ -39,6 +111,7 @@ impl TriHienKunApp {
         paths: AppPaths,
         db: Arc<Database>,
     ) -> thk_core::ThkResult<Self> {
+        cc.egui_ctx.options_mut(|o| o.reduce_texture_memory = true);
         egui_extras::install_image_loaders(&cc.egui_ctx);
         theme::install_unicode_fonts(&cc.egui_ctx);
 
@@ -62,6 +135,7 @@ impl TriHienKunApp {
             state,
             tray,
             shutdown_completed: false,
+            was_minimized: false,
         })
     }
 
@@ -94,6 +168,15 @@ impl eframe::App for TriHienKunApp {
         if self.state.pending_memory_trim {
             self.state.pending_memory_trim = false;
             self.state.trim_launcher_memory(frame.wgpu_render_state());
+        }
+
+        let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
+        if minimized && !self.was_minimized {
+            self.was_minimized = true;
+            self.state.trim_launcher_memory(frame.wgpu_render_state());
+        } else if !minimized && self.was_minimized {
+            self.was_minimized = false;
+            self.state.sync_custom_background_texture();
         }
 
         if let Some(ref mut tray) = self.tray {
@@ -144,6 +227,11 @@ impl eframe::App for TriHienKunApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.was_minimized {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(500));
+            return;
+        }
         views::render_root_ui(&mut self.state, ui, frame.wgpu_render_state());
         #[cfg(not(target_os = "android"))]
         views::render_detached_viewports(&mut self.state, ui.ctx(), frame.wgpu_render_state());
@@ -276,7 +364,13 @@ pub fn run_desktop_app() -> Result<(), Box<dyn std::error::Error>> {
         "Starting TriHienKun Laucher"
     );
 
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(12)
+        .thread_keep_alive(std::time::Duration::from_secs(15))
         .enable_all()
         .thread_name("thk-tokio-worker")
         .build()?;
@@ -299,6 +393,7 @@ pub fn run_desktop_app() -> Result<(), Box<dyn std::error::Error>> {
     let native_options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: build_low_memory_wgpu_configuration(false, &rt_handle),
         ..Default::default()
     };
 
@@ -355,7 +450,13 @@ fn run_android_app(
         "Starting TriHienKun Laucher on Android"
     );
 
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(12)
+        .thread_keep_alive(std::time::Duration::from_secs(15))
         .enable_all()
         .thread_name("thk-tokio-worker")
         .build()?;
@@ -382,12 +483,7 @@ fn run_android_app(
         .with_app_id(thk_core::APP_ID)
         .with_transparent(true);
 
-    let mut create_new = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
-    create_new.instance_descriptor.backends = egui_wgpu::wgpu::Backends::GL;
-    let wgpu_options = egui_wgpu::WgpuConfiguration {
-        wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(create_new),
-        ..Default::default()
-    };
+    let wgpu_options = build_low_memory_wgpu_configuration(true, &rt_handle);
 
     let native_options = eframe::NativeOptions {
         viewport,
@@ -425,7 +521,9 @@ mod state_tests;
 
 #[cfg(test)]
 mod tests {
-    use crate::audio::{synthesize_ambient_loop, synthesize_sfx_samples, SoundEffect};
+    use crate::audio::{
+        synthesize_ambient_loop, synthesize_sfx_samples, SoundEffect, BGM_TOTAL_FRAMES,
+    };
     use crate::fx3d::{build_icon_3d_scene, Icon3dKind, Poly3dBuffer};
     use crate::theme::{build_window_icon_data, generate_brand_icon_image};
     use crate::updater::{extract_sha256_for_asset, is_newer_semver};
@@ -553,7 +651,7 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 *trihienkun-lau
         }
 
         let bgm = synthesize_ambient_loop();
-        assert_eq!(bgm.len(), 2_540_160 * 2);
+        assert_eq!(bgm.len(), BGM_TOTAL_FRAMES * 2);
         let mut peak = 0.0_f32;
         let mut stereo_diff = 0.0_f32;
         for &[l, r] in bgm.as_chunks::<2>().0 {

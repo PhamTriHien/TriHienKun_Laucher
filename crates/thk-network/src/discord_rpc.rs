@@ -1,5 +1,5 @@
 use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -36,28 +36,46 @@ enum RpcCommand {
 
 #[derive(Clone)]
 pub struct DiscordRpcService {
-    tx: mpsc::Sender<RpcCommand>,
+    tx: Arc<Mutex<Option<mpsc::Sender<RpcCommand>>>>,
 }
 
 impl DiscordRpcService {
     pub fn start() -> Self {
-        let (tx, rx) = mpsc::channel::<RpcCommand>();
-        thread::Builder::new()
-            .name("thk-discord-rpc".into())
-            .spawn(move || rpc_worker_loop(rx))
-            .ok();
-        Self { tx }
+        Self {
+            tx: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub fn set_presence(&self, custom_client_id: Option<String>, state: DiscordPresenceState) {
-        let _ = self.tx.send(RpcCommand::Update {
+        let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(state, DiscordPresenceState::Disabled) {
+            if let Some(ref tx) = *guard {
+                let _ = tx.send(RpcCommand::Update {
+                    client_id: custom_client_id,
+                    state,
+                });
+            }
+            return;
+        }
+        let tx = guard.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::channel::<RpcCommand>();
+            thread::Builder::new()
+                .name("thk-discord-rpc".into())
+                .spawn(move || rpc_worker_loop(rx))
+                .ok();
+            tx
+        });
+        let _ = tx.send(RpcCommand::Update {
             client_id: custom_client_id,
             state,
         });
     }
 
     pub fn shutdown(&self) {
-        let _ = self.tx.send(RpcCommand::Shutdown);
+        let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = guard.take() {
+            let _ = tx.send(RpcCommand::Shutdown);
+        }
     }
 }
 

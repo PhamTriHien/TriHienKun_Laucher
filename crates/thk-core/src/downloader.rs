@@ -156,17 +156,22 @@ pub fn configure_reqwest_client_builder(builder: reqwest::ClientBuilder) -> reqw
     ensure_rustls_crypto_provider();
     #[cfg(target_os = "android")]
     {
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-        if let Ok(cfg_builder) = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-        {
+        static ANDROID_TLS_CFG: std::sync::OnceLock<Option<rustls::ClientConfig>> =
+            std::sync::OnceLock::new();
+        if let Some(tls_cfg) = ANDROID_TLS_CFG.get_or_init(|| {
+            let mut root_store = rustls::RootCertStore::empty();
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+            let cfg_builder = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .ok()?;
             let mut tls_cfg = cfg_builder
                 .with_root_certificates(root_store)
                 .with_no_client_auth();
             tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-            return builder.tls_backend_preconfigured(tls_cfg);
+            Some(tls_cfg)
+        }) {
+            return builder.tls_backend_preconfigured(tls_cfg.clone());
         }
     }
     builder
@@ -179,7 +184,8 @@ impl DownloadManager {
                 .user_agent(USER_AGENT)
                 .connect_timeout(Duration::from_secs(15))
                 .read_timeout(STREAM_CHUNK_IDLE_TIMEOUT)
-                .pool_max_idle_per_host(32),
+                .pool_max_idle_per_host(6)
+                .pool_idle_timeout(Duration::from_secs(20)),
         )
         .build()?;
         Ok(Self {
