@@ -1230,18 +1230,6 @@ fn render_tab_content(
     });
 
     if kind == ContentKind::Mod {
-        if let Some(binding) = app.home.selected_profile_git_binding.clone() {
-            ui.add_space(4.0);
-            let mut auto_sync = binding.auto_sync_before_launch;
-            let chk_lbl = app
-                .i18n
-                .tr("Tự đồng bộ trước khi chạy", "Auto-sync before launch")
-                .to_string();
-            if crate::views::wrapped_checkbox(ui, &mut auto_sync, chk_lbl).changed() {
-                app.click_sfx();
-                app.set_git_pack_auto_sync(&profile.id, auto_sync);
-            }
-        }
         let host_key = format!("profile:{}", profile.id);
         let host_running = matches!(
             app.mod_sync.host_statuses.get(&host_key),

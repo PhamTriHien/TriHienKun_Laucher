@@ -6,6 +6,7 @@ pub mod mod_sync;
 pub mod modals;
 pub mod modpacks;
 pub mod servers;
+pub mod update_panel;
 
 use crate::fx3d::{
     gaming_card_3d, lerp_color, paint_gaming_3d_backdrop, paint_glowing_progress_bar,
@@ -256,9 +257,6 @@ pub fn render_root_ui(
     }
 
     modals::render_all_modals(app, ui.ctx());
-    if !app.has_open_modal() {
-        render_auto_update_banner(app, ui.ctx(), compact_portrait);
-    }
     render_toast_overlay(app, ui.ctx(), compact_portrait, status_bar_visible);
 }
 
@@ -1547,191 +1545,6 @@ fn render_bottom_status_bar(
             });
         });
     true
-}
-
-pub(crate) fn render_auto_update_banner(
-    app: &mut LauncherAppState,
-    ctx: &egui::Context,
-    compact_portrait: bool,
-) {
-    let Some(rel) = app.updater.available.clone() else {
-        return;
-    };
-    if app.updater.banner_dismissed_version.as_deref() == Some(rel.version.as_str()) {
-        return;
-    }
-
-    let insets = current_safe_area_insets(ctx);
-    let safe_w = safe_content_rect(ctx).width();
-    let max_w = if compact_portrait {
-        (safe_w - 20.0).clamp(160.0, 340.0)
-    } else {
-        340.0_f32.min((safe_w - 24.0).max(160.0))
-    };
-    let anchor_offset = if compact_portrait {
-        Vec2::new(-(10.0 + insets.right), 56.0 + insets.top)
-    } else {
-        Vec2::new(-(16.0 + insets.right), 14.0 + insets.top)
-    };
-    let accent = if app.updater.downloaded_file.is_some() {
-        ACCENT_EMERALD
-    } else {
-        ACCENT_CYAN
-    };
-
-    egui::Area::new(egui::Id::unique("thk_auto_update_banner"))
-        .anchor(Align2::RIGHT_TOP, anchor_offset)
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            ui.set_max_width(max_w);
-            let dark = ui.visuals().dark_mode;
-            let bg_idx = ui.painter().add(Shape::Noop);
-            let banner_resp = Frame::NONE
-                .inner_margin(Margin::symmetric(15, 13))
-                .show(ui, |ui| {
-                    let inner_w = (max_w - 24.0).max(120.0);
-                    ui.set_max_width(inner_w);
-                    if app.updater.applying {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            bounded_wrap_label(
-                                ui,
-                                RichText::new(
-                                    app.i18n
-                                        .tr("Đang cài đặt bản cập nhật...", "Applying update..."),
-                                )
-                                .size(12.5)
-                                .strong(),
-                                (inner_w - 28.0).max(80.0),
-                            );
-                        });
-                    } else if app.updater.downloading {
-                        let task_prog = app.active_tasks.get("app-update").map(|t| &t.progress);
-                        let pct = task_prog.map(|p| p.percent).unwrap_or(0.0);
-                        let msg = if app.settings.language == thk_core::models::Language::Vi {
-                            format!("Đang tải bản cập nhật v{}... ({pct:.0}%)", rel.version)
-                        } else {
-                            format!("Downloading update v{}... ({pct:.0}%)", rel.version)
-                        };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spinner();
-                            bounded_wrap_label(
-                                ui,
-                                RichText::new(msg).size(12.5).strong(),
-                                (inner_w - 28.0).max(80.0),
-                            );
-                        });
-                        ui.add_space(4.0);
-                        paint_glowing_progress_bar(
-                            ui,
-                            (pct / 100.0).clamp(0.0, 1.0),
-                            inner_w.max(96.0),
-                            10.0,
-                        );
-                        if let Some(prog) = task_prog {
-                            let bytes_line = if prog.total_bytes > 0 {
-                                format!(
-                                    "{} / {} • {}/s",
-                                    format_bytes(prog.downloaded_bytes),
-                                    format_bytes(prog.total_bytes),
-                                    format_bytes(prog.bytes_per_sec)
-                                )
-                            } else if prog.bytes_per_sec > 0 {
-                                format!("{}/s", format_bytes(prog.bytes_per_sec))
-                            } else {
-                                String::new()
-                            };
-                            if !bytes_line.is_empty() {
-                                ui.add_space(2.0);
-                                bounded_wrap_label(
-                                    ui,
-                                    RichText::new(bytes_line).size(11.0).weak(),
-                                    inner_w,
-                                );
-                            }
-                        }
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if danger_icon_button(
-                                ui,
-                                VectorIcon::Close,
-                                app.i18n.t("common.cancel"),
-                            )
-                            .clicked()
-                            {
-                                app.cancel_app_update_download();
-                            }
-                        });
-                    } else if app.updater.downloaded_file.is_some() {
-                        let title = if let Some(deadline) = app.updater.auto_apply_deadline {
-                            let secs = deadline
-                                .saturating_duration_since(std::time::Instant::now())
-                                .as_secs()
-                                .saturating_add(1);
-                            if app.settings.language == thk_core::models::Language::Vi {
-                                format!(
-                                    "Bản cập nhật v{} đã sẵn sàng — Tự cập nhật sau {secs}s",
-                                    rel.version
-                                )
-                            } else {
-                                format!("Update v{} ready — Restarting in {secs}s", rel.version)
-                            }
-                        } else if app.settings.language == thk_core::models::Language::Vi {
-                            format!("Bản cập nhật v{} đã sẵn sàng cài đặt", rel.version)
-                        } else {
-                            format!("Update v{} is ready to install", rel.version)
-                        };
-                        bounded_wrap_label(ui, RichText::new(title).size(12.5).strong(), inner_w);
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if primary_icon_button(
-                                ui,
-                                VectorIcon::Sparkles,
-                                app.i18n.tr("Cập nhật ngay", "Update Now"),
-                            )
-                            .clicked()
-                            {
-                                app.apply_verified_app_update();
-                            }
-                            if secondary_button(ui, app.i18n.tr("Để sau", "Later")).clicked() {
-                                app.dismiss_update_banner();
-                            }
-                        });
-                    } else {
-                        let title = if app.settings.language == thk_core::models::Language::Vi {
-                            format!("Có phiên bản mới v{}", rel.version)
-                        } else {
-                            format!("New version v{} available", rel.version)
-                        };
-                        bounded_wrap_label(ui, RichText::new(title).size(12.5).strong(), inner_w);
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if primary_icon_button(
-                                ui,
-                                VectorIcon::Download,
-                                app.i18n.tr("Tải cập nhật", "Download Update"),
-                            )
-                            .clicked()
-                            {
-                                app.download_verified_app_update();
-                            }
-                            if secondary_button(ui, app.i18n.tr("Để sau", "Later")).clicked() {
-                                app.dismiss_update_banner();
-                            }
-                        });
-                    }
-                });
-            let brect = banner_resp.response.rect;
-            ui.painter().set(
-                bg_idx,
-                rpg_panel_shape(ui.ctx(), brect, RpgPanelPlate::modal(dark), Color32::WHITE),
-            );
-            let bar = Rect::from_center_size(
-                pos2(brect.left() + 5.0, brect.center().y),
-                vec2(3.5, (brect.height() * 0.55).clamp(16.0, 44.0)),
-            );
-            ui.painter().rect_filled(bar, CornerRadius::same(2), accent);
-        });
 }
 
 fn render_toast_overlay(

@@ -36,6 +36,11 @@ pub fn render_all_modals(app: &mut LauncherAppState, ctx: &egui::Context) {
         return;
     }
 
+    if !app.show_settings_modal && app.has_mandatory_update_panel() {
+        crate::views::update_panel::render_mandatory_update_modal(app, ctx);
+        return;
+    }
+
     if app.show_new_profile_modal {
         render_new_profile_modal(app, ctx);
     }

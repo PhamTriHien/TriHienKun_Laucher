@@ -1338,6 +1338,22 @@ impl ModSyncViewState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MandatoryModpackUpdate {
+    pub is_server: bool,
+    pub target_id: String,
+    pub target_key: String,
+    pub display_name: String,
+    pub pack_name: String,
+    pub current_wave: String,
+    pub remote_wave: String,
+    pub added_files: usize,
+    pub updated_files: usize,
+    pub removed_files: usize,
+    pub updated_archives: usize,
+    pub is_running: bool,
+}
+
 #[derive(Default)]
 pub struct UpdaterViewState {
     pub checking: bool,
@@ -1350,7 +1366,6 @@ pub struct UpdaterViewState {
     pub android_install_started_at: Option<Instant>,
     pub check_cache: Option<UpdateCheckCache>,
     pub download_cancel: Option<CancellationToken>,
-    pub banner_dismissed_version: Option<String>,
     pub auto_apply_deadline: Option<Instant>,
     pub available: Option<UpdateReleaseInfo>,
     pub downloaded_file: Option<VerifiedUpdate>,
@@ -1422,6 +1437,7 @@ pub struct LauncherAppState {
     pub git_pack_cancel: Option<CancellationToken>,
     pub git_pack_syncing_id: Option<String>,
     pub git_pack_sync_cancel: Option<CancellationToken>,
+    pub git_pack_bindings: BTreeMap<String, GitModpackBinding>,
     pub git_pack_updates: BTreeMap<String, GitModpackUpdateCheck>,
     pub git_pack_checking_keys: HashSet<String>,
     pub git_pack_last_checked_at: HashMap<String, Instant>,
@@ -1634,6 +1650,7 @@ impl LauncherAppState {
             git_pack_cancel: None,
             git_pack_syncing_id: None,
             git_pack_sync_cancel: None,
+            git_pack_bindings: BTreeMap::new(),
             git_pack_updates: BTreeMap::new(),
             git_pack_checking_keys: HashSet::new(),
             git_pack_last_checked_at: HashMap::new(),
@@ -1710,8 +1727,7 @@ impl LauncherAppState {
         app.sync_server_edit_draft();
         app.sync_selected_server_ftp_config();
         app.sync_selected_server_room_config();
-        app.sync_selected_profile_git_binding();
-        app.sync_selected_server_git_binding();
+        app.refresh_all_git_pack_bindings();
         app.tick_git_pack_updates();
         app.load_persisted_mod_sync_configs();
         app.refresh_mojang_versions();
@@ -1733,7 +1749,7 @@ impl LauncherAppState {
         Ok(app)
     }
 
-    pub fn has_open_modal(&self) -> bool {
+    pub fn has_blocking_user_modal(&self) -> bool {
         !self.settings.setup_completed
             || self.show_new_profile_modal
             || self.show_new_server_modal
@@ -1756,6 +1772,154 @@ impl LauncherAppState {
                 .is_some_and(|m| !m.minimized)
     }
 
+    pub fn has_mandatory_launcher_update(&self) -> bool {
+        self.updater.available.is_some()
+    }
+
+    pub fn has_pending_modpack_update_for(&self, is_server: bool, target_id: &str) -> bool {
+        let key = if is_server {
+            format!("server:{target_id}")
+        } else {
+            format!("profile:{target_id}")
+        };
+        self.git_pack_updates.get(&key).is_some_and(|u| u.has_updates)
+    }
+
+    pub fn pending_mandatory_modpack_updates(&self) -> Vec<MandatoryModpackUpdate> {
+        let running_profiles: HashSet<String> = self
+            .instance_supervisor
+            .running_snapshots()
+            .into_iter()
+            .map(|s| s.key.profile_id)
+            .collect();
+
+        let mut items = Vec::new();
+        for prof in &self.home.profiles {
+            let key = format!("profile:{}", prof.id);
+            let Some(update) = self.git_pack_updates.get(&key) else {
+                continue;
+            };
+            if !update.has_updates {
+                continue;
+            }
+            let pack_name = self
+                .git_pack_bindings
+                .get(&key)
+                .map(|b| b.pack_name.clone())
+                .unwrap_or_else(|| prof.name.clone());
+            items.push(MandatoryModpackUpdate {
+                is_server: false,
+                target_id: prof.id.clone(),
+                target_key: key,
+                display_name: prof.name.clone(),
+                pack_name,
+                current_wave: update.current_wave.clone(),
+                remote_wave: update.remote_wave.clone(),
+                added_files: update.added_files,
+                updated_files: update.updated_files,
+                removed_files: update.removed_files,
+                updated_archives: update.updated_archives,
+                is_running: running_profiles.contains(&prof.id),
+            });
+        }
+        for srv in &self.servers.servers {
+            let key = format!("server:{}", srv.id);
+            let Some(update) = self.git_pack_updates.get(&key) else {
+                continue;
+            };
+            if !update.has_updates {
+                continue;
+            }
+            let pack_name = self
+                .git_pack_bindings
+                .get(&key)
+                .map(|b| b.pack_name.clone())
+                .unwrap_or_else(|| srv.name.clone());
+            let is_running = self.server_supervisor.runtime_state(&srv.id)
+                != ServerRuntimeState::Offline;
+            items.push(MandatoryModpackUpdate {
+                is_server: true,
+                target_id: srv.id.clone(),
+                target_key: key,
+                display_name: srv.name.clone(),
+                pack_name,
+                current_wave: update.current_wave.clone(),
+                remote_wave: update.remote_wave.clone(),
+                added_files: update.added_files,
+                updated_files: update.updated_files,
+                removed_files: update.removed_files,
+                updated_archives: update.updated_archives,
+                is_running,
+            });
+        }
+        items
+    }
+
+    pub fn has_mandatory_update_panel(&self) -> bool {
+        self.settings.setup_completed
+            && (self.has_mandatory_launcher_update()
+                || !self.pending_mandatory_modpack_updates().is_empty())
+    }
+
+    pub fn has_open_modal(&self) -> bool {
+        self.has_blocking_user_modal() || self.has_mandatory_update_panel()
+    }
+
+    pub fn has_active_sessions_blocking_app_update(&self) -> bool {
+        let any_server_running = self.servers.server_states.values().any(|s| {
+            matches!(
+                s,
+                ServerRuntimeState::Starting
+                    | ServerRuntimeState::Online
+                    | ServerRuntimeState::Stopping
+            )
+        });
+        !self.instance_supervisor.running_keys().is_empty()
+            || any_server_running
+            || self.has_active_online_room()
+    }
+
+    pub fn stop_active_sessions_for_update(&mut self) {
+        for snap in self.instance_supervisor.running_snapshots() {
+            self.instance_supervisor.stop_instance(&snap.key);
+        }
+        let active_server_ids: Vec<String> = self
+            .servers
+            .server_states
+            .iter()
+            .filter(|(_, st)| {
+                matches!(st, ServerRuntimeState::Starting | ServerRuntimeState::Online)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for sid in active_server_ids {
+            let sup = self.server_supervisor.clone();
+            self.rt.spawn(async move {
+                let _ = sup.stop_server(&sid).await;
+            });
+        }
+        for srv in &self.servers.servers {
+            self.server_supervisor.stop_server_virtual_host(&srv.id);
+        }
+        self.lan_coordinator.shutdown_all();
+    }
+
+    pub fn stop_running_target_for_update(&mut self, is_server: bool, target_id: &str) {
+        if is_server {
+            let sup = self.server_supervisor.clone();
+            let sid = target_id.to_string();
+            self.rt.spawn(async move {
+                let _ = sup.stop_server(&sid).await;
+            });
+        } else {
+            for snap in self.instance_supervisor.running_snapshots() {
+                if snap.key.profile_id == target_id {
+                    self.instance_supervisor.stop_instance(&snap.key);
+                }
+            }
+        }
+    }
+
     pub fn invalidate_updater_state_for_repo_change(&mut self) {
         if self.updater.downloading {
             self.cancel_app_update_download();
@@ -1763,7 +1927,6 @@ impl LauncherAppState {
         self.updater.check_cache = None;
         self.updater.available = None;
         self.updater.downloaded_file = None;
-        self.updater.banner_dismissed_version = None;
         self.updater.auto_apply_deadline = None;
         self.updater.auto_apply_failed = false;
         self.updater.status_line = None;
@@ -2912,6 +3075,7 @@ impl LauncherAppState {
                     .db
                     .set_kv(&format!("git_pack_profile:{profile_id}"), None);
                 let git_key = format!("profile:{profile_id}");
+                self.git_pack_bindings.remove(&git_key);
                 self.git_pack_updates.remove(&git_key);
                 self.git_pack_checking_keys.remove(&git_key);
                 self.git_pack_last_checked_at.remove(&git_key);
@@ -3020,6 +3184,7 @@ impl LauncherAppState {
                     .db
                     .set_kv(&format!("git_pack_server:{server_id}"), None);
                 let git_key = format!("server:{server_id}");
+                self.git_pack_bindings.remove(&git_key);
                 self.git_pack_updates.remove(&git_key);
                 self.git_pack_checking_keys.remove(&git_key);
                 self.git_pack_last_checked_at.remove(&git_key);
@@ -4353,35 +4518,42 @@ impl LauncherAppState {
             .and_then(|raw| serde_json::from_str::<GitModpackBinding>(&raw).ok())
     }
 
+    pub fn refresh_all_git_pack_bindings(&mut self) {
+        self.git_pack_bindings.clear();
+        for prof in &self.home.profiles {
+            if let Some(binding) = self.load_profile_git_binding(&prof.id) {
+                self.git_pack_bindings
+                    .insert(format!("profile:{}", prof.id), binding);
+            }
+        }
+        for srv in &self.servers.servers {
+            if let Some(binding) = self.load_server_git_binding(&srv.id) {
+                self.git_pack_bindings
+                    .insert(format!("server:{}", srv.id), binding);
+            }
+        }
+        self.sync_selected_profile_git_binding();
+        self.sync_selected_server_git_binding();
+    }
+
     pub fn sync_selected_profile_git_binding(&mut self) {
-        self.home.selected_profile_git_binding = self
-            .home
-            .selected_profile_id
-            .as_deref()
-            .and_then(|pid| self.load_profile_git_binding(pid));
+        let selected_pid = self.home.selected_profile_id.clone();
+        self.home.selected_profile_git_binding = selected_pid.and_then(|pid| {
+            let binding = self.load_profile_git_binding(&pid)?;
+            self.git_pack_bindings
+                .insert(format!("profile:{pid}"), binding.clone());
+            Some(binding)
+        });
     }
 
     pub fn sync_selected_server_git_binding(&mut self) {
-        self.servers.selected_server_git_binding = self
-            .servers
-            .selected_server_id
-            .as_deref()
-            .and_then(|sid| self.load_server_git_binding(sid));
-    }
-
-    pub fn set_git_pack_auto_sync(&mut self, profile_id: &str, enabled: bool) {
-        let Some(mut binding) = self.load_profile_git_binding(profile_id) else {
-            return;
-        };
-        binding.auto_sync_before_launch = enabled;
-        if let Ok(json) = serde_json::to_string(&binding) {
-            let _ = self
-                .db
-                .set_kv(&format!("git_pack_profile:{profile_id}"), Some(&json));
-            if self.home.selected_profile_id.as_deref() == Some(profile_id) {
-                self.home.selected_profile_git_binding = Some(binding);
-            }
-        }
+        let selected_sid = self.servers.selected_server_id.clone();
+        self.servers.selected_server_git_binding = selected_sid.and_then(|sid| {
+            let binding = self.load_server_git_binding(&sid)?;
+            self.git_pack_bindings
+                .insert(format!("server:{sid}"), binding.clone());
+            Some(binding)
+        });
     }
 
     fn maybe_check_git_pack_update(&mut self, is_server: bool, target_id: &str) {
@@ -4807,6 +4979,10 @@ impl LauncherAppState {
         };
 
         let target_key = format!("profile:{profile_id}");
+        let had_known_update = self
+            .git_pack_updates
+            .get(&target_key)
+            .is_some_and(|u| u.has_updates);
         let cancel = CancellationToken::new();
         self.git_pack_syncing_id = Some(target_key.clone());
         self.git_pack_sync_cancel = Some(cancel.clone());
@@ -4873,6 +5049,9 @@ impl LauncherAppState {
                             }
                         }
                         Err(err) => {
+                            if had_known_update {
+                                return Err(err);
+                            }
                             prelaunch_warning = Some(err.to_string());
                             return Ok(GitModpackSyncSummary {
                                 previous_wave: binding.installed_wave.clone(),
@@ -5121,6 +5300,17 @@ impl LauncherAppState {
     }
 
     pub fn launch_selected_profile(&mut self, quick_play_server: Option<String>) -> bool {
+        if self.has_mandatory_launcher_update() {
+            let msg = self
+                .i18n
+                .tr(
+                    "Có bản cập nhật TriHienKun Laucher bắt buộc — vui lòng cập nhật trước khi vào game.",
+                    "A mandatory TriHienKun Laucher update is available — please update before launching.",
+                )
+                .to_string();
+            self.push_toast(ToastKind::Info, msg);
+            return false;
+        }
         let Some(profile) = self.selected_profile().cloned() else {
             let msg = self
                 .i18n
@@ -5171,16 +5361,15 @@ impl LauncherAppState {
             return true;
         }
 
-        if self
-            .load_profile_git_binding(&profile.id)
-            .is_some_and(|b| b.auto_sync_before_launch)
+        if self.load_profile_git_binding(&profile.id).is_some()
+            || self.has_pending_modpack_update_for(false, &profile.id)
         {
             if self.git_pack_syncing_id.is_some() {
                 let msg = self
                     .i18n
                     .tr(
-                        "Đang đồng bộ Git Modpack, vui lòng đợi hoàn tất rồi vào game.",
-                        "Git Modpack sync is in progress, please wait before launching.",
+                        "Đang cập nhật Modpack, vui lòng đợi hoàn tất rồi vào game.",
+                        "Modpack update is in progress, please wait before launching.",
                     )
                     .to_string();
                 self.push_toast(ToastKind::Info, msg);
@@ -5199,6 +5388,28 @@ impl LauncherAppState {
         account: Account,
         quick_play_server: Option<String>,
     ) -> bool {
+        if self.has_mandatory_launcher_update() {
+            let msg = self
+                .i18n
+                .tr(
+                    "Có bản cập nhật TriHienKun Laucher bắt buộc — vui lòng cập nhật trước khi vào game.",
+                    "A mandatory TriHienKun Laucher update is available — please update before launching.",
+                )
+                .to_string();
+            self.push_toast(ToastKind::Info, msg);
+            return false;
+        }
+        if self.has_pending_modpack_update_for(false, &profile.id) {
+            let msg = self
+                .i18n
+                .tr(
+                    "Modpack có phiên bản mới bắt buộc — vui lòng cập nhật trước khi vào game.",
+                    "A mandatory Modpack update is available — please update before launching.",
+                )
+                .to_string();
+            self.push_toast(ToastKind::Info, msg);
+            return false;
+        }
         let custom_cid = {
             let trimmed = self.accounts.custom_client_id.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -7111,9 +7322,31 @@ impl LauncherAppState {
     }
 
     pub fn start_selected_server(&mut self) {
+        if self.has_mandatory_launcher_update() {
+            let msg = self
+                .i18n
+                .tr(
+                    "Có bản cập nhật TriHienKun Laucher bắt buộc — vui lòng cập nhật trước khi khởi động máy chủ.",
+                    "A mandatory TriHienKun Laucher update is available — please update before starting the server.",
+                )
+                .to_string();
+            self.push_toast(ToastKind::Info, msg);
+            return;
+        }
         let Some(srv) = self.selected_server().cloned() else {
             return;
         };
+        if self.has_pending_modpack_update_for(true, &srv.id) {
+            let msg = self
+                .i18n
+                .tr(
+                    "Máy chủ có bản cập nhật Modpack mới bắt buộc — vui lòng cập nhật trước khi khởi động.",
+                    "This server has a mandatory Modpack update — please update before starting.",
+                )
+                .to_string();
+            self.push_toast(ToastKind::Info, msg);
+            return;
+        }
         if !is_eula_accepted(&srv.server_dir) {
             self.pending_eula_server_id = Some((srv.id, false));
             return;
@@ -7151,9 +7384,31 @@ impl LauncherAppState {
     }
 
     pub fn restart_selected_server(&mut self) {
+        if self.has_mandatory_launcher_update() {
+            let msg = self
+                .i18n
+                .tr(
+                    "Có bản cập nhật TriHienKun Laucher bắt buộc — vui lòng cập nhật trước khi khởi động lại máy chủ.",
+                    "A mandatory TriHienKun Laucher update is available — please update before restarting the server.",
+                )
+                .to_string();
+            self.push_toast(ToastKind::Info, msg);
+            return;
+        }
         let Some(srv) = self.selected_server().cloned() else {
             return;
         };
+        if self.has_pending_modpack_update_for(true, &srv.id) {
+            let msg = self
+                .i18n
+                .tr(
+                    "Máy chủ có bản cập nhật Modpack mới bắt buộc — vui lòng cập nhật trước khi khởi động lại.",
+                    "This server has a mandatory Modpack update — please update before restarting.",
+                )
+                .to_string();
+            self.push_toast(ToastKind::Info, msg);
+            return;
+        }
         if !is_eula_accepted(&srv.server_dir) {
             self.pending_eula_server_id = Some((srv.id, true));
             return;
@@ -7177,9 +7432,16 @@ impl LauncherAppState {
     }
 
     pub fn confirm_server_eula_and_start(&mut self) {
+        if self.has_mandatory_launcher_update() {
+            self.pending_eula_server_id = None;
+            return;
+        }
         let Some((server_id, is_restart)) = self.pending_eula_server_id.take() else {
             return;
         };
+        if self.has_pending_modpack_update_for(true, &server_id) {
+            return;
+        }
         let Some(srv) = self
             .servers
             .servers
@@ -10155,31 +10417,15 @@ impl LauncherAppState {
         self.updater.auto_apply_deadline = None;
     }
 
-    pub fn dismiss_update_banner(&mut self) {
-        self.updater.banner_dismissed_version =
-            self.updater.available.as_ref().map(|r| r.version.clone());
-        self.updater.auto_apply_deadline = None;
-    }
-
     pub fn is_idle_for_auto_update(&self) -> bool {
-        let any_server_running = self.servers.server_states.values().any(|s| {
-            matches!(
-                s,
-                ServerRuntimeState::Starting
-                    | ServerRuntimeState::Online
-                    | ServerRuntimeState::Stopping
-            )
-        });
-        self.instance_supervisor.running_keys().is_empty()
-            && !any_server_running
-            && !self.has_active_online_room()
+        !self.has_active_sessions_blocking_app_update()
             && !self.lan_modal.scanner_active
             && self.active_tasks.is_empty()
             && !self.mod_sync.is_transferring()
             && !self.git_pack_modal.as_ref().is_some_and(|m| m.installing)
             && self.git_pack_syncing_id.is_none()
             && !self.updater.applying
-            && !self.has_open_modal()
+            && !self.has_blocking_user_modal()
     }
 
     pub fn open_mod_sync_modal_for_profile(&mut self, profile_id: String, tab: ModSyncUiTab) {
@@ -10765,17 +11011,20 @@ impl LauncherAppState {
     }
 
     pub fn tick_git_pack_updates(&mut self) {
-        if let (Some(pid), Some(_)) = (
-            self.home.selected_profile_id.clone(),
-            self.home.selected_profile_git_binding.as_ref(),
-        ) {
-            self.maybe_check_git_pack_update(false, &pid);
-        }
-        if let (Some(sid), Some(_)) = (
-            self.servers.selected_server_id.clone(),
-            self.servers.selected_server_git_binding.as_ref(),
-        ) {
-            self.maybe_check_git_pack_update(true, &sid);
+        let targets: Vec<(bool, String)> = self
+            .git_pack_bindings
+            .keys()
+            .filter_map(|key| {
+                if let Some(pid) = key.strip_prefix("profile:") {
+                    Some((false, pid.to_string()))
+                } else {
+                    key.strip_prefix("server:")
+                        .map(|sid| (true, sid.to_string()))
+                }
+            })
+            .collect();
+        for (is_server, target_id) in targets {
+            self.maybe_check_git_pack_update(is_server, &target_id);
         }
     }
 
@@ -10853,17 +11102,10 @@ impl LauncherAppState {
 
         #[cfg(not(target_os = "android"))]
         {
-            let dismissed = self
-                .updater
-                .available
-                .as_ref()
-                .zip(self.updater.banner_dismissed_version.as_ref())
-                .is_some_and(|(rel, dis)| rel.version == *dis);
             if self.updater.downloaded_file.is_some()
                 && self.settings.auto_apply_updates
                 && !self.updater.applying
                 && !self.updater.auto_apply_failed
-                && !dismissed
             {
                 if self.is_idle_for_auto_update() {
                     let now = Instant::now();
@@ -11519,6 +11761,7 @@ impl LauncherAppState {
                                 self.git_pack_last_checked_at
                                     .insert(git_key.clone(), Instant::now());
                                 self.git_pack_updates.remove(&git_key);
+                                self.refresh_all_git_pack_bindings();
                                 self.select_profile(pid);
                                 let msg = if self.settings.language == Language::Vi {
                                     format!("Đã clone Profile Modpack '{pname}' sẵn sàng chơi!")
@@ -11537,6 +11780,7 @@ impl LauncherAppState {
                                 self.git_pack_last_checked_at
                                     .insert(git_key.clone(), Instant::now());
                                 self.git_pack_updates.remove(&git_key);
+                                self.refresh_all_git_pack_bindings();
                                 self.select_server(sid);
                                 let msg = if self.settings.language == Language::Vi {
                                     format!("Đã clone máy chủ Modpack '{sname}' sẵn sàng chạy!")
@@ -11687,6 +11931,8 @@ impl LauncherAppState {
                                 } else {
                                     self.git_pack_last_checked_at
                                         .insert(target_key.clone(), Instant::now());
+                                    self.git_pack_bindings
+                                        .insert(target_key.clone(), sum.binding.clone());
                                     self.git_pack_updates.insert(
                                         target_key,
                                         GitModpackUpdateCheck {
@@ -12634,15 +12880,8 @@ impl LauncherAppState {
                                         format!("Version v{ver_label} is verified and ready to install.")
                                     },
                                 );
-                                let dismissed = self
-                                    .updater
-                                    .available
-                                    .as_ref()
-                                    .zip(self.updater.banner_dismissed_version.as_ref())
-                                    .is_some_and(|(rel, dis)| rel.version == *dis);
                                 if cfg!(not(target_os = "android"))
                                     && self.settings.auto_apply_updates
-                                    && !dismissed
                                     && self.is_idle_for_auto_update()
                                 {
                                     self.updater.auto_apply_deadline =
@@ -12754,7 +12993,7 @@ impl LauncherAppState {
                                         self.push_toast(ToastKind::Error, msg);
                                     } else if self
                                         .load_profile_git_binding(&profile_id)
-                                        .is_some_and(|b| b.auto_sync_before_launch)
+                                        .is_some()
                                         && self.git_pack_syncing_id.is_none()
                                     {
                                         self.start_git_pack_sync_for_profile_inner(

@@ -1704,3 +1704,168 @@ fn android_apk_install_event_updates_updater_state_and_cleans_apk_on_success() {
         assert!(!apk_path.exists());
     });
 }
+
+#[test]
+fn mandatory_launcher_and_modpack_updates_block_launch_and_server_start() {
+    use crate::updater::UpdateReleaseInfo;
+    use std::collections::BTreeMap;
+    use thk_core::models::{
+        Account, AccountType, GameProfile, LoaderType, ManagedServer, ServerEngine, SkinVariant,
+    };
+    use thk_mods::{GitModpackBinding, GitModpackTargetSide, GitModpackUpdateCheck};
+
+    with_test_state(|app, root| {
+        app.settings.setup_completed = true;
+        let prof_dir = root.join("mandatory-prof");
+        std::fs::create_dir_all(&prof_dir).unwrap();
+        let prof = GameProfile {
+            id: "mand-prof-1".into(),
+            name: "Prominence II".into(),
+            game_version: "26.4.1".into(),
+            loader: LoaderType::Fabric,
+            loader_version: Some("0.20.1".into()),
+            instance_path: prof_dir,
+            is_custom_path: false,
+            ram_mb: 4096,
+            java_path: None,
+            jvm_args: String::new(),
+            auto_perf_mods: false,
+            icon_url: None,
+            fullscreen: false,
+            window_width: None,
+            window_height: None,
+            total_play_seconds: 0,
+            session_count: 0,
+            crash_count: 0,
+            last_played_at: None,
+            created_at: 1,
+        };
+        app.db.upsert_profile(&prof).unwrap();
+        app.home.profiles = app.db.list_profiles().unwrap();
+        app.home.selected_profile_id = Some(prof.id.clone());
+
+        let acct = Account {
+            id: "mand-acct-1".into(),
+            username: "TriHienKun".into(),
+            uuid: "08020636-edea-3f99-a95e-55c88555494d".into(),
+            account_type: AccountType::Offline,
+            skin_variant: SkinVariant::Wide,
+            skin_url: None,
+            cape_url: None,
+            custom_skin_path: None,
+            custom_cape_path: None,
+            custom_elytra_path: None,
+            custom_model_path: None,
+            custom_model_engine: None,
+            token_expires_at: None,
+            oauth_client_id: None,
+            created_at: 1,
+        };
+        app.db.upsert_account(&acct).unwrap();
+        app.accounts.accounts = app.db.list_accounts().unwrap();
+        app.accounts.selected_account_id = Some(acct.id.clone());
+
+        let srv_dir = root.join("mandatory-srv");
+        std::fs::create_dir_all(&srv_dir).unwrap();
+        std::fs::write(srv_dir.join("eula.txt"), "eula=true\n").unwrap();
+        let srv = ManagedServer {
+            id: "mand-srv-1".into(),
+            name: "Prominence II Server".into(),
+            engine: ServerEngine::Fabric,
+            game_version: "26.4.1".into(),
+            server_dir: srv_dir,
+            is_custom_dir: false,
+            port: 25565,
+            ram_min_mb: 1024,
+            ram_max_mb: 4096,
+            java_path: None,
+            jvm_flags: String::new(),
+            jar_file: "fabric-server.jar".into(),
+            created_at: 1,
+        };
+        app.db.upsert_server(&srv).unwrap();
+        app.servers.servers = app.db.list_servers().unwrap();
+        app.servers.selected_server_id = Some(srv.id.clone());
+
+        // 1. Launcher update pending -> panel active and blocks profile launch + server start
+        app.updater.available = Some(UpdateReleaseInfo {
+            version: "1.9.9".into(),
+            tag_name: "v1.9.9".into(),
+            html_url: "https://github.com/PhamTriHien/TriHienKun_Laucher".into(),
+            release_notes: String::new(),
+            asset_name: "trihienkun-laucher-windows-x64.exe".into(),
+            asset_url: "https://example.invalid/app.exe".into(),
+            asset_size: 10_000_000,
+            sha256: Some("b".repeat(64)),
+            sha256sums_url: None,
+        });
+        assert!(app.has_mandatory_launcher_update());
+        assert!(app.has_mandatory_update_panel());
+        assert!(app.has_open_modal());
+        assert!(app.is_idle_for_auto_update());
+        assert!(!app.launch_selected_profile(None));
+        assert!(!app.launch_profile_now(prof.clone(), acct.clone(), None));
+        app.start_selected_server();
+        assert!(app.pending_eula_server_id.is_none());
+        assert!(app.toasts.back().is_some_and(|t| t.text.contains("bắt buộc") || t.text.contains("mandatory")));
+
+        // 2. Clear launcher update, set modpack updates -> panel surfaces both profile & server and blocks direct launch
+        app.updater.available = None;
+        let binding = GitModpackBinding {
+            repo: "PhamTriHien/TriHienKun_Modpack".into(),
+            branch: "trihienkun-modpack".into(),
+            manifest_url: "https://example.invalid/modpack-manifest.json".into(),
+            side: GitModpackTargetSide::Client,
+            pack_id: "prominence-ii".into(),
+            pack_name: "Prominence II".into(),
+            installed_wave: "26.4.1-v66".into(),
+            installed_version: "26.4.1-v66".into(),
+            installed_mc_version: Some("26.4.1".into()),
+            installed_loader: Some("fabric".into()),
+            installed_loader_version: Some("0.20.1".into()),
+            installed_archives: BTreeMap::new(),
+            managed_files: BTreeMap::new(),
+            last_synced_at: 100,
+            auto_sync_before_launch: false,
+        };
+        app.git_pack_bindings
+            .insert("profile:mand-prof-1".into(), binding);
+        app.git_pack_updates.insert(
+            "profile:mand-prof-1".into(),
+            GitModpackUpdateCheck {
+                current_wave: "26.4.1-v66".into(),
+                remote_wave: "26.4.1-v67".into(),
+                current_version: "26.4.1-v66".into(),
+                remote_version: "26.4.1-v67".into(),
+                added_files: 0,
+                updated_files: 11,
+                removed_files: 0,
+                updated_archives: 2,
+                has_updates: true,
+                checked_at: 200,
+            },
+        );
+        app.git_pack_updates.insert(
+            "server:mand-srv-1".into(),
+            GitModpackUpdateCheck {
+                current_wave: "26.4.1-v66".into(),
+                remote_wave: "26.4.1-v67".into(),
+                current_version: "26.4.1-v66".into(),
+                remote_version: "26.4.1-v67".into(),
+                added_files: 0,
+                updated_files: 8,
+                removed_files: 0,
+                updated_archives: 1,
+                has_updates: true,
+                checked_at: 200,
+            },
+        );
+
+        let pending = app.pending_mandatory_modpack_updates();
+        assert_eq!(pending.len(), 2);
+        assert!(app.has_mandatory_update_panel());
+        assert!(!app.launch_profile_now(prof, acct, None));
+        app.start_selected_server();
+        assert!(app.toasts.back().is_some_and(|t| t.text.contains("Modpack")));
+    });
+}

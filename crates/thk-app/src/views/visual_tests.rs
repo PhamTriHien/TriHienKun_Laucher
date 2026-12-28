@@ -5657,8 +5657,11 @@ fn virtual_port_host_and_join_ui_and_copy_regression() {
 }
 
 #[test]
-fn auto_update_banner_renders_states_without_overflow_and_dismisses_cleanly() {
+fn mandatory_update_panel_renders_launcher_and_modpack_states_without_dismiss() {
     use crate::updater::{UpdateReleaseInfo, VerifiedUpdate};
+    use std::collections::BTreeMap;
+    use thk_core::models::{GameProfile, LoaderType};
+    use thk_mods::{GitModpackBinding, GitModpackTargetSide, GitModpackUpdateCheck};
 
     let _render_guard = VISUAL_RENDER_LOCK.lock().expect("visual renderer lock");
     with_isolated_app(Language::Vi, |app| {
@@ -5667,7 +5670,7 @@ fn auto_update_banner_renders_states_without_overflow_and_dismisses_cleanly() {
             version: "1.9.9".into(),
             tag_name: "v1.9.9".into(),
             html_url: "https://github.com/PhamTriHien/TriHienKun_Laucher".into(),
-            release_notes: String::new(),
+            release_notes: "## What's Changed\n- Mandatory update panel".into(),
             asset_name: "trihienkun-laucher-windows-x64.exe".into(),
             asset_url: "https://example.invalid/app.exe".into(),
             asset_size: 12_500_000,
@@ -5675,39 +5678,46 @@ fn auto_update_banner_renders_states_without_overflow_and_dismisses_cleanly() {
             sha256sums_url: None,
         });
 
-        // 1. Available state
+        // 1. Available state — mandatory modal shown with zero Later/dismiss button
+        assert!(app.has_mandatory_update_panel());
+        assert!(app.is_idle_for_auto_update());
         let h_avail = harness(1080.0, 720.0, |ui| {
             crate::views::render_root_ui(app, ui, None);
         });
-        assert!(h_avail.query_by_label("Có phiên bản mới v1.9.9").is_some());
+        assert!(h_avail
+            .query_by_label("Bắt buộc cập nhật TriHienKun Laucher")
+            .is_some());
+        assert!(
+            h_avail
+                .query_by_role_and_label(egui::Role::Button, "Để sau")
+                .is_none(),
+            "mandatory update panel must not expose a dismiss/Later button"
+        );
         let dl_btn_rect = h_avail
-            .get_by_role_and_label(egui::Role::Button, "Tải cập nhật")
+            .get_by_role_and_label(egui::Role::Button, "Tải & Cập nhật ngay")
             .rect();
         assert!(
             dl_btn_rect.right() <= 1080.5 && dl_btn_rect.left() >= 0.0,
-            "update banner button overflows desktop: {dl_btn_rect:?}"
+            "mandatory update button overflows desktop: {dl_btn_rect:?}"
         );
         drop(h_avail);
 
-        // 2. Downloading state
+        // 2. Downloading state at narrow portrait 393pt
         app.updater.downloading = true;
-        let cancel_lbl = app.i18n.t("common.cancel").to_string();
         let h_dl = harness(393.0, 852.0, |ui| {
             crate::views::render_root_ui(app, ui, None);
         });
         assert!(h_dl
             .query_by_label("Đang tải bản cập nhật v1.9.9... (0%)")
             .is_some());
-        let cancel_rect = h_dl
-            .get_by_role_and_label(egui::Role::Button, &cancel_lbl)
-            .rect();
         assert!(
-            cancel_rect.right() <= 393.5 && cancel_rect.left() >= 0.0,
-            "downloading update banner overflows portrait 393pt: {cancel_rect:?}"
+            h_dl.query_by_role_and_label(egui::Role::Button, "Để sau")
+                .is_none(),
+            "downloading state must not expose a dismiss/Later button"
         );
         drop(h_dl);
 
-        // 3. Ready countdown state + dismiss
+        // 3. Ready countdown state — Update Now button present, zero Later button
         app.updater.downloading = false;
         app.updater.downloaded_file = Some(VerifiedUpdate::for_test(
             app.paths.cache_dir.join("updates/test.exe"),
@@ -5716,48 +5726,103 @@ fn auto_update_banner_renders_states_without_overflow_and_dismisses_cleanly() {
         app.updater.auto_apply_deadline =
             Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
 
-        let mut h_ready = harness(1080.0, 720.0, |ui| {
+        let h_ready = harness(1080.0, 720.0, |ui| {
             crate::views::render_root_ui(app, ui, None);
         });
         let now_btn = h_ready
             .get_by_role_and_label(egui::Role::Button, "Cập nhật ngay")
             .rect();
-        assert!(now_btn.right() <= 1080.5);
-        let later_pos = h_ready
-            .get_by_role_and_label(egui::Role::Button, "Để sau")
-            .rect()
-            .center();
-        h_ready
-            .input_mut()
-            .events
-            .push(egui::Event::PointerMoved(later_pos));
-        h_ready.run_steps(2);
-        h_ready.input_mut().events.push(egui::Event::PointerButton {
-            pos: later_pos,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: egui::Modifiers::NONE,
-        });
-        h_ready.run_steps(2);
-        h_ready.input_mut().events.push(egui::Event::PointerButton {
-            pos: later_pos,
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        h_ready.run_steps(2);
+        assert!(now_btn.right() <= 1080.5 && now_btn.left() >= 0.0);
         assert!(
             h_ready
-                .query_by_role_and_label(egui::Role::Button, "Cập nhật ngay")
+                .query_by_role_and_label(egui::Role::Button, "Để sau")
                 .is_none(),
-            "banner must hide after clicking Later"
+            "ready state must not expose a dismiss/Later button"
         );
         drop(h_ready);
-        assert_eq!(
-            app.updater.banner_dismissed_version.as_deref(),
-            Some("1.9.9")
+
+        // 4. Modpack mandatory update state (both desktop & portrait 393pt)
+        app.updater.available = None;
+        app.updater.downloaded_file = None;
+        app.updater.auto_apply_deadline = None;
+        let prof = GameProfile {
+            id: "mp-prof-1".into(),
+            name: "Prominence II: RPG".into(),
+            game_version: "26.4.1".into(),
+            loader: LoaderType::Fabric,
+            loader_version: Some("0.20.1".into()),
+            instance_path: app.paths.instances_dir.join("mp-prof-1"),
+            is_custom_path: false,
+            ram_mb: 6144,
+            java_path: None,
+            jvm_args: String::new(),
+            auto_perf_mods: false,
+            icon_url: None,
+            fullscreen: false,
+            window_width: None,
+            window_height: None,
+            total_play_seconds: 0,
+            session_count: 0,
+            crash_count: 0,
+            last_played_at: None,
+            created_at: 1,
+        };
+        app.db.upsert_profile(&prof).unwrap();
+        app.home.profiles = app.db.list_profiles().unwrap();
+        app.home.selected_profile_id = Some(prof.id.clone());
+        let binding = GitModpackBinding {
+            repo: "PhamTriHien/TriHienKun_Modpack".into(),
+            branch: "trihienkun-modpack".into(),
+            manifest_url: "https://example.invalid/modpack-manifest.json".into(),
+            side: GitModpackTargetSide::Client,
+            pack_id: "prominence-ii".into(),
+            pack_name: "Prominence II: RPG".into(),
+            installed_wave: "26.4.1-v66".into(),
+            installed_version: "26.4.1-v66".into(),
+            installed_mc_version: Some("26.4.1".into()),
+            installed_loader: Some("fabric".into()),
+            installed_loader_version: Some("0.20.1".into()),
+            installed_archives: BTreeMap::new(),
+            managed_files: BTreeMap::new(),
+            last_synced_at: 100,
+            auto_sync_before_launch: true,
+        };
+        app.git_pack_bindings
+            .insert("profile:mp-prof-1".into(), binding);
+        app.git_pack_updates.insert(
+            "profile:mp-prof-1".into(),
+            GitModpackUpdateCheck {
+                current_wave: "26.4.1-v66".into(),
+                remote_wave: "26.4.1-v67".into(),
+                current_version: "26.4.1-v66".into(),
+                remote_version: "26.4.1-v67".into(),
+                added_files: 1,
+                updated_files: 11,
+                removed_files: 0,
+                updated_archives: 2,
+                has_updates: true,
+                checked_at: 200,
+            },
         );
-        assert!(app.updater.auto_apply_deadline.is_none());
+        assert!(app.has_mandatory_update_panel());
+
+        let h_mp = harness(393.0, 852.0, |ui| {
+            crate::views::render_root_ui(app, ui, None);
+        });
+        assert!(h_mp.query_by_label("Bắt buộc cập nhật Modpack").is_some());
+        let mp_btn = h_mp
+            .get_by_role_and_label(egui::Role::Button, "Cập nhật Modpack ngay")
+            .rect();
+        assert!(
+            mp_btn.right() <= 393.5 && mp_btn.left() >= 0.0,
+            "modpack update button overflows portrait 393pt: {mp_btn:?}"
+        );
+        assert!(
+            h_mp.query_by_role_and_label(egui::Role::Button, "Để sau")
+                .is_none(),
+            "modpack mandatory update panel must not expose a dismiss/Later button"
+        );
+        drop(h_mp);
     });
 }
 
