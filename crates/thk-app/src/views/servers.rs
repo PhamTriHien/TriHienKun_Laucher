@@ -1040,14 +1040,13 @@ fn render_tab_console(
                 }
                 for idx in range {
                     if let Some(line) = lines.get(idx) {
-                        let col = if line.contains("ERROR") || line.contains("SEVERE") {
-                            readable_accent_ink(ACCENT_RED, dark)
-                        } else if line.contains("WARN") {
-                            readable_accent_ink(ACCENT_AMBER, dark)
-                        } else if line.starts_with("> ") {
-                            readable_accent_ink(ACCENT_EMERALD, dark)
-                        } else {
-                            default_log_fg
+                        let col = match super::classify_log_line_severity(line, true) {
+                            super::LogLineSeverity::Error => readable_accent_ink(ACCENT_RED, dark),
+                            super::LogLineSeverity::Warn => readable_accent_ink(ACCENT_AMBER, dark),
+                            super::LogLineSeverity::Command => {
+                                readable_accent_ink(ACCENT_EMERALD, dark)
+                            }
+                            super::LogLineSeverity::Normal => default_log_fg,
                         };
                         ui.add(
                             egui::Label::new(RichText::new(line).monospace().size(12.0).color(col))

@@ -194,6 +194,93 @@ mod tests {
     }
 
     #[test]
+    fn crash_analyzer_extracts_final_stacktrace_and_skips_startup_warns() {
+        let mut noisy = Vec::new();
+        for i in 0..85 {
+            noisy.push(format!(
+                "[23:22:48] [main/WARN]: Error loading class: com/example/Missing{i} (java.lang.ClassNotFoundException: com/example/Missing{i})"
+            ));
+        }
+        noisy.push("[23:29:48] [Render thread/ERROR]: Reported exception thrown!".to_string());
+        noisy.push("net.minecraft.ReportedException: Render Frame".to_string());
+        noisy.push(
+            "\tat knot//net.minecraft.client.Minecraft.runTick(Minecraft.java:1300)".to_string(),
+        );
+        noisy.push("Caused by: java.lang.IllegalArgumentException: OIT stage must be null for pipeline permutation of \"entity_cutout\" which doesn't support OIT.".to_string());
+        noisy.push("\tat knot//net.minecraft.client.renderer.pipeline.RenderPipelines.finishDynamicPipeline(RenderPipelines.java:170)".to_string());
+        noisy.push("[23:29:48] [Render thread/INFO]: Stopping JEI".to_string());
+
+        let rep = analyze_crash_logs(&noisy, -1);
+        assert_eq!(rep.category, CrashCategory::JavaException);
+        assert!(rep
+            .root_cause_line
+            .as_deref()
+            .is_some_and(|s| s.contains("OIT stage must be null")));
+        assert!(rep
+            .relevant_lines
+            .iter()
+            .any(|l| l.contains("OIT stage must be null")));
+        assert!(rep
+            .relevant_lines
+            .iter()
+            .any(|l| l.contains("finishDynamicPipeline")));
+        assert!(rep
+            .relevant_lines
+            .iter()
+            .all(|l| !l.contains("[main/WARN]: Error loading class:")));
+
+        let temp_inst = std::env::temp_dir().join(format!(
+            "thk_crash_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let reports_dir = temp_inst.join("crash-reports");
+        std::fs::create_dir_all(&reports_dir).unwrap();
+        let report_path = reports_dir.join("crash-2026-12-28_23.29.48-client.txt");
+        std::fs::write(
+            &report_path,
+            concat!(
+                "---- Minecraft Crash Report ----\n",
+                "// Uh... Did I do that?\n\n",
+                "Time: 2026-12-28 23:29:48\n",
+                "Description: Render Frame\n\n",
+                "java.lang.IllegalArgumentException: OIT stage must be null\n",
+                "\tat knot//net.minecraft.client.renderer.pipeline.RenderPipelines.finishDynamicPipeline(RenderPipelines.java:170)\n",
+                "A detailed walkthrough of the error, its code path and all known details is as follows:\n",
+                "Mixins in Stacktrace:\n",
+                "\tnet.minecraft.client.Minecraft:\n",
+            ),
+        )
+        .unwrap();
+        let cr_rep = analyze_crash_logs_with_instance_dir(&noisy[..10], -1, Some(&temp_inst), None);
+        let _ = std::fs::remove_dir_all(&temp_inst);
+        assert!(cr_rep
+            .relevant_lines
+            .iter()
+            .any(|l| l.contains("Description: Render Frame")));
+        assert!(cr_rep
+            .relevant_lines
+            .iter()
+            .any(|l| l.contains("OIT stage must be null")));
+        assert!(cr_rep
+            .relevant_lines
+            .iter()
+            .all(|l| !l.contains("Mixins in Stacktrace:")));
+
+        let warn_then_error = vec![
+            "[23:22:48] [main/WARN]: Error loading class: com/foo/Bar".to_string(),
+            "[23:29:48] [Render thread/ERROR]: Real fatal runtime failure happened".to_string(),
+        ];
+        let fb_rep = analyze_crash_logs(&warn_then_error, -1);
+        assert!(fb_rep
+            .root_cause_line
+            .as_deref()
+            .is_some_and(|s| s.contains("Real fatal runtime failure")));
+    }
+
+    #[test]
     fn neoforge_prefix_handles_classic_and_year_based_minecraft_versions() {
         assert_eq!(neoforge_prefix_for_mc("1.21"), "21.0.");
         assert_eq!(neoforge_prefix_for_mc("1.21.4"), "21.4.");

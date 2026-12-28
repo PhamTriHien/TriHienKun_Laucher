@@ -60,6 +60,7 @@ struct CrashRegexes {
     pat_req_current: Regex,
     pat_hard_dep: Regex,
     pat_forge_dep: Regex,
+    pat_exception_header: Regex,
 }
 
 fn regexes() -> &'static CrashRegexes {
@@ -87,6 +88,10 @@ fn regexes() -> &'static CrashRegexes {
         )
         .unwrap(),
         pat_forge_dep: Regex::new(r"(?i)Mod ID:\s*'([\w\-]+)',\s*Requested by:\s*'([\w\-]+)'").unwrap(),
+        pat_exception_header: Regex::new(
+            r"^(?:[a-zA-Z_][\w$]*\.)+[A-Z][\w$]*(?:Exception|Error)(?::.*)?$",
+        )
+        .unwrap(),
     })
 }
 
@@ -100,13 +105,13 @@ pub fn analyze_crash_logs_with_instance_dir(
     instance_dir: Option<&Path>,
     started_at_wall: Option<SystemTime>,
 ) -> CrashAnalysisReport {
+    let crash_report_lines =
+        instance_dir.and_then(|dir| read_latest_crash_report_lines(dir, started_at_wall));
     let mut merged_logs: Vec<String>;
-    let effective_logs: &[String] = if let Some(extra) =
-        instance_dir.and_then(|dir| read_latest_crash_report_lines(dir, started_at_wall))
-    {
+    let effective_logs: &[String] = if let Some(ref extra) = crash_report_lines {
         merged_logs = Vec::with_capacity(logs.len() + extra.len());
         merged_logs.extend_from_slice(logs);
-        merged_logs.extend(extra);
+        merged_logs.extend_from_slice(extra);
         &merged_logs
     } else {
         logs
@@ -180,7 +185,7 @@ pub fn analyze_crash_logs_with_instance_dir(
     };
 
     let root_cause_line = extract_root_cause(effective_logs);
-    let relevant_lines = collect_relevant_lines(effective_logs);
+    let relevant_lines = collect_relevant_lines(logs, crash_report_lines.as_deref(), category);
 
     CrashAnalysisReport {
         category,
@@ -415,6 +420,60 @@ fn is_loader_token(key: &str) -> bool {
     )
 }
 
+fn leading_log_level(line: &str) -> Option<&'static str> {
+    let mut rest = line.trim_start();
+    for _ in 0..3 {
+        let Some(after_open) = rest.strip_prefix('[') else {
+            break;
+        };
+        let Some(close_idx) = after_open.find(']') else {
+            break;
+        };
+        let token = after_open[..close_idx].trim();
+        let level_part = token.rsplit('/').next().unwrap_or(token).trim();
+        match level_part {
+            "FATAL" => return Some("FATAL"),
+            "ERROR" => return Some("ERROR"),
+            "SEVERE" => return Some("SEVERE"),
+            "WARN" | "WARNING" => return Some("WARN"),
+            "INFO" => return Some("INFO"),
+            "DEBUG" => return Some("DEBUG"),
+            "TRACE" => return Some("TRACE"),
+            _ => {}
+        }
+        rest = after_open[close_idx + 1..].trim_start();
+    }
+    None
+}
+
+fn is_error_or_fatal_header(line: &str) -> bool {
+    matches!(leading_log_level(line), Some("FATAL" | "ERROR" | "SEVERE"))
+}
+
+fn is_bare_exception_header(trimmed: &str) -> bool {
+    !trimmed.starts_with("Suppressed:")
+        && !trimmed.starts_with("at ")
+        && regexes().pat_exception_header.is_match(trimmed)
+}
+
+fn is_stacktrace_continuation(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("at ")
+        || t.starts_with("Caused by:")
+        || t.starts_with("Suppressed:")
+        || (t.starts_with("... ") && t.ends_with(" more"))
+}
+
+fn is_crash_report_boilerplate(trimmed: &str) -> bool {
+    trimmed.starts_with("A detailed walkthrough")
+        || trimmed.starts_with("-- Head --")
+        || trimmed.starts_with("Mixins in Stacktrace:")
+        || trimmed.starts_with("-- Render Frame Details --")
+        || trimmed.starts_with("-- System Details --")
+        || trimmed.starts_with("-- Affected level --")
+        || trimmed.starts_with("-- Uptime --")
+}
+
 fn extract_root_cause(logs: &[String]) -> Option<String> {
     let mut last_caused = None;
     for l in logs {
@@ -426,36 +485,141 @@ fn extract_root_cause(logs: &[String]) -> Option<String> {
     if last_caused.is_some() {
         return last_caused;
     }
+
+    let mut saw_description = false;
+    for l in logs {
+        let t = l.trim();
+        if t.starts_with("Description:") {
+            saw_description = true;
+            continue;
+        }
+        if saw_description && !t.is_empty() {
+            if is_bare_exception_header(t) {
+                return Some(t.to_string());
+            }
+            if t.starts_with("A detailed walkthrough") || t.starts_with("-- ") {
+                saw_description = false;
+            }
+        }
+    }
+
     logs.iter()
-        .find(|l| {
-            let u = l.to_ascii_uppercase();
-            (u.contains("FATAL") || u.contains("ERROR")) && l.trim().len() > 16
-        })
+        .rev()
+        .find(|l| is_error_or_fatal_header(l) && l.trim().len() > 16)
         .map(|s| s.trim().to_string())
 }
 
-fn collect_relevant_lines(logs: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = logs
-        .iter()
-        .filter(|l| {
-            let low = l.to_ascii_lowercase();
-            low.contains("error")
-                || low.contains("fatal")
-                || low.contains("exception")
-                || low.contains("caused by:")
-                || low.contains("requires ")
-                || low.contains("install ")
-                || low.contains("incompatible")
-        })
-        .take(60)
-        .cloned()
-        .collect();
+fn collect_relevant_lines(
+    session_logs: &[String],
+    crash_report_lines: Option<&[String]>,
+    category: CrashCategory,
+) -> Vec<String> {
+    const MAX_RELEVANT_LINES: usize = 80;
 
-    if out.is_empty() {
-        let start = logs.len().saturating_sub(40);
-        out.extend_from_slice(&logs[start..]);
+    if let Some(cr) = crash_report_lines {
+        if !cr.is_empty() {
+            let start = cr
+                .iter()
+                .position(|l| {
+                    let t = l.trim();
+                    t.starts_with("Time:") || t.starts_with("Description:")
+                })
+                .unwrap_or(0);
+            let mut out = Vec::new();
+            for line in cr[start..].iter().take(MAX_RELEVANT_LINES) {
+                if is_crash_report_boilerplate(line.trim()) {
+                    break;
+                }
+                out.push(line.clone());
+            }
+            while out.last().is_some_and(|l| l.trim().is_empty()) {
+                out.pop();
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
     }
-    out
+
+    if matches!(
+        category,
+        CrashCategory::FabricIncompatible | CrashCategory::ForgeMissingDep
+    ) {
+        if let Some(anchor) = session_logs.iter().rposition(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("incompatible mod")
+                || low.contains("formattedexception")
+                || low.contains("missing or unsupported mandatory dependencies")
+                || low.contains("a potential solution")
+        }) {
+            let mut start = anchor;
+            let floor = anchor.saturating_sub(6);
+            while start > floor {
+                let prev = &session_logs[start - 1];
+                let low = prev.to_ascii_lowercase();
+                if low.contains("incompatible mod")
+                    || low.contains("formattedexception")
+                    || low.contains("missing or unsupported")
+                    || is_error_or_fatal_header(prev)
+                {
+                    start -= 1;
+                } else {
+                    break;
+                }
+            }
+            return session_logs[start..]
+                .iter()
+                .take(MAX_RELEVANT_LINES)
+                .cloned()
+                .collect();
+        }
+    }
+
+    let is_strong_anchor = |l: &str| {
+        let t = l.trim();
+        let low = t.to_ascii_lowercase();
+        t.starts_with("Caused by:")
+            || t.starts_with("Exception in thread")
+            || t.starts_with("Suppressed:")
+            || low.contains("reported exception thrown")
+            || low.contains("reportedexception")
+            || low.contains("outofmemoryerror")
+            || low.contains("hs_err_pid")
+            || low.contains("exception_access_violation")
+            || is_error_or_fatal_header(l)
+            || is_bare_exception_header(t)
+    };
+
+    if let Some(anchor) = session_logs.iter().rposition(|l| is_strong_anchor(l)) {
+        let mut start = anchor;
+        let back_floor = anchor.saturating_sub(60);
+        while start > back_floor {
+            let prev = &session_logs[start - 1];
+            let t = prev.trim();
+            if is_stacktrace_continuation(prev)
+                || is_error_or_fatal_header(prev)
+                || is_bare_exception_header(t)
+            {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+
+        let mut end = anchor + 1;
+        while end < session_logs.len() && end - start < MAX_RELEVANT_LINES {
+            let next = &session_logs[end];
+            if is_stacktrace_continuation(next) || is_bare_exception_header(next.trim()) {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        return session_logs[start..end].to_vec();
+    }
+
+    let start = session_logs.len().saturating_sub(40);
+    session_logs[start..].to_vec()
 }
 
 pub async fn auto_fix_mod_from_modrinth<F>(

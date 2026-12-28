@@ -2557,12 +2557,11 @@ fn render_tab_logs(
         scroll.show_rows(ui, row_h, filtered.len(), |ui, range| {
             for idx in range {
                 let line = filtered[idx];
-                let col = if line.contains("ERROR") || line.contains("Exception") {
-                    readable_accent_ink(ACCENT_RED, dark)
-                } else if line.contains("WARN") {
-                    readable_accent_ink(ACCENT_AMBER, dark)
-                } else {
-                    ui.visuals().text_color()
+                let col = match super::classify_log_line_severity(line, false) {
+                    super::LogLineSeverity::Error => readable_accent_ink(ACCENT_RED, dark),
+                    super::LogLineSeverity::Warn => readable_accent_ink(ACCENT_AMBER, dark),
+                    super::LogLineSeverity::Command => readable_accent_ink(ACCENT_EMERALD, dark),
+                    super::LogLineSeverity::Normal => ui.visuals().text_color(),
                 };
                 ui.label(RichText::new(line).monospace().size(11.5).color(col));
             }

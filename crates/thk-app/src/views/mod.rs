@@ -2167,3 +2167,116 @@ pub(crate) fn render_virtual_client_active_ui(
 
     action
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LogLineSeverity {
+    Error,
+    Warn,
+    Command,
+    Normal,
+}
+
+fn bracketed_log_level(line: &str) -> Option<&'static str> {
+    let mut rest = line.trim_start();
+    for _ in 0..3 {
+        let after_open = rest.strip_prefix('[')?;
+        let close_idx = after_open.find(']')?;
+        let token = after_open[..close_idx].trim();
+        let level_part = token.rsplit('/').next().unwrap_or(token).trim();
+        match level_part {
+            "FATAL" => return Some("FATAL"),
+            "ERROR" => return Some("ERROR"),
+            "SEVERE" => return Some("SEVERE"),
+            "WARN" | "WARNING" => return Some("WARN"),
+            "INFO" => return Some("INFO"),
+            "DEBUG" => return Some("DEBUG"),
+            "TRACE" => return Some("TRACE"),
+            _ => {}
+        }
+        rest = after_open[close_idx + 1..].trim_start();
+    }
+    None
+}
+
+pub(super) fn classify_log_line_severity(line: &str, highlight_commands: bool) -> LogLineSeverity {
+    if highlight_commands && line.starts_with("> ") {
+        return LogLineSeverity::Command;
+    }
+    if let Some(level) = bracketed_log_level(line) {
+        return match level {
+            "FATAL" | "ERROR" | "SEVERE" => LogLineSeverity::Error,
+            "WARN" | "WARNING" => LogLineSeverity::Warn,
+            _ => LogLineSeverity::Normal,
+        };
+    }
+    let t = line.trim();
+    if t.starts_with("Caused by:")
+        || t.starts_with("Exception in thread")
+        || t.starts_with("Suppressed:")
+        || (line.starts_with('\t')
+            && (t.starts_with("at ") || (t.starts_with("... ") && t.ends_with(" more"))))
+        || t.contains("Exception:")
+        || t.contains("Error:")
+        || t.contains("EXCEPTION_ACCESS_VIOLATION")
+    {
+        LogLineSeverity::Error
+    } else {
+        LogLineSeverity::Normal
+    }
+}
+
+#[cfg(test)]
+mod log_severity_tests {
+    use super::{classify_log_line_severity, LogLineSeverity};
+
+    #[test]
+    fn classifies_log4j_levels_without_false_red_on_warn_or_info() {
+        assert_eq!(
+            classify_log_line_severity(
+                "[23:22:48] [main/WARN]: Error loading class: com/foo/Bar (java.lang.ClassNotFoundException: com/foo/Bar)",
+                false
+            ),
+            LogLineSeverity::Warn
+        );
+        assert_eq!(
+            classify_log_line_severity(
+                "[22:57:21] [Download-8/INFO]: Could not authorize you against Realms server: java.lang.RuntimeException: Failed",
+                false
+            ),
+            LogLineSeverity::Normal
+        );
+        assert_eq!(
+            classify_log_line_severity(
+                "[23:29:48] [Render thread/ERROR]: Reported exception thrown!",
+                false
+            ),
+            LogLineSeverity::Error
+        );
+        assert_eq!(
+            classify_log_line_severity("[23:29:48] [main/FATAL]: Out of memory", false),
+            LogLineSeverity::Error
+        );
+        assert_eq!(
+            classify_log_line_severity(
+                "Caused by: java.lang.IllegalArgumentException: OIT stage must be null",
+                false
+            ),
+            LogLineSeverity::Error
+        );
+        assert_eq!(
+            classify_log_line_severity(
+                "\tat knot//net.minecraft.client.renderer.pipeline.RenderPipelines.finishDynamicPipeline(RenderPipelines.java:170)",
+                false
+            ),
+            LogLineSeverity::Error
+        );
+        assert_eq!(
+            classify_log_line_severity("> list", true),
+            LogLineSeverity::Command
+        );
+        assert_eq!(
+            classify_log_line_severity("> list", false),
+            LogLineSeverity::Normal
+        );
+    }
+}
