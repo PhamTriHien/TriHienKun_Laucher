@@ -871,6 +871,18 @@ pub(crate) fn default_client_jvm_flags(
         if !has_flag("G1ReservePercent") {
             flags.push("-XX:G1ReservePercent=15".to_string());
         }
+        if !has_flag("MinHeapFreeRatio") {
+            flags.push("-XX:MinHeapFreeRatio=15".to_string());
+        }
+        if !has_flag("MaxHeapFreeRatio") {
+            flags.push("-XX:MaxHeapFreeRatio=35".to_string());
+        }
+        if !has_flag("G1PeriodicGCInterval") {
+            flags.push("-XX:G1PeriodicGCInterval=60000".to_string());
+        }
+        if !has_flag("G1PeriodicGCSystemLoadThreshold") {
+            flags.push("-XX:G1PeriodicGCSystemLoadThreshold=0".to_string());
+        }
         if !has_flag("UseStringDeduplication") {
             flags.push("-XX:+UseStringDeduplication".to_string());
         }

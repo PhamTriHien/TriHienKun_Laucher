@@ -580,6 +580,12 @@ mod tests {
         let j25 = default_client_jvm_flags(25, 8192, "");
         assert!(j25.iter().any(|f| f == "-XX:+UseG1GC"));
         assert!(j25.iter().any(|f| f == "-XX:G1HeapRegionSize=16M"));
+        assert!(j25.iter().any(|f| f == "-XX:MinHeapFreeRatio=15"));
+        assert!(j25.iter().any(|f| f == "-XX:MaxHeapFreeRatio=35"));
+        assert!(j25.iter().any(|f| f == "-XX:G1PeriodicGCInterval=60000"));
+        assert!(j25
+            .iter()
+            .any(|f| f == "-XX:G1PeriodicGCSystemLoadThreshold=0"));
         assert!(j25.iter().any(|f| f == "-XX:+UseStringDeduplication"));
         assert!(j25.iter().any(|f| f == "-XX:SoftRefLRUPolicyMSPerMB=0"));
         assert!(j25.iter().any(|f| f == "-XX:+UseCompactObjectHeaders"));
@@ -587,6 +593,7 @@ mod tests {
         let j21 = default_client_jvm_flags(21, 4096, "");
         assert!(j21.iter().any(|f| f == "-XX:+UseG1GC"));
         assert!(j21.iter().any(|f| f == "-XX:G1HeapRegionSize=16M"));
+        assert!(j21.iter().any(|f| f == "-XX:G1PeriodicGCInterval=60000"));
         assert!(j21.iter().any(|f| f == "-XX:+UseStringDeduplication"));
         assert!(j21.iter().any(|f| f == "-XX:SoftRefLRUPolicyMSPerMB=0"));
         assert!(!j21.iter().any(|f| f == "-XX:+UseCompactObjectHeaders"));
@@ -604,6 +611,9 @@ mod tests {
             default_client_jvm_flags(25, 8192, "-XX:+UseZGC -XX:-UseCompactObjectHeaders");
         assert!(!overridden.iter().any(|f| f == "-XX:+UseG1GC"));
         assert!(!overridden.iter().any(|f| f.starts_with("-XX:G1")));
+        assert!(!overridden
+            .iter()
+            .any(|f| f.starts_with("-XX:MaxHeapFreeRatio=")));
         assert!(!overridden
             .iter()
             .any(|f| f == "-XX:+UseCompactObjectHeaders"));
