@@ -1807,7 +1807,10 @@ fn mandatory_launcher_and_modpack_updates_block_launch_and_server_start() {
         assert!(!app.launch_profile_now(prof.clone(), acct.clone(), None));
         app.start_selected_server();
         assert!(app.pending_eula_server_id.is_none());
-        assert!(app.toasts.back().is_some_and(|t| t.text.contains("bắt buộc") || t.text.contains("mandatory")));
+        assert!(app
+            .toasts
+            .back()
+            .is_some_and(|t| t.text.contains("bắt buộc") || t.text.contains("mandatory")));
 
         // 2. Clear launcher update, set modpack updates -> panel surfaces both profile & server and blocks direct launch
         app.updater.available = None;
@@ -1866,6 +1869,9 @@ fn mandatory_launcher_and_modpack_updates_block_launch_and_server_start() {
         assert!(app.has_mandatory_update_panel());
         assert!(!app.launch_profile_now(prof, acct, None));
         app.start_selected_server();
-        assert!(app.toasts.back().is_some_and(|t| t.text.contains("Modpack")));
+        assert!(app
+            .toasts
+            .back()
+            .is_some_and(|t| t.text.contains("Modpack")));
     });
 }

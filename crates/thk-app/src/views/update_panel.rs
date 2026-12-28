@@ -132,10 +132,13 @@ fn render_launcher_update_section(
 
             bounded_wrap_label(
                 ui,
-                RichText::new(app.i18n.tr("Phiên bản Launcher mới", "New Launcher Version"))
-                    .size(14.0)
-                    .strong()
-                    .color(readable_accent_ink(accent, dark)),
+                RichText::new(
+                    app.i18n
+                        .tr("Phiên bản Launcher mới", "New Launcher Version"),
+                )
+                .size(14.0)
+                .strong()
+                .color(readable_accent_ink(accent, dark)),
                 inner_w,
             );
             ui.add_space(4.0);
@@ -174,11 +177,7 @@ fn render_launcher_update_section(
             if app.updater.last_error {
                 if let Some(ref st) = app.updater.status_line {
                     ui.add_space(6.0);
-                    bounded_wrap_label(
-                        ui,
-                        RichText::new(st).size(12.0).color(ACCENT_RED),
-                        inner_w,
-                    );
+                    bounded_wrap_label(ui, RichText::new(st).size(12.0).color(ACCENT_RED), inner_w);
                 }
             }
 
@@ -188,10 +187,10 @@ fn render_launcher_update_section(
                     ui.spinner();
                     bounded_wrap_label(
                         ui,
-                        RichText::new(app.i18n.tr(
-                            "Đang cài đặt bản cập nhật...",
-                            "Applying update...",
-                        ))
+                        RichText::new(
+                            app.i18n
+                                .tr("Đang cài đặt bản cập nhật...", "Applying update..."),
+                        )
                         .size(12.5)
                         .strong(),
                         (inner_w - 28.0).max(80.0),

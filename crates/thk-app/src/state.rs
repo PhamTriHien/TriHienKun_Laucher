@@ -1782,7 +1782,9 @@ impl LauncherAppState {
         } else {
             format!("profile:{target_id}")
         };
-        self.git_pack_updates.get(&key).is_some_and(|u| u.has_updates)
+        self.git_pack_updates
+            .get(&key)
+            .is_some_and(|u| u.has_updates)
     }
 
     pub fn pending_mandatory_modpack_updates(&self) -> Vec<MandatoryModpackUpdate> {
@@ -1835,8 +1837,8 @@ impl LauncherAppState {
                 .get(&key)
                 .map(|b| b.pack_name.clone())
                 .unwrap_or_else(|| srv.name.clone());
-            let is_running = self.server_supervisor.runtime_state(&srv.id)
-                != ServerRuntimeState::Offline;
+            let is_running =
+                self.server_supervisor.runtime_state(&srv.id) != ServerRuntimeState::Offline;
             items.push(MandatoryModpackUpdate {
                 is_server: true,
                 target_id: srv.id.clone(),
@@ -1888,7 +1890,10 @@ impl LauncherAppState {
             .server_states
             .iter()
             .filter(|(_, st)| {
-                matches!(st, ServerRuntimeState::Starting | ServerRuntimeState::Online)
+                matches!(
+                    st,
+                    ServerRuntimeState::Starting | ServerRuntimeState::Online
+                )
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -12991,9 +12996,7 @@ impl LauncherAppState {
                                             )
                                             .to_string();
                                         self.push_toast(ToastKind::Error, msg);
-                                    } else if self
-                                        .load_profile_git_binding(&profile_id)
-                                        .is_some()
+                                    } else if self.load_profile_git_binding(&profile_id).is_some()
                                         && self.git_pack_syncing_id.is_none()
                                     {
                                         self.start_git_pack_sync_for_profile_inner(
