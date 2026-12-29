@@ -74,6 +74,8 @@ impl Database {
                 window_width        INTEGER,
                 window_height       INTEGER,
                 fullscreen          INTEGER NOT NULL DEFAULT 0,
+                use_server_skin     INTEGER NOT NULL DEFAULT 0,
+                multicore_boot_booster INTEGER NOT NULL DEFAULT 1,
                 total_play_seconds  INTEGER NOT NULL DEFAULT 0,
                 session_count       INTEGER NOT NULL DEFAULT 0,
                 crash_count         INTEGER NOT NULL DEFAULT 0,
@@ -167,6 +169,18 @@ impl Database {
             "fullscreen",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        ensure_column(
+            &conn,
+            "profiles",
+            "use_server_skin",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &conn,
+            "profiles",
+            "multicore_boot_booster",
+            "INTEGER NOT NULL DEFAULT 1",
+        )?;
         ensure_column(&conn, "accounts", "cape_url", "TEXT")?;
         ensure_column(&conn, "accounts", "oauth_client_id", "TEXT")?;
         ensure_column(&conn, "accounts", "custom_model_path", "TEXT")?;
@@ -247,7 +261,8 @@ impl Database {
             "SELECT id, name, game_version, loader, loader_version, instance_path,
                     is_custom_path, ram_mb, java_path, jvm_args, auto_perf_mods, icon_url,
                     window_width, window_height, fullscreen,
-                    total_play_seconds, session_count, crash_count, last_played_at, created_at
+                    total_play_seconds, session_count, crash_count, last_played_at, created_at,
+                    use_server_skin, multicore_boot_booster
              FROM profiles
              ORDER BY COALESCE(last_played_at, 0) DESC, created_at DESC",
         )?;
@@ -262,7 +277,8 @@ impl Database {
                 "SELECT id, name, game_version, loader, loader_version, instance_path,
                         is_custom_path, ram_mb, java_path, jvm_args, auto_perf_mods, icon_url,
                         window_width, window_height, fullscreen,
-                        total_play_seconds, session_count, crash_count, last_played_at, created_at
+                        total_play_seconds, session_count, crash_count, last_played_at, created_at,
+                        use_server_skin, multicore_boot_booster
                  FROM profiles WHERE id = ?1",
                 params![id],
                 map_profile_row,
@@ -660,8 +676,9 @@ fn upsert_profile_on_conn(conn: &Connection, p: &GameProfile) -> ThkResult<()> {
             id, name, game_version, loader, loader_version, instance_path,
             is_custom_path, ram_mb, java_path, jvm_args, auto_perf_mods, icon_url,
             window_width, window_height, fullscreen,
-            total_play_seconds, session_count, crash_count, last_played_at, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+            total_play_seconds, session_count, crash_count, last_played_at, created_at,
+            use_server_skin, multicore_boot_booster
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
          ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             game_version = excluded.game_version,
@@ -676,7 +693,9 @@ fn upsert_profile_on_conn(conn: &Connection, p: &GameProfile) -> ThkResult<()> {
             icon_url = excluded.icon_url,
             window_width = excluded.window_width,
             window_height = excluded.window_height,
-            fullscreen = excluded.fullscreen",
+            fullscreen = excluded.fullscreen,
+            use_server_skin = excluded.use_server_skin,
+            multicore_boot_booster = excluded.multicore_boot_booster",
         params![
             p.id,
             p.name,
@@ -698,6 +717,8 @@ fn upsert_profile_on_conn(conn: &Connection, p: &GameProfile) -> ThkResult<()> {
             p.crash_count,
             p.last_played_at,
             p.created_at,
+            p.use_server_skin as i32,
+            p.multicore_boot_booster as i32,
         ],
     )?;
     Ok(())
@@ -811,6 +832,8 @@ fn map_profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GameProfile> {
     let auto_perf: i32 = r.get(10)?;
     let fullscreen_i: i32 = r.get(14)?;
     let play_secs: i64 = r.get(15)?;
+    let use_server_skin_i: i32 = r.get(20)?;
+    let multicore_boost_i: i32 = r.get(21)?;
     Ok(GameProfile {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -827,6 +850,8 @@ fn map_profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GameProfile> {
         window_width: r.get(12)?,
         window_height: r.get(13)?,
         fullscreen: fullscreen_i != 0,
+        use_server_skin: use_server_skin_i != 0,
+        multicore_boot_booster: multicore_boost_i != 0,
         total_play_seconds: play_secs.max(0) as u64,
         session_count: r.get(16)?,
         crash_count: r.get(17)?,

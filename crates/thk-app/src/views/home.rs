@@ -988,6 +988,43 @@ fn render_tab_general_with_scroll(
                     });
                 });
 
+                ui.add_space(8.0);
+                ui.checkbox(
+                    &mut app.home.edit_draft.use_server_skin,
+                    app.i18n.tr(
+                        "Dùng skin từ máy chủ (chơi mạng / SkinsRestorer)",
+                        "Use server skin (multiplayer / SkinsRestorer)",
+                    ),
+                )
+                .on_hover_text(app.i18n.tr(
+                    "Bật khi chơi máy chủ hỗ trợ lệnh /skin để hiển thị đúng skin của bạn và mọi người chơi khác. Tắt để dùng skin cục bộ khi chơi đơn.",
+                    "Enable on multiplayer servers supporting /skin so your skin and other players' skins load cleanly. Disable for local custom skins in Singleplayer.",
+                ));
+
+                #[cfg(not(target_os = "android"))]
+                {
+                    let cpu_threads = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4);
+                    let boost_tooltip = if app.settings.language == thk_core::models::Language::Vi {
+                        format!(
+                            "Tận dụng tối đa {cpu_threads} luồng CPU để chuẩn bị tài nguyên, tải modpack và khởi động game nhanh hơn."
+                        )
+                    } else {
+                        format!(
+                            "Uses up to {cpu_threads} CPU threads for faster modpack preparation, loading, and game startup."
+                        )
+                    };
+                    ui.checkbox(
+                        &mut app.home.edit_draft.multicore_boot_booster,
+                        app.i18n.tr(
+                            "Tăng tốc khởi động đa nhân (Multi-Core Boot Booster)",
+                            "Multi-Core Boot Booster (faster modpack startup)",
+                        ),
+                    )
+                    .on_hover_text(boost_tooltip);
+                }
+
                 if profile.loader == LoaderType::Fabric {
                     ui.add_space(8.0);
                     ui.checkbox(

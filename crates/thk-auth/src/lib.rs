@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 pub mod microsoft;
+pub mod mineskin;
 pub mod offline;
 pub mod token_store;
 pub mod yggdrasil;
@@ -12,6 +13,7 @@ pub use microsoft::{
     start_device_code_login, sync_mojang_profile, upload_mojang_skin,
     AuthenticatedMinecraftSession, DesktopAuthChallenge, DeviceCodeSession,
 };
+pub use mineskin::{format_skinsrestorer_command, upload_skin_to_mineskin, MineSkinUploadResult};
 pub use offline::{compute_offline_uuid, create_offline_account};
 pub use token_store::{StoredAuthTokens, TokenStore};
 pub use yggdrasil::{

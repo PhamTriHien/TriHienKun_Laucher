@@ -46,6 +46,8 @@ fn general_form_scrolls_to_visible_save_and_persists_isolated_profile() {
             window_width: Some(1280),
             window_height: Some(720),
             fullscreen: false,
+            use_server_skin: false,
+            multicore_boot_booster: true,
             total_play_seconds: 0,
             session_count: 0,
             crash_count: 0,

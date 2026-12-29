@@ -318,6 +318,74 @@ fn render_account_preview(
             }
         });
 
+        if sel_acct.account_type == AccountType::Offline
+            && sel_acct
+                .custom_skin_path
+                .as_ref()
+                .is_some_and(|p| p.is_file())
+        {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if app.accounts.server_skin_uploading {
+                    ui.spinner();
+                    ui.label(app.i18n.tr(
+                        "Đang tạo lệnh /skin cho máy chủ...",
+                        "Generating /skin command for server...",
+                    ));
+                } else if secondary_icon_button(
+                    ui,
+                    VectorIcon::Upload,
+                    app.i18n
+                        .tr("Lấy lệnh /skin cho server", "Get /skin Command for Server"),
+                )
+                .on_hover_text(app.i18n.tr(
+                    "Tải skin lên để nhận lệnh /skin dán vào khung chat máy chủ chơi mạng.",
+                    "Upload this skin to get a /skin command to paste in multiplayer server chat.",
+                ))
+                .clicked()
+                {
+                    app.generate_selected_account_server_skin_command();
+                }
+            });
+
+            if let Some((ref cmd_acct_id, ref cmd_text)) = app.accounts.server_skin_command {
+                if cmd_acct_id == &sel_acct.id {
+                    let cmd_clone = cmd_text.clone();
+                    ui.add_space(4.0);
+                    rpg_slot_well(ui, Margin::same(8), |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let mut display = cmd_clone.clone();
+                            let edit_w = (ui.available_width() - 96.0).max(120.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut display)
+                                    .font(egui::TextStyle::Monospace)
+                                    .interactive(true)
+                                    .desired_width(edit_w),
+                            );
+                            if secondary_icon_button(
+                                ui,
+                                VectorIcon::Copy,
+                                app.i18n.tr("Sao chép", "Copy"),
+                            )
+                            .clicked()
+                            {
+                                app.copy_text_with_toast(ui.ctx(), cmd_clone.clone());
+                            }
+                        });
+                        ui.label(
+                            RichText::new(app.i18n.tr(
+                                "Dán vào chat server (nhớ bật 'Dùng skin từ máy chủ' ở Cài đặt chung).",
+                                "Paste in server chat (enable 'Use server skin' in Profile General Settings).",
+                            ))
+                            .size(11.0)
+                            .weak(),
+                        );
+                    });
+                }
+            }
+        }
+
         if let Some(ref model_path) = sel_acct.custom_model_path {
             ui.add_space(4.0);
             let engine = sel_acct.custom_model_engine;

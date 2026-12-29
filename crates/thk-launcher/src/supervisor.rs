@@ -3,7 +3,7 @@ use crate::loaders::prepare_loader_patch;
 use crate::mobile_jvm::{run_android_jvm_session, MobileSessionHandle};
 use crate::player_model::prepare_and_inject_custom_player_model;
 use crate::vanilla::{
-    evaluate_rules, library_dedup_key, prepare_vanilla_files_with_natives,
+    evaluate_rules, library_dedup_key, prepare_vanilla_files_with_options,
     resolve_vanilla_version_json, MojangRule, VanillaVersionJson,
 };
 use serde_json::Value;
@@ -362,46 +362,93 @@ impl InstanceSupervisor {
             line: rt_log_line,
         });
 
+        let gpu_pref_java = java_install.path.clone();
+        let gpu_pref_task = tokio::spawn(async move {
+            apply_windows_discrete_gpu_preference(&gpu_pref_java).await;
+        });
+
         let isolated_natives_dir = req
             .profile
             .instance_path
             .join(format!(".thk-natives-{}", uuid::Uuid::new_v4()));
         let mut natives_guard = IsolatedNativesGuard::new(isolated_natives_dir.clone());
 
-        let mut vanilla = prepare_vanilla_files_with_natives(
-            &self.downloader,
-            &self.paths,
-            &version_json,
-            Some(isolated_natives_dir),
-            Some(cancel.clone()),
-            emit_progress.clone(),
-        )
-        .await?;
-
-        if vanilla.map_to_resources {
-            if let Some(ref vdir) = vanilla.virtual_assets_dir {
-                let src_root = vdir.clone();
-                let dst_root = req.profile.instance_path.join("resources");
-                tokio::task::spawn_blocking(move || {
-                    copy_missing_tree_sync(&src_root, &dst_root);
-                })
-                .await
-                .ok();
+        let multicore_boost = req.profile.multicore_boot_booster && !cfg!(target_os = "android");
+        let (mut vanilla, loader_patch) = if multicore_boost
+            && matches!(req.profile.loader, LoaderType::Fabric | LoaderType::Quilt)
+        {
+            let (van, patch) = tokio::try_join!(
+                prepare_vanilla_files_with_options(
+                    &self.downloader,
+                    &self.paths,
+                    &version_json,
+                    Some(isolated_natives_dir),
+                    true,
+                    Some(cancel.clone()),
+                    emit_progress.clone(),
+                ),
+                prepare_loader_patch(
+                    &self.downloader,
+                    &self.paths,
+                    req.profile.loader,
+                    &req.profile.game_version,
+                    req.profile.loader_version.as_deref(),
+                    Path::new(""),
+                    &java_install.path,
+                    Some(cancel.clone()),
+                    emit_progress.clone(),
+                ),
+            )?;
+            if van.map_to_resources {
+                if let Some(ref vdir) = van.virtual_assets_dir {
+                    let src_root = vdir.clone();
+                    let dst_root = req.profile.instance_path.join("resources");
+                    tokio::task::spawn_blocking(move || {
+                        copy_missing_tree_sync(&src_root, &dst_root);
+                    })
+                    .await
+                    .ok();
+                }
             }
-        }
+            (van, patch)
+        } else {
+            let van = prepare_vanilla_files_with_options(
+                &self.downloader,
+                &self.paths,
+                &version_json,
+                Some(isolated_natives_dir),
+                multicore_boost,
+                Some(cancel.clone()),
+                emit_progress.clone(),
+            )
+            .await?;
 
-        let loader_patch = prepare_loader_patch(
-            &self.downloader,
-            &self.paths,
-            req.profile.loader,
-            &req.profile.game_version,
-            req.profile.loader_version.as_deref(),
-            &vanilla.client_jar,
-            &java_install.path,
-            Some(cancel.clone()),
-            emit_progress.clone(),
-        )
-        .await?;
+            if van.map_to_resources {
+                if let Some(ref vdir) = van.virtual_assets_dir {
+                    let src_root = vdir.clone();
+                    let dst_root = req.profile.instance_path.join("resources");
+                    tokio::task::spawn_blocking(move || {
+                        copy_missing_tree_sync(&src_root, &dst_root);
+                    })
+                    .await
+                    .ok();
+                }
+            }
+
+            let patch = prepare_loader_patch(
+                &self.downloader,
+                &self.paths,
+                req.profile.loader,
+                &req.profile.game_version,
+                req.profile.loader_version.as_deref(),
+                &van.client_jar,
+                &java_install.path,
+                Some(cancel.clone()),
+                emit_progress.clone(),
+            )
+            .await?;
+            (van, patch)
+        };
 
         let allow_auto_perf_mods = req.profile.loader == LoaderType::Fabric
             && req.profile.auto_perf_mods
@@ -452,23 +499,15 @@ impl InstanceSupervisor {
 
         let mut yggdrasil_handle = None;
         let mut authlib_jvm_args = Vec::new();
-        let needs_local_yggdrasil = req.account.account_type == AccountType::Offline
-            && (req.account.skin_variant == SkinVariant::Slim
-                || req
-                    .account
-                    .custom_skin_path
-                    .as_ref()
-                    .is_some_and(|p| p.is_file())
-                || req
-                    .account
-                    .custom_cape_path
-                    .as_ref()
-                    .is_some_and(|p| p.is_file())
-                || req
-                    .account
-                    .custom_elytra_path
-                    .as_ref()
-                    .is_some_and(|p| p.is_file()));
+        let needs_local_yggdrasil = should_start_local_yggdrasil(&req.profile, &req.account);
+        if req.profile.use_server_skin && req.account.account_type == AccountType::Offline {
+            emit_supervisor_log(
+                &logs_buf,
+                &self.events_tx,
+                &key,
+                "[THK] Server skin mode active for this profile (local skin agent disabled for server skin compatibility)".to_string(),
+            );
+        }
 
         if needs_local_yggdrasil {
             match ensure_authlib_injector(&self.downloader, &self.paths).await {
@@ -508,7 +547,7 @@ impl InstanceSupervisor {
             }
         }
 
-        apply_windows_discrete_gpu_preference(&java_install.path).await;
+        let _ = gpu_pref_task.await;
 
         let mut include_client_jar = true;
         let mut main_class = vanilla.version_json.main_class.clone();
@@ -606,6 +645,29 @@ impl InstanceSupervisor {
             return Ok(());
         }
 
+        if multicore_boost {
+            let cores = detected_cpu_cores();
+            if cores >= 2 {
+                let plan = compute_multicore_boot_plan(cores);
+                let xms_mb =
+                    compute_initial_heap_mb(req.profile.ram_mb, java_install.major_version, true);
+                emit_supervisor_log(
+                    &logs_buf,
+                    &self.events_tx,
+                    &key,
+                    format!(
+                        "[THK] Multi-Core Boot Booster active ({} CPU threads -> Worker={}, JIT={}, GC={}/{}, Xms={}M)",
+                        plan.cores,
+                        plan.worker_threads,
+                        plan.jit_threads,
+                        plan.parallel_gc,
+                        plan.conc_gc,
+                        xms_mb
+                    ),
+                );
+            }
+        }
+
         let full_args = build_full_jvm_and_game_args(
             &req.profile,
             &req.account,
@@ -631,7 +693,7 @@ impl InstanceSupervisor {
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
-            let flags = if req.high_process_priority {
+            let flags = if req.high_process_priority || req.profile.multicore_boot_booster {
                 CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS
             } else {
                 CREATE_NO_WINDOW
@@ -896,6 +958,122 @@ pub(crate) fn default_client_jvm_flags(
     flags
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MultiCoreBootPlan {
+    pub cores: usize,
+    pub worker_threads: usize,
+    pub jit_threads: usize,
+    pub parallel_gc: usize,
+    pub conc_gc: usize,
+}
+
+pub(crate) fn detected_cpu_cores() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .max(1)
+}
+
+pub(crate) fn compute_multicore_boot_plan(cores: usize) -> MultiCoreBootPlan {
+    let cores = cores.max(1);
+    let worker_threads = if cores <= 1 {
+        1
+    } else {
+        cores.saturating_sub(1).clamp(2, 16)
+    };
+    let jit_threads = if cores >= 4 {
+        ((cores * 2) / 3).clamp(3, 12)
+    } else {
+        2
+    };
+    let parallel_gc = if cores <= 1 { 1 } else { cores.clamp(2, 16) };
+    let conc_gc = (parallel_gc / 3).clamp(1, parallel_gc.min(6));
+    MultiCoreBootPlan {
+        cores,
+        worker_threads,
+        jit_threads,
+        parallel_gc,
+        conc_gc,
+    }
+}
+
+pub(crate) fn compute_initial_heap_mb(ram_mb: u32, java_major: u32, multicore_boost: bool) -> u32 {
+    let ram_mb = ram_mb.max(1024);
+    if multicore_boost && java_major >= 17 && !cfg!(target_os = "android") && ram_mb >= 4096 {
+        (ram_mb / 2).min(2048)
+    } else if ram_mb >= 2048 {
+        1024
+    } else {
+        512
+    }
+}
+
+pub(crate) fn multicore_boot_booster_jvm_flags(
+    java_major: u32,
+    cores: usize,
+    user_jvm_args: &str,
+) -> Vec<String> {
+    if cfg!(target_os = "android") || java_major == 0 || cores < 2 {
+        return Vec::new();
+    }
+
+    let plan = compute_multicore_boot_plan(cores);
+    let user_tokens: Vec<&str> = user_jvm_args.split_whitespace().collect();
+    let has_flag = |flag_name: &str| {
+        let pos = format!("-XX:+{flag_name}");
+        let neg = format!("-XX:-{flag_name}");
+        let kv = format!("-XX:{flag_name}=");
+        user_tokens
+            .iter()
+            .any(|t| *t == pos || *t == neg || t.starts_with(&kv))
+    };
+    let has_prop = |prop_name: &str| {
+        let prefix = format!("-D{prop_name}=");
+        user_tokens.iter().any(|t| t.starts_with(&prefix))
+    };
+    let has_custom_gc = user_tokens
+        .iter()
+        .any(|t| (t.starts_with("-XX:+Use") && t.ends_with("GC")) || *t == "-XX:-UseG1GC");
+
+    let mut flags = Vec::new();
+    if !has_prop("max.bg.threads") {
+        flags.push(format!("-Dmax.bg.threads={}", plan.worker_threads));
+    }
+    if !has_prop("java.util.concurrent.ForkJoinPool.common.parallelism") {
+        flags.push(format!(
+            "-Djava.util.concurrent.ForkJoinPool.common.parallelism={}",
+            plan.worker_threads
+        ));
+    }
+
+    if java_major >= 17 {
+        if !has_flag("AlwaysActAsServerClassMachine") {
+            flags.push("-XX:+AlwaysActAsServerClassMachine".to_string());
+        }
+        if !has_flag("TieredCompilation") {
+            flags.push("-XX:+TieredCompilation".to_string());
+        }
+        if cores >= 4 && !has_flag("CICompilerCount") {
+            flags.push(format!("-XX:CICompilerCount={}", plan.jit_threads));
+        }
+        if !has_flag("PerfDisableSharedMem") {
+            flags.push("-XX:+PerfDisableSharedMem".to_string());
+        }
+        if !has_custom_gc {
+            if !has_flag("ParallelGCThreads") {
+                flags.push(format!("-XX:ParallelGCThreads={}", plan.parallel_gc));
+            }
+            if !has_flag("ConcGCThreads") {
+                flags.push(format!("-XX:ConcGCThreads={}", plan.conc_gc));
+            }
+            if !has_flag("G1ConcRefinementThreads") {
+                flags.push(format!("-XX:G1ConcRefinementThreads={}", plan.parallel_gc));
+            }
+        }
+    }
+    flags
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_full_jvm_and_game_args(
     profile: &GameProfile,
@@ -923,13 +1101,20 @@ pub(crate) fn build_full_jvm_and_game_args(
     let classpath_str = cp_entries.join(cp_sep);
 
     let ram_mb = profile.ram_mb.max(1024);
-    let xms_mb = if ram_mb >= 2048 { 1024 } else { 512 };
+    let xms_mb = compute_initial_heap_mb(ram_mb, java_major, profile.multicore_boot_booster);
     let mut args = vec![format!("-Xmx{ram_mb}M"), format!("-Xms{xms_mb}M")];
     args.extend(default_client_jvm_flags(
         java_major,
         ram_mb,
         &profile.jvm_args,
     ));
+    if profile.multicore_boot_booster {
+        args.extend(multicore_boot_booster_jvm_flags(
+            java_major,
+            detected_cpu_cores(),
+            &profile.jvm_args,
+        ));
+    }
 
     // Preserve BOTH user-configured JVM arguments AND loader JVM arguments!
     for token in profile.jvm_args.split_whitespace() {
@@ -1235,3 +1420,169 @@ async fn apply_windows_discrete_gpu_preference(java_bin: &Path) {
 
 #[cfg(not(windows))]
 async fn apply_windows_discrete_gpu_preference(_java_bin: &Path) {}
+
+pub fn should_start_local_yggdrasil(
+    profile: &thk_core::models::GameProfile,
+    account: &thk_core::models::Account,
+) -> bool {
+    if profile.use_server_skin || account.account_type != AccountType::Offline {
+        return false;
+    }
+    account.skin_variant == SkinVariant::Slim
+        || account
+            .custom_skin_path
+            .as_ref()
+            .is_some_and(|p| p.is_file())
+        || account
+            .custom_cape_path
+            .as_ref()
+            .is_some_and(|p| p.is_file())
+        || account
+            .custom_elytra_path
+            .as_ref()
+            .is_some_and(|p| p.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thk_core::models::{Account, GameProfile, LoaderType};
+
+    fn sample_profile(use_server_skin: bool) -> GameProfile {
+        GameProfile {
+            id: "srv-skin-test".into(),
+            name: "Prominence II".into(),
+            game_version: "26.4.1".into(),
+            loader: LoaderType::Fabric,
+            loader_version: Some("0.20.1".into()),
+            instance_path: PathBuf::from("instances/prominence"),
+            is_custom_path: false,
+            ram_mb: 5120,
+            java_path: None,
+            jvm_args: String::new(),
+            auto_perf_mods: false,
+            icon_url: None,
+            window_width: None,
+            window_height: None,
+            fullscreen: false,
+            use_server_skin,
+            multicore_boot_booster: true,
+            total_play_seconds: 0,
+            session_count: 0,
+            crash_count: 0,
+            last_played_at: None,
+            created_at: 0,
+        }
+    }
+
+    fn sample_account(account_type: AccountType, skin_variant: SkinVariant) -> Account {
+        Account {
+            id: "acct-1".into(),
+            username: "TriHienKun".into(),
+            uuid: "08020636-edea-3f99-a95e-55c88555494d".into(),
+            account_type,
+            skin_variant,
+            skin_url: None,
+            cape_url: None,
+            custom_skin_path: None,
+            custom_cape_path: None,
+            custom_elytra_path: None,
+            custom_model_path: None,
+            custom_model_engine: None,
+            token_expires_at: None,
+            oauth_client_id: None,
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn use_server_skin_disables_local_yggdrasil_for_offline_accounts() {
+        let local_prof = sample_profile(false);
+        let server_prof = sample_profile(true);
+
+        let slim_offline = sample_account(AccountType::Offline, SkinVariant::Slim);
+        assert!(should_start_local_yggdrasil(&local_prof, &slim_offline));
+        assert!(!should_start_local_yggdrasil(&server_prof, &slim_offline));
+
+        let tmp_skin =
+            std::env::temp_dir().join(format!("thk-skin-gate-{}.png", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp_skin, b"png").unwrap();
+
+        let mut wide_custom = sample_account(AccountType::Offline, SkinVariant::Wide);
+        assert!(!should_start_local_yggdrasil(&local_prof, &wide_custom));
+        wide_custom.custom_skin_path = Some(tmp_skin.clone());
+        assert!(should_start_local_yggdrasil(&local_prof, &wide_custom));
+        assert!(!should_start_local_yggdrasil(&server_prof, &wide_custom));
+
+        let mut ms_acct = sample_account(AccountType::Microsoft, SkinVariant::Slim);
+        ms_acct.custom_skin_path = Some(tmp_skin.clone());
+        assert!(!should_start_local_yggdrasil(&local_prof, &ms_acct));
+        assert!(!should_start_local_yggdrasil(&server_prof, &ms_acct));
+
+        let _ = std::fs::remove_file(&tmp_skin);
+    }
+
+    #[test]
+    fn multicore_boot_booster_scales_threads_safely_and_respects_overrides() {
+        for cores in [1usize, 2, 4, 6, 8, 12, 16, 24, 32] {
+            let plan = compute_multicore_boot_plan(cores);
+            assert!(plan.conc_gc <= plan.parallel_gc);
+            assert!(plan.jit_threads >= 2 && plan.jit_threads <= 12);
+            assert!(plan.worker_threads >= 1 && plan.worker_threads <= 16);
+        }
+
+        let plan12 = compute_multicore_boot_plan(12);
+        assert_eq!(plan12.worker_threads, 11);
+        assert_eq!(plan12.jit_threads, 8);
+        assert_eq!(plan12.parallel_gc, 12);
+        assert_eq!(plan12.conc_gc, 4);
+
+        let flags12 = multicore_boot_booster_jvm_flags(25, 12, "");
+        assert!(flags12.contains(&"-Dmax.bg.threads=11".to_string()));
+        assert!(flags12
+            .contains(&"-Djava.util.concurrent.ForkJoinPool.common.parallelism=11".to_string()));
+        assert!(flags12.contains(&"-XX:+AlwaysActAsServerClassMachine".to_string()));
+        assert!(flags12.contains(&"-XX:+TieredCompilation".to_string()));
+        assert!(flags12.contains(&"-XX:CICompilerCount=8".to_string()));
+        assert!(flags12.contains(&"-XX:+PerfDisableSharedMem".to_string()));
+        assert!(flags12.contains(&"-XX:ParallelGCThreads=12".to_string()));
+        assert!(flags12.contains(&"-XX:ConcGCThreads=4".to_string()));
+        assert!(flags12.contains(&"-XX:G1ConcRefinementThreads=12".to_string()));
+
+        // Java 8 still receives safe Minecraft / ForkJoinPool worker properties without Java 17+ G1 flags
+        let flags_j8 = multicore_boot_booster_jvm_flags(8, 12, "");
+        assert!(flags_j8.contains(&"-Dmax.bg.threads=11".to_string()));
+        assert!(!flags_j8.iter().any(|f| f.starts_with("-XX:")));
+
+        // Java 0 (mobile builder path) and 1-core CPUs emit nothing
+        assert!(multicore_boot_booster_jvm_flags(0, 12, "").is_empty());
+        assert!(multicore_boot_booster_jvm_flags(25, 1, "").is_empty());
+
+        // Custom GC and manual user overrides are honored cleanly
+        let custom_override = multicore_boot_booster_jvm_flags(
+            25,
+            12,
+            "-XX:+UseZGC -XX:CICompilerCount=6 -Dmax.bg.threads=4 -XX:-PerfDisableSharedMem",
+        );
+        assert!(!custom_override
+            .iter()
+            .any(|f| f.starts_with("-Dmax.bg.threads=")));
+        assert!(!custom_override
+            .iter()
+            .any(|f| f.starts_with("-XX:CICompilerCount=")));
+        assert!(!custom_override
+            .iter()
+            .any(|f| f.contains("PerfDisableSharedMem")));
+        assert!(!custom_override
+            .iter()
+            .any(|f| f.starts_with("-XX:ParallelGCThreads=")));
+        assert!(!custom_override
+            .iter()
+            .any(|f| f.starts_with("-XX:G1ConcRefinementThreads=")));
+
+        assert_eq!(compute_initial_heap_mb(5120, 25, true), 2048);
+        assert_eq!(compute_initial_heap_mb(5120, 25, false), 1024);
+        assert_eq!(compute_initial_heap_mb(2048, 25, true), 1024);
+        assert_eq!(compute_initial_heap_mb(1024, 25, true), 512);
+    }
+}

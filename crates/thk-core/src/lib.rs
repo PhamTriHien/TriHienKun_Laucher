@@ -132,6 +132,8 @@ mod tests {
             window_width: Some(1600),
             window_height: Some(900),
             fullscreen: false,
+            use_server_skin: false,
+            multicore_boot_booster: true,
             total_play_seconds: 0,
             session_count: 0,
             crash_count: 0,
@@ -246,12 +248,21 @@ mod tests {
                     token_expires_at INTEGER,
                     created_at INTEGER NOT NULL
                 );
+                INSERT INTO profiles (
+                    id, name, game_version, loader, instance_path, created_at
+                ) VALUES (
+                    'p-preexisting', 'Preexisting V1', '1.20.1', 'fabric', 'instances/pre', 1700000000
+                );
                 ",
             )
             .unwrap();
         }
 
         let db = Database::open(&db_file).unwrap();
+        let pre = db.get_profile("p-preexisting").unwrap().unwrap();
+        assert!(!pre.use_server_skin);
+        assert!(pre.multicore_boot_booster);
+
         let prof = GameProfile {
             id: "p-legacy".into(),
             name: "Legacy Migrated".into(),
@@ -268,6 +279,8 @@ mod tests {
             window_width: Some(1920),
             window_height: Some(1080),
             fullscreen: true,
+            use_server_skin: true,
+            multicore_boot_booster: false,
             total_play_seconds: 0,
             session_count: 0,
             crash_count: 0,
@@ -279,6 +292,8 @@ mod tests {
         assert_eq!(loaded.window_width, Some(1920));
         assert_eq!(loaded.window_height, Some(1080));
         assert!(loaded.fullscreen);
+        assert!(loaded.use_server_skin);
+        assert!(!loaded.multicore_boot_booster);
 
         let rec = crate::models::InstalledContentRecord {
             profile_id: "p-legacy".into(),
@@ -372,6 +387,8 @@ mod tests {
             window_width: None,
             window_height: None,
             fullscreen: false,
+            use_server_skin: false,
+            multicore_boot_booster: true,
             total_play_seconds: 0,
             session_count: 0,
             crash_count: 0,

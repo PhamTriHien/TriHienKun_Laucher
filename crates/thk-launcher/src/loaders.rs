@@ -514,8 +514,18 @@ where
     let (lib_paths, tasks) =
         collect_loader_library_tasks(&prof.libraries, &paths.libraries_dir, default_maven)?;
 
+    let lib_conc = std::thread::available_parallelism()
+        .map(|n| (n.get() * 2).clamp(8, 24))
+        .unwrap_or(8);
+
     downloader
-        .download_batch(&format!("{label} Libraries"), tasks, 8, cancel, on_progress)
+        .download_batch(
+            &format!("{label} Libraries"),
+            tasks,
+            lib_conc,
+            cancel,
+            on_progress,
+        )
         .await?;
 
     let ver_id = prof.id.unwrap_or_else(|| label.to_ascii_lowercase());

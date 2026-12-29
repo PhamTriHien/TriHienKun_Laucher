@@ -16,7 +16,8 @@ use thk_auth::{
     build_desktop_auth_challenge, complete_desktop_auth_challenge, create_offline_account,
     force_refresh_account_session, login_with_loopback_pkce, poll_device_code_login,
     reset_mojang_skin, start_device_code_login, sync_mojang_profile, upload_mojang_skin,
-    DesktopAuthChallenge, DeviceCodeSession, TokenStore,
+    upload_skin_to_mineskin, DesktopAuthChallenge, DeviceCodeSession, MineSkinUploadResult,
+    TokenStore,
 };
 use thk_core::archive::read_zip_entry_bytes;
 use thk_core::hash::sha1_bytes;
@@ -445,6 +446,10 @@ pub enum AppAsyncEvent {
     RemoteAccountTextureCached {
         cache_key: String,
     },
+    ServerSkinCommandReady {
+        account_id: String,
+        result: Result<MineSkinUploadResult, String>,
+    },
     JavaScanCompleted(Vec<JavaInstallation>),
     JavaDistroPackagesLoaded {
         distro: JavaDistroKind,
@@ -688,6 +693,8 @@ pub struct ProfileEditDraft {
     pub window_width: u32,
     pub window_height: u32,
     pub fullscreen: bool,
+    pub use_server_skin: bool,
+    pub multicore_boot_booster: bool,
 }
 
 impl Default for ProfileEditDraft {
@@ -703,6 +710,8 @@ impl Default for ProfileEditDraft {
             window_width: 1600,
             window_height: 900,
             fullscreen: false,
+            use_server_skin: false,
+            multicore_boot_booster: true,
         }
     }
 }
@@ -1165,6 +1174,8 @@ pub struct AccountsViewState {
     pub last_back_mode_account_id: Option<String>,
     pub remote_tex_fetching: HashSet<String>,
     pub synced_profile_ids: HashSet<String>,
+    pub server_skin_uploading: bool,
+    pub server_skin_command: Option<(String, String)>,
 }
 
 impl Default for AccountsViewState {
@@ -1185,6 +1196,8 @@ impl Default for AccountsViewState {
             last_back_mode_account_id: None,
             remote_tex_fetching: HashSet::new(),
             synced_profile_ids: HashSet::new(),
+            server_skin_uploading: false,
+            server_skin_command: None,
         }
     }
 }
@@ -2898,6 +2911,8 @@ impl LauncherAppState {
                 window_width: p.window_width.unwrap_or(1600),
                 window_height: p.window_height.unwrap_or(900),
                 fullscreen: p.fullscreen,
+                use_server_skin: p.use_server_skin,
+                multicore_boot_booster: p.multicore_boot_booster,
             };
         }
     }
@@ -2935,6 +2950,8 @@ impl LauncherAppState {
             prof.window_height = None;
         }
         prof.fullscreen = self.home.edit_draft.fullscreen;
+        prof.use_server_skin = self.home.edit_draft.use_server_skin;
+        prof.multicore_boot_booster = self.home.edit_draft.multicore_boot_booster;
 
         match self.db.upsert_profile(&prof) {
             Ok(()) => {
@@ -2995,6 +3012,8 @@ impl LauncherAppState {
                     window_width: src.window_width,
                     window_height: src.window_height,
                     fullscreen: src.fullscreen,
+                    use_server_skin: src.use_server_skin,
+                    multicore_boot_booster: src.multicore_boot_booster,
                     total_play_seconds: 0,
                     session_count: 0,
                     crash_count: 0,
@@ -3456,6 +3475,8 @@ impl LauncherAppState {
             window_width: None,
             window_height: None,
             fullscreen: false,
+            use_server_skin: false,
+            multicore_boot_booster: true,
             total_play_seconds: 0,
             session_count: 0,
             crash_count: 0,
@@ -9263,6 +9284,14 @@ impl LauncherAppState {
         };
         let _ = TokenStore::delete_tokens(&acct.id);
         let _ = self.db.delete_account(&acct.id);
+        if self
+            .accounts
+            .server_skin_command
+            .as_ref()
+            .is_some_and(|(id, _)| id == &acct.id)
+        {
+            self.accounts.server_skin_command = None;
+        }
         self.accounts.accounts = self.db.list_accounts().unwrap_or_default();
         self.accounts.selected_account_id = self.accounts.accounts.first().map(|a| a.id.clone());
         self.accounts.loaded_viewport_key.clear();
@@ -9279,6 +9308,14 @@ impl LauncherAppState {
             return;
         };
         acct.skin_variant = variant;
+        if self
+            .accounts
+            .server_skin_command
+            .as_ref()
+            .is_some_and(|(id, _)| id == &acct.id)
+        {
+            self.accounts.server_skin_command = None;
+        }
         if self.db.upsert_account(&acct).is_ok() {
             self.accounts.accounts = self.db.list_accounts().unwrap_or_default();
             if let Some(vp) = self.accounts.skin_viewport.as_mut() {
@@ -9435,6 +9472,14 @@ impl LauncherAppState {
             let _ = std::fs::remove_file(p);
         }
         acct.custom_model_engine = None;
+        if self
+            .accounts
+            .server_skin_command
+            .as_ref()
+            .is_some_and(|(id, _)| id == &acct.id)
+        {
+            self.accounts.server_skin_command = None;
+        }
         let _ = self.db.upsert_account(&acct);
         self.accounts.accounts = self.db.list_accounts().unwrap_or_default();
         self.accounts.loaded_viewport_key.clear();
@@ -9465,6 +9510,14 @@ impl LauncherAppState {
             let _ = std::fs::remove_file(p);
         }
         acct.custom_model_engine = None;
+        if self
+            .accounts
+            .server_skin_command
+            .as_ref()
+            .is_some_and(|(id, _)| id == &acct.id)
+        {
+            self.accounts.server_skin_command = None;
+        }
         let _ = self.db.upsert_account(&acct);
         self.accounts.accounts = self.db.list_accounts().unwrap_or_default();
         self.accounts.loaded_viewport_key.clear();
@@ -9526,6 +9579,46 @@ impl LauncherAppState {
                 .to_string();
             self.push_toast(ToastKind::Info, msg);
         }
+    }
+
+    pub fn generate_selected_account_server_skin_command(&mut self) {
+        if self.accounts.server_skin_uploading {
+            return;
+        }
+        let Some(acct) = self.selected_account().cloned() else {
+            return;
+        };
+        if acct.account_type != AccountType::Offline {
+            return;
+        }
+        let Some(skin_path) = acct.custom_skin_path.clone().filter(|p| p.is_file()) else {
+            let msg = self
+                .i18n
+                .tr(
+                    "Hãy chọn tệp Skin (.png) trước khi tạo lệnh /skin.",
+                    "Select a custom Skin (.png) file before generating a /skin command.",
+                )
+                .to_string();
+            self.push_toast(ToastKind::Info, msg);
+            return;
+        };
+
+        self.accounts.server_skin_uploading = true;
+        let account_id = acct.id.clone();
+        let variant = acct.skin_variant;
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+
+        self.rt.spawn(async move {
+            let result = match tokio::fs::read(&skin_path).await {
+                Ok(bytes) => upload_skin_to_mineskin(&bytes, variant)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(AppAsyncEvent::ServerSkinCommandReady { account_id, result });
+            ctx.request_repaint();
+        });
     }
 
     pub fn sync_3d_viewport_textures(&mut self, render_state: Option<&egui_wgpu::RenderState>) {
@@ -10994,6 +11087,8 @@ impl LauncherAppState {
             window_width: None,
             window_height: None,
             fullscreen: false,
+            use_server_skin: false,
+            multicore_boot_booster: true,
             total_play_seconds: 0,
             session_count: 0,
             crash_count: 0,
@@ -12680,6 +12775,15 @@ impl LauncherAppState {
                     self.push_toast(ToastKind::Error, err);
                 }
                 AppAsyncEvent::AccountTextureSaved { account, slot } => {
+                    if matches!(slot, TextureSlot::Skin)
+                        && self
+                            .accounts
+                            .server_skin_command
+                            .as_ref()
+                            .is_some_and(|(id, _)| id == &account.id)
+                    {
+                        self.accounts.server_skin_command = None;
+                    }
                     self.accounts.accounts = self.db.list_accounts().unwrap_or_default();
                     self.accounts.loaded_viewport_key.clear();
                     if let Some(vp) = self.accounts.skin_viewport.as_mut() {
@@ -12738,6 +12842,32 @@ impl LauncherAppState {
                 AppAsyncEvent::RemoteAccountTextureCached { cache_key } => {
                     self.accounts.remote_tex_fetching.remove(&cache_key);
                     self.accounts.loaded_viewport_key.clear();
+                }
+                AppAsyncEvent::ServerSkinCommandReady { account_id, result } => {
+                    self.accounts.server_skin_uploading = false;
+                    match result {
+                        Ok(res) => {
+                            crate::dialogs::sync_clipboard_text(&self.egui_ctx, &res.skin_command);
+                            self.accounts.server_skin_command =
+                                Some((account_id, res.skin_command));
+                            let msg = self
+                                .i18n
+                                .tr(
+                                    "Đã tạo và sao chép lệnh /skin! Dán vào khung chat trên server để áp dụng.",
+                                    "Generated and copied /skin command! Paste it in server chat to apply.",
+                                )
+                                .to_string();
+                            self.push_toast(ToastKind::Success, msg);
+                        }
+                        Err(err) => {
+                            let msg = if self.settings.language == Language::Vi {
+                                format!("Không thể tạo lệnh /skin cho server: {err}")
+                            } else {
+                                format!("Failed to generate server /skin command: {err}")
+                            };
+                            self.push_toast(ToastKind::Error, msg);
+                        }
+                    }
                 }
                 AppAsyncEvent::JavaScanCompleted(list) => {
                     self.java_modal.installed = list;
@@ -13739,6 +13869,8 @@ pub(crate) fn build_profile_from_imported_pack(
         window_width: None,
         window_height: None,
         fullscreen: false,
+        use_server_skin: false,
+        multicore_boot_booster: true,
         total_play_seconds: 0,
         session_count: 0,
         crash_count: 0,

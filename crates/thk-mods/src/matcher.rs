@@ -1053,6 +1053,8 @@ where
         window_width: None,
         window_height: None,
         fullscreen: false,
+        use_server_skin: false,
+        multicore_boot_booster: true,
         total_play_seconds: 0,
         session_count: 0,
         crash_count: 0,

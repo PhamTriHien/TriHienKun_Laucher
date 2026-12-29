@@ -63,7 +63,7 @@ PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 ```
 
-Sau khi thực thi `CREATE TABLE IF NOT EXISTS` và khởi tạo các `TRIGGER` dọn dẹp dữ liệu liên kết, hàm `ensure_column` kiểm tra `PRAGMA table_info(...)` để tự động bổ sung các cột mới (`window_width`, `window_height`, `fullscreen` trên bảng `profiles`; `cape_url`, `oauth_client_id` trên bảng `accounts`) một cách bất biến (`idempotent`) đối với các cơ sở dữ liệu tạo từ phiên bản trước.
+Sau khi thực thi `CREATE TABLE IF NOT EXISTS` và khởi tạo các `TRIGGER` dọn dẹp dữ liệu liên kết, hàm `ensure_column` kiểm tra `PRAGMA table_info(...)` để tự động bổ sung các cột mới (`window_width`, `window_height`, `fullscreen`, `use_server_skin`, `multicore_boot_booster` trên bảng `profiles`; `cape_url`, `oauth_client_id`, `custom_model_path`, `custom_model_engine` trên bảng `accounts`) một cách bất biến (`idempotent`) đối với các cơ sở dữ liệu tạo từ phiên bản trước.
 
 Khi đọc `kv_state['app_settings']`, `Database::load_settings` áp dụng hai quy tắc bảo toàn cấu hình:
 1. **Không tự xóa cấu hình khi JSON hỏng**: Nếu chuỗi JSON trong `app_settings` không giải mã được, hàm trả về lỗi `ThkError::Json` để `LauncherAppState::initialize` dừng khởi chạy và hiện hộp thoại báo lỗi thay vì âm thầm ghi đè cấu hình của người dùng bằng giá trị mặc định.
@@ -103,6 +103,8 @@ CREATE TABLE IF NOT EXISTS profiles (
     window_width        INTEGER,                     -- Chiều rộng cửa sổ game tùy chỉnh (px)
     window_height       INTEGER,                     -- Chiều cao cửa sổ game tùy chỉnh (px)
     fullscreen          INTEGER NOT NULL DEFAULT 0,  -- 1: Khởi chạy toàn màn hình (--fullscreen)
+    use_server_skin     INTEGER NOT NULL DEFAULT 0,  -- 1: Tắt agent skin cục bộ để ưu tiên skin từ máy chủ chơi mạng (SkinsRestorer)
+    multicore_boot_booster INTEGER NOT NULL DEFAULT 1, -- 1: Bật tăng tốc chuẩn bị tài nguyên & khởi động JVM đa nhân (Multi-Core Boot Booster)
     total_play_seconds  INTEGER NOT NULL DEFAULT 0,
     session_count       INTEGER NOT NULL DEFAULT 0,
     crash_count         INTEGER NOT NULL DEFAULT 0,
@@ -111,7 +113,7 @@ CREATE TABLE IF NOT EXISTS profiles (
 );
 ```
 
-> **Cơ chế bảo toàn dữ liệu nguyên tử & Nhân bản Profile**: Câu lệnh `upsert_profile` chỉ cập nhật các cột cấu hình (`name`, `game_version`, `loader`, `loader_version`, `instance_path`, `is_custom_path`, `ram_mb`, `java_path`, `jvm_args`, `auto_perf_mods`, `icon_url`, `window_width`, `window_height`, `fullscreen`), trong khi `record_play_session` cộng dồn trực tiếp trên SQL (`total_play_seconds = total_play_seconds + ?2`, `session_count = session_count + 1`, `crash_count = crash_count + ?3`). Khi nhân bản Profile, `clone_installed_content_for_profile` sao chép toàn bộ bản ghi gói đã cài đặt sang `profile_id` mới.
+> **Cơ chế bảo toàn dữ liệu nguyên tử & Nhân bản Profile**: Câu lệnh `upsert_profile` chỉ cập nhật các cột cấu hình (`name`, `game_version`, `loader`, `loader_version`, `instance_path`, `is_custom_path`, `ram_mb`, `java_path`, `jvm_args`, `auto_perf_mods`, `icon_url`, `window_width`, `window_height`, `fullscreen`, `use_server_skin`, `multicore_boot_booster`), trong khi `record_play_session` cộng dồn trực tiếp trên SQL (`total_play_seconds = total_play_seconds + ?2`, `session_count = session_count + 1`, `crash_count = crash_count + ?3`). Khi nhân bản Profile, `clone_installed_content_for_profile` sao chép toàn bộ bản ghi gói đã cài đặt sang `profile_id` mới.
 
 ### 3.3. Bảng `daily_play_stats`
 Lưu trữ thời lượng chơi theo từng ngày cho biểu đồ phân tích 14 ngày gần nhất; tự động xóa dây chuyền (`ON DELETE CASCADE`) khi xóa Profile.

@@ -71,6 +71,10 @@ pub struct GameProfile {
     pub window_height: Option<u32>,
     #[serde(default)]
     pub fullscreen: bool,
+    #[serde(default)]
+    pub use_server_skin: bool,
+    #[serde(default = "default_true")]
+    pub multicore_boot_booster: bool,
     pub total_play_seconds: u64,
     pub session_count: u32,
     pub crash_count: u32,

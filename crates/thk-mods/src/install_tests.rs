@@ -34,6 +34,8 @@ async fn provider_updates_preserve_old_install_on_failure_or_cancel_and_replace_
                 window_width: None,
                 window_height: None,
                 fullscreen: false,
+                use_server_skin: false,
+                multicore_boot_booster: true,
                 total_play_seconds: 0,
                 session_count: 0,
                 crash_count: 0,

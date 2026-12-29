@@ -251,6 +251,8 @@ fn server_eula_gate_and_delete_modals_require_explicit_confirmation() {
             window_width: None,
             window_height: None,
             fullscreen: false,
+            use_server_skin: false,
+            multicore_boot_booster: true,
             total_play_seconds: 0,
             session_count: 0,
             crash_count: 0,
@@ -1283,6 +1285,8 @@ fn git_pack_modal_default_and_metadata_only_sync_reload() {
             window_width: None,
             window_height: None,
             fullscreen: false,
+            use_server_skin: false,
+            multicore_boot_booster: true,
             total_play_seconds: 0,
             session_count: 0,
             crash_count: 0,
@@ -1732,6 +1736,8 @@ fn mandatory_launcher_and_modpack_updates_block_launch_and_server_start() {
             auto_perf_mods: false,
             icon_url: None,
             fullscreen: false,
+            use_server_skin: false,
+            multicore_boot_booster: true,
             window_width: None,
             window_height: None,
             total_play_seconds: 0,
@@ -1873,5 +1879,99 @@ fn mandatory_launcher_and_modpack_updates_block_launch_and_server_start() {
             .toasts
             .back()
             .is_some_and(|t| t.text.contains("Modpack")));
+    });
+}
+
+#[test]
+fn profile_server_skin_toggle_persists_and_cached_command_invalidates_on_skin_change() {
+    use thk_core::models::{Account, AccountType, SkinVariant};
+
+    with_test_state(|app, root| {
+        let prof_dir = root.join("srv-skin-prof");
+        std::fs::create_dir_all(&prof_dir).unwrap();
+        let prof = GameProfile {
+            id: "srv-skin-p1".into(),
+            name: "Prominence II Server Skin".into(),
+            game_version: "26.4.1".into(),
+            loader: LoaderType::Fabric,
+            loader_version: Some("0.20.1".into()),
+            instance_path: prof_dir,
+            is_custom_path: false,
+            ram_mb: 5120,
+            java_path: None,
+            jvm_args: String::new(),
+            auto_perf_mods: false,
+            icon_url: None,
+            window_width: None,
+            window_height: None,
+            fullscreen: false,
+            use_server_skin: false,
+            multicore_boot_booster: true,
+            total_play_seconds: 0,
+            session_count: 0,
+            crash_count: 0,
+            last_played_at: None,
+            created_at: 10,
+        };
+        app.db.upsert_profile(&prof).unwrap();
+        app.home.profiles = app.db.list_profiles().unwrap();
+        app.home.selected_profile_id = Some(prof.id.clone());
+
+        app.sync_profile_edit_draft();
+        assert!(!app.home.edit_draft.use_server_skin);
+        assert!(app.home.edit_draft.multicore_boot_booster);
+
+        app.home.edit_draft.use_server_skin = true;
+        app.home.edit_draft.multicore_boot_booster = false;
+        app.save_profile_edits();
+        let saved = app.db.get_profile("srv-skin-p1").unwrap().unwrap();
+        assert!(saved.use_server_skin);
+        assert!(!saved.multicore_boot_booster);
+        assert!(app.selected_profile().unwrap().use_server_skin);
+        assert!(!app.selected_profile().unwrap().multicore_boot_booster);
+
+        app.home.edit_draft.use_server_skin = false;
+        app.home.edit_draft.multicore_boot_booster = true;
+        app.save_profile_edits();
+        let saved_back = app.db.get_profile("srv-skin-p1").unwrap().unwrap();
+        assert!(!saved_back.use_server_skin);
+        assert!(saved_back.multicore_boot_booster);
+
+        let skin_file = root.join("custom.png");
+        std::fs::write(&skin_file, b"png").unwrap();
+        let acct = Account {
+            id: "offline-skin-a1".into(),
+            username: "TriHienKun".into(),
+            uuid: "08020636-edea-3f99-a95e-55c88555494d".into(),
+            account_type: AccountType::Offline,
+            skin_variant: SkinVariant::Slim,
+            skin_url: None,
+            cape_url: None,
+            custom_skin_path: Some(skin_file),
+            custom_cape_path: None,
+            custom_elytra_path: None,
+            custom_model_path: None,
+            custom_model_engine: None,
+            token_expires_at: None,
+            oauth_client_id: None,
+            created_at: 10,
+        };
+        app.db.upsert_account(&acct).unwrap();
+        app.accounts.accounts = app.db.list_accounts().unwrap();
+        app.accounts.selected_account_id = Some(acct.id.clone());
+
+        app.accounts.server_skin_command = Some((
+            acct.id.clone(),
+            "/skin url https://textures.minecraft.net/texture/abc slim".into(),
+        ));
+        app.update_selected_account_variant(SkinVariant::Wide);
+        assert!(app.accounts.server_skin_command.is_none());
+
+        app.accounts.server_skin_command = Some((
+            acct.id.clone(),
+            "/skin url https://textures.minecraft.net/texture/abc classic".into(),
+        ));
+        app.reset_selected_account_textures();
+        assert!(app.accounts.server_skin_command.is_none());
     });
 }

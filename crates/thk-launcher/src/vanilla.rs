@@ -192,6 +192,30 @@ pub async fn prepare_vanilla_files_with_natives<F>(
 where
     F: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
 {
+    prepare_vanilla_files_with_options(
+        downloader,
+        paths,
+        version_json,
+        custom_natives_dir,
+        false,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+pub async fn prepare_vanilla_files_with_options<F>(
+    downloader: &DownloadManager,
+    paths: &AppPaths,
+    version_json: &VanillaVersionJson,
+    custom_natives_dir: Option<PathBuf>,
+    multicore_boost: bool,
+    cancel: Option<CancellationToken>,
+    on_progress: F,
+) -> ThkResult<PreparedVanillaAssets>
+where
+    F: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
+{
     let clean_ver = SafePath::validate_single_name(&version_json.id)?;
     let ver_dir = SafePath::resolve_child(&paths.versions_dir, clean_ver)?;
     tokio::fs::create_dir_all(&ver_dir).await?;
@@ -327,11 +351,21 @@ where
         }
     }
 
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .max(1);
+    let lib_conc = if multicore_boost {
+        (cores * 2).clamp(16, 32)
+    } else {
+        10
+    };
+
     downloader
         .download_batch(
             &format!("Libraries & Client ({clean_ver})"),
             jar_and_lib_tasks,
-            10,
+            lib_conc,
             cancel.clone(),
             on_progress.clone(),
         )
@@ -339,16 +373,38 @@ where
 
     if !native_jars.is_empty() {
         let nat_out = natives_dir.clone();
+        let boost_threads = if multicore_boost {
+            cores.clamp(2, 8).min(native_jars.len())
+        } else {
+            1
+        };
         tokio::task::spawn_blocking(move || -> ThkResult<()> {
-            for jar in native_jars {
+            let extract_one = |jar: &Path, out_dir: &Path| {
                 if jar.is_file() {
-                    let _ = extract_zip_filtered(&jar, &nat_out, |entry_name| {
+                    let _ = extract_zip_filtered(jar, out_dir, |entry_name| {
                         !entry_name.starts_with("META-INF/")
                             && (entry_name.ends_with(".dll")
                                 || entry_name.ends_with(".so")
                                 || entry_name.ends_with(".dylib")
                                 || entry_name.ends_with(".jnilib"))
                     });
+                }
+            };
+            if boost_threads > 1 {
+                let chunk_size = native_jars.len().div_ceil(boost_threads).max(1);
+                std::thread::scope(|s| {
+                    for chunk in native_jars.chunks(chunk_size) {
+                        let out_ref = &nat_out;
+                        s.spawn(move || {
+                            for jar in chunk {
+                                extract_one(jar, out_ref);
+                            }
+                        });
+                    }
+                });
+            } else {
+                for jar in &native_jars {
+                    extract_one(jar, &nat_out);
                 }
             }
             Ok(())
@@ -357,8 +413,15 @@ where
         .map_err(|e| ThkError::Process(format!("Native library extraction failed: {e}")))??;
     }
 
-    let (asset_index_id, virtual_assets_dir, map_to_resources) =
-        download_game_assets(downloader, paths, version_json, cancel, on_progress).await?;
+    let (asset_index_id, virtual_assets_dir, map_to_resources) = download_game_assets(
+        downloader,
+        paths,
+        version_json,
+        multicore_boost,
+        cancel,
+        on_progress,
+    )
+    .await?;
 
     Ok(PreparedVanillaAssets {
         version_json: version_json.clone(),
@@ -391,6 +454,7 @@ async fn download_game_assets<F>(
     downloader: &DownloadManager,
     paths: &AppPaths,
     version_json: &VanillaVersionJson,
+    multicore_boost: bool,
     cancel: Option<CancellationToken>,
     on_progress: F,
 ) -> ThkResult<(String, Option<PathBuf>, bool)>
@@ -435,7 +499,14 @@ where
         None
     };
 
-    let mut tasks = Vec::with_capacity(parsed_idx.objects.len());
+    struct AssetCandidate {
+        logical_name: String,
+        hash: String,
+        size: u64,
+        obj_dest: PathBuf,
+    }
+
+    let mut candidates = Vec::with_capacity(parsed_idx.objects.len());
     let mut seen_hashes = std::collections::HashSet::with_capacity(parsed_idx.objects.len());
     let mut virtual_copies = Vec::new();
 
@@ -446,27 +517,77 @@ where
         let prefix = &obj.hash[0..2];
         let obj_dest = SafePath::resolve_child(&objects_dir, format!("{prefix}/{}", obj.hash))?;
 
-        if seen_hashes.insert(obj.hash.clone()) && !obj_dest.is_file() {
-            let url = format!("{MOJANG_RESOURCES_BASE}/{prefix}/{}", obj.hash);
-            let mut t = DownloadTask::new(url, obj_dest.clone());
-            t.expected_sha1 = Some(obj.hash.clone());
-            t.expected_size = Some(obj.size);
-            t.label = logical_name.clone();
-            tasks.push(t);
-        }
-
         if let Some(ref vroot) = virtual_root {
             if let Ok(vdest) = SafePath::resolve_child(vroot, &logical_name) {
-                virtual_copies.push((obj_dest, vdest));
+                virtual_copies.push((obj_dest.clone(), vdest));
             }
         }
+
+        if seen_hashes.insert(obj.hash.clone()) {
+            candidates.push(AssetCandidate {
+                logical_name,
+                hash: obj.hash,
+                size: obj.size,
+                obj_dest,
+            });
+        }
     }
+
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .max(1);
+    let scan_threads = if multicore_boost && candidates.len() > 128 {
+        cores.clamp(2, 8)
+    } else {
+        1
+    };
+
+    let tasks = tokio::task::spawn_blocking(move || -> Vec<DownloadTask> {
+        let to_task = |cand: &AssetCandidate| -> Option<DownloadTask> {
+            if cand.obj_dest.is_file() {
+                return None;
+            }
+            let prefix = &cand.hash[0..2];
+            let url = format!("{MOJANG_RESOURCES_BASE}/{prefix}/{}", cand.hash);
+            let mut t = DownloadTask::new(url, cand.obj_dest.clone());
+            t.expected_sha1 = Some(cand.hash.clone());
+            t.expected_size = Some(cand.size);
+            t.label = cand.logical_name.clone();
+            Some(t)
+        };
+
+        if scan_threads > 1 {
+            let chunk_size = candidates.len().div_ceil(scan_threads).max(1);
+            let chunk_results: Vec<Vec<DownloadTask>> = std::thread::scope(|s| {
+                let handles: Vec<_> = candidates
+                    .chunks(chunk_size)
+                    .map(|chunk| s.spawn(move || chunk.iter().filter_map(to_task).collect()))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+            chunk_results.into_iter().flatten().collect()
+        } else {
+            candidates.iter().filter_map(to_task).collect()
+        }
+    })
+    .await
+    .map_err(|e| ThkError::Process(format!("Asset index scan failed: {e}")))?;
+
+    let asset_conc = if multicore_boost {
+        (cores * 2).clamp(16, 32)
+    } else {
+        16
+    };
 
     downloader
         .download_batch(
             &format!("Game Assets ({clean_id})"),
             tasks,
-            16,
+            asset_conc,
             cancel,
             on_progress,
         )
