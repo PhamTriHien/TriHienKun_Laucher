@@ -26,7 +26,7 @@ fn mineskin_variant_arg(variant: SkinVariant) -> &'static str {
 
 pub fn format_skinsrestorer_command(texture_url: &str, variant: SkinVariant) -> String {
     format!(
-        "/skin url {} {}",
+        "/skin url \"{}\" {}",
         texture_url.trim(),
         mineskin_variant_arg(variant)
     )
@@ -244,14 +244,14 @@ mod tests {
         assert_eq!(slim.variant, SkinVariant::Slim);
         assert_eq!(
             slim.skin_command,
-            "/skin url https://textures.minecraft.net/texture/fc29577effb6bd6b457ec3f13ed0d149b899597570dc83d605d54e4e1e0fd06b slim"
+            "/skin url \"https://textures.minecraft.net/texture/fc29577effb6bd6b457ec3f13ed0d149b899597570dc83d605d54e4e1e0fd06b\" slim"
         );
 
         let wide = parse_mineskin_v2_response(StatusCode::OK, live_body, SkinVariant::Wide)
             .expect("wide response should parse");
         assert_eq!(
             wide.skin_command,
-            "/skin url https://textures.minecraft.net/texture/fc29577effb6bd6b457ec3f13ed0d149b899597570dc83d605d54e4e1e0fd06b classic"
+            "/skin url \"https://textures.minecraft.net/texture/fc29577effb6bd6b457ec3f13ed0d149b899597570dc83d605d54e4e1e0fd06b\" classic"
         );
     }
 
@@ -287,7 +287,7 @@ mod tests {
                 .expect("hash fallback should build mojang texture url");
         assert_eq!(
             from_hash.skin_command,
-            "/skin url https://textures.minecraft.net/texture/abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789 classic"
+            "/skin url \"https://textures.minecraft.net/texture/abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789\" classic"
         );
     }
 
