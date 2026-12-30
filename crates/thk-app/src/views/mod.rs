@@ -149,8 +149,11 @@ pub fn render_root_ui(
         return;
     }
 
-    if app.section != ActiveSection::Accounts
-        && (app.settings.low_ram_mode || app.section != ActiveSection::Home)
+    let game_running = !app.instance_supervisor.running_keys().is_empty();
+    let window_focused = ui.ctx().input(|i| i.focused);
+    if (game_running && !window_focused)
+        || (app.section != ActiveSection::Accounts
+            && (app.settings.low_ram_mode || game_running || app.section != ActiveSection::Home))
     {
         if let Some(vp) = app.accounts.skin_viewport.as_mut() {
             vp.release_offscreen_target(render_state);
@@ -215,7 +218,10 @@ pub fn render_root_ui(
                     panel_rect.bottom() + f32::from(margin.bottom),
                 ),
             );
-            let has_scenic_bg = if let Some((_, ref tex)) = app.custom_bg_tex {
+            let has_scenic_bg = if game_running {
+                app.rpg_backdrop.clear();
+                false
+            } else if let Some((_, ref tex)) = app.custom_bg_tex {
                 app.rpg_backdrop.clear();
                 crate::backdrop::paint_cover_backdrop(ui.painter(), full_bg_rect, tex, 1.0);
                 true

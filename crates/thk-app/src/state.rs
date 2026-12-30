@@ -1519,6 +1519,14 @@ impl LauncherAppState {
             }
             db.set_kv("mobile_free_orientation_v1", Some("1"))?;
         }
+        if db.get_kv("app_settings")?.is_none() && db.get_kv("auto_low_ram_init_v1")?.is_none() {
+            apply_low_ram_host_defaults(
+                &mut settings,
+                thk_core::detect_host_total_ram_mb(),
+                cfg!(target_os = "android"),
+            );
+            db.set_kv("auto_low_ram_init_v1", Some("1"))?;
+        }
         settings.font_scale = thk_core::models::sanitize_font_scale(settings.font_scale);
         settings.mobile_render_scale_pct =
             thk_core::models::sanitize_mobile_render_scale_pct(settings.mobile_render_scale_pct);
@@ -13415,10 +13423,12 @@ impl LauncherAppState {
                         crate::dialogs::sync_mobile_game_surface_front(true);
                     }
                     self.sync_android_keep_alive_service();
-                } else if self.settings.hide_launcher_on_launch {
-                    self.egui_ctx
-                        .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                } else {
                     self.pending_memory_trim = true;
+                    if self.settings.hide_launcher_on_launch {
+                        self.egui_ctx
+                            .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    }
                 }
             }
             LauncherEvent::Exited {
@@ -13445,10 +13455,11 @@ impl LauncherAppState {
                         self.mobile_game.screen_open = false;
                     }
                     self.sync_android_keep_alive_service();
-                } else if self.instance_supervisor.running_keys().is_empty()
-                    && self.settings.hide_launcher_on_launch
-                {
-                    crate::tray::restore_and_focus_viewport(&self.egui_ctx);
+                } else if self.instance_supervisor.running_keys().is_empty() {
+                    self.sync_custom_background_texture();
+                    if self.settings.hide_launcher_on_launch {
+                        crate::tray::restore_and_focus_viewport(&self.egui_ctx);
+                    }
                 }
                 if let Some(report) = crash_report {
                     crate::tray::restore_and_focus_viewport(&self.egui_ctx);
@@ -13914,6 +13925,21 @@ async fn process_and_save_account_custom_model(
         });
     }
     env.ctx.request_repaint();
+}
+
+pub(crate) fn apply_low_ram_host_defaults(
+    settings: &mut AppSettings,
+    host_ram_mb: Option<u32>,
+    is_android: bool,
+) {
+    if host_ram_mb.is_some_and(|mb| mb <= 8192) {
+        settings.low_ram_mode = true;
+        if !is_android {
+            settings.hide_launcher_on_launch = true;
+        }
+        settings.default_ram_mb =
+            thk_core::clamp_client_ram_mb(settings.default_ram_mb, host_ram_mb);
+    }
 }
 
 pub(crate) fn build_profile_from_imported_pack(

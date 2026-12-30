@@ -669,16 +669,22 @@ impl InstanceSupervisor {
         if multicore_boost {
             let cores = detected_cpu_cores();
             if cores >= 2 {
-                let plan = compute_multicore_boot_plan(cores);
-                let xms_mb =
-                    compute_initial_heap_mb(req.profile.ram_mb, java_install.major_version, true);
+                let plan =
+                    compute_multicore_boot_plan_for_host(cores, host_ram_mb, req.profile.ram_mb);
+                let xms_mb = compute_initial_heap_mb_for_host(
+                    req.profile.ram_mb,
+                    host_ram_mb,
+                    java_install.major_version,
+                    true,
+                );
                 emit_supervisor_log(
                     &logs_buf,
                     &self.events_tx,
                     &key,
                     format!(
-                        "[THK] Multi-Core Boot Booster active ({} CPU threads -> Worker={}, JIT={}, GC={}/{}, Xms={}M)",
+                        "[THK] Multi-Core Boot Booster active ({} CPU threads, host RAM {:?} MB -> Worker={}, JIT={}, GC={}/{}, Xms={}M)",
                         plan.cores,
+                        host_ram_mb,
                         plan.worker_threads,
                         plan.jit_threads,
                         plan.parallel_gc,
@@ -703,6 +709,7 @@ impl InstanceSupervisor {
             req.quick_play_server.as_deref(),
             java_install.major_version,
             Some(&java_install.vendor),
+            host_ram_mb,
         );
 
         let (launch_args, mut argfile_guard) = prepare_command_args_with_argfile(
@@ -1334,6 +1341,24 @@ pub(crate) fn compute_multicore_boot_plan(cores: usize) -> MultiCoreBootPlan {
     }
 }
 
+pub(crate) fn compute_multicore_boot_plan_for_host(
+    cores: usize,
+    host_ram_mb: Option<u32>,
+    allocated_ram_mb: u32,
+) -> MultiCoreBootPlan {
+    let cores = cores.max(1);
+    let ram_capped_cores = if host_ram_mb.is_some_and(|h| h <= 8192) || allocated_ram_mb <= 3072 {
+        cores.min(4)
+    } else if host_ram_mb.is_some_and(|h| h <= 12288) || allocated_ram_mb <= 5120 {
+        cores.min(8)
+    } else {
+        cores
+    };
+    let mut plan = compute_multicore_boot_plan(ram_capped_cores);
+    plan.cores = cores;
+    plan
+}
+
 pub(crate) fn compute_initial_heap_mb(ram_mb: u32, java_major: u32, multicore_boost: bool) -> u32 {
     let ram_mb = ram_mb.max(1024);
     if multicore_boost && java_major >= 17 && !cfg!(target_os = "android") && ram_mb >= 4096 {
@@ -1345,13 +1370,27 @@ pub(crate) fn compute_initial_heap_mb(ram_mb: u32, java_major: u32, multicore_bo
     }
 }
 
+pub(crate) fn compute_initial_heap_mb_for_host(
+    ram_mb: u32,
+    host_ram_mb: Option<u32>,
+    java_major: u32,
+    multicore_boost: bool,
+) -> u32 {
+    let base = compute_initial_heap_mb(ram_mb, java_major, multicore_boost);
+    match host_ram_mb {
+        Some(h) if h <= 8192 => base.min(1024),
+        Some(h) if h <= 12288 => base.min(1536),
+        _ => base,
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn multicore_boot_booster_jvm_flags(
     java_major: u32,
     cores: usize,
     user_jvm_args: &str,
 ) -> Vec<String> {
-    multicore_boot_booster_jvm_flags_for_vendor(java_major, cores, user_jvm_args, None)
+    multicore_boot_booster_jvm_flags_for_vendor(java_major, cores, user_jvm_args, None, None, 8192)
 }
 
 pub(crate) fn multicore_boot_booster_jvm_flags_for_vendor(
@@ -1359,12 +1398,14 @@ pub(crate) fn multicore_boot_booster_jvm_flags_for_vendor(
     cores: usize,
     user_jvm_args: &str,
     java_vendor: Option<&str>,
+    host_ram_mb: Option<u32>,
+    allocated_ram_mb: u32,
 ) -> Vec<String> {
     if cfg!(target_os = "android") || java_major == 0 || cores < 2 {
         return Vec::new();
     }
 
-    let plan = compute_multicore_boot_plan(cores);
+    let plan = compute_multicore_boot_plan_for_host(cores, host_ram_mb, allocated_ram_mb);
     let user_tokens = split_jvm_args_quoted(user_jvm_args);
     let has_flag = |flag_name: &str| {
         let pos = format!("-XX:+{flag_name}");
@@ -1451,6 +1492,7 @@ pub(crate) fn build_full_jvm_and_game_args(
         quick_play_server,
         java_major,
         None,
+        None,
     )
 }
 
@@ -1469,6 +1511,7 @@ pub(crate) fn build_full_jvm_and_game_args_for_vendor(
     quick_play_server: Option<&str>,
     java_major: u32,
     java_vendor: Option<&str>,
+    host_ram_mb: Option<u32>,
 ) -> Vec<String> {
     let cp_sep = if cfg!(windows) { ";" } else { ":" };
     let mut cp_entries: Vec<String> = vanilla
@@ -1482,7 +1525,12 @@ pub(crate) fn build_full_jvm_and_game_args_for_vendor(
     let classpath_str = cp_entries.join(cp_sep);
 
     let ram_mb = profile.ram_mb.max(1024);
-    let xms_mb = compute_initial_heap_mb(ram_mb, java_major, profile.multicore_boot_booster);
+    let xms_mb = compute_initial_heap_mb_for_host(
+        ram_mb,
+        host_ram_mb,
+        java_major,
+        profile.multicore_boot_booster,
+    );
     let mut args = vec![format!("-Xmx{ram_mb}M"), format!("-Xms{xms_mb}M")];
     let user_tokens = split_jvm_args_quoted(&profile.jvm_args);
     if java_major > 0 {
@@ -1519,6 +1567,8 @@ pub(crate) fn build_full_jvm_and_game_args_for_vendor(
             detected_cpu_cores(),
             &profile.jvm_args,
             java_vendor,
+            host_ram_mb,
+            ram_mb,
         ));
     }
 
@@ -1989,6 +2039,34 @@ mod tests {
         assert_eq!(compute_initial_heap_mb(5120, 25, false), 1024);
         assert_eq!(compute_initial_heap_mb(2048, 25, true), 1024);
         assert_eq!(compute_initial_heap_mb(1024, 25, true), 512);
+
+        // Constrained-RAM laptops with high core counts must throttle JIT/GC threads and Xms
+        let plan_8g = compute_multicore_boot_plan_for_host(16, Some(8192), 5120);
+        assert_eq!(plan_8g.cores, 16);
+        assert!(plan_8g.worker_threads <= 3);
+        assert!(plan_8g.jit_threads <= 3);
+        assert!(plan_8g.parallel_gc <= 4);
+        assert_eq!(plan_8g.conc_gc, 1);
+        assert_eq!(
+            compute_initial_heap_mb_for_host(5120, Some(8192), 25, true),
+            1024
+        );
+
+        let plan_12g = compute_multicore_boot_plan_for_host(16, Some(12288), 7168);
+        assert!(plan_12g.worker_threads <= 7);
+        assert!(plan_12g.jit_threads <= 5);
+        assert!(plan_12g.parallel_gc <= 8);
+        assert_eq!(
+            compute_initial_heap_mb_for_host(7168, Some(12288), 25, true),
+            1536
+        );
+
+        let plan_16g = compute_multicore_boot_plan_for_host(16, Some(16384), 7168);
+        assert_eq!(plan_16g.parallel_gc, 16);
+        assert_eq!(
+            compute_initial_heap_mb_for_host(7168, Some(16384), 25, true),
+            2048
+        );
     }
 
     #[tokio::test]

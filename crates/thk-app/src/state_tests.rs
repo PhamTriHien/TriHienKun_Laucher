@@ -1978,3 +1978,47 @@ fn profile_server_skin_toggle_persists_and_cached_command_invalidates_on_skin_ch
         assert!(app.accounts.server_skin_command.is_none());
     });
 }
+
+#[test]
+fn low_ram_host_defaults_and_game_launch_always_trim_launcher_memory() {
+    let mut s_8g = thk_core::models::AppSettings::default();
+    crate::state::apply_low_ram_host_defaults(&mut s_8g, Some(8192), false);
+    assert!(s_8g.low_ram_mode);
+    assert!(s_8g.hide_launcher_on_launch);
+    assert!(s_8g.default_ram_mb <= 5120);
+
+    let mut s_4g = thk_core::models::AppSettings::default();
+    crate::state::apply_low_ram_host_defaults(&mut s_4g, Some(4096), false);
+    assert!(s_4g.low_ram_mode);
+    assert!(s_4g.hide_launcher_on_launch);
+    assert_eq!(s_4g.default_ram_mb, 2048);
+
+    let mut s_16g = thk_core::models::AppSettings::default();
+    crate::state::apply_low_ram_host_defaults(&mut s_16g, Some(16384), false);
+    assert!(!s_16g.low_ram_mode);
+    assert!(!s_16g.hide_launcher_on_launch);
+    assert_eq!(s_16g.default_ram_mb, 4096);
+
+    let mut s_android = thk_core::models::AppSettings::default();
+    crate::state::apply_low_ram_host_defaults(&mut s_android, Some(6144), true);
+    assert!(s_android.low_ram_mode);
+    assert!(!s_android.hide_launcher_on_launch);
+
+    with_test_state(|app, _root| {
+        app.settings.hide_launcher_on_launch = false;
+        app.pending_memory_trim = false;
+        app.ui_tx
+            .send(AppAsyncEvent::Launcher(
+                thk_launcher::LauncherEvent::Started {
+                    key: thk_launcher::InstanceKey::new("p1", "a1"),
+                    pid: 4242,
+                },
+            ))
+            .unwrap();
+        app.drain_async_events();
+        assert!(
+            app.pending_memory_trim,
+            "launching Minecraft must trim launcher memory even when hide_launcher_on_launch is false"
+        );
+    });
+}

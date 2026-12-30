@@ -1,9 +1,13 @@
 #![deny(unsafe_code)]
 
 #[cfg(windows)]
-const WINDOWS_APP_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+fn build_windows_app_manifest() -> String {
+    let pkg_ver = env!("CARGO_PKG_VERSION");
+    let assembly_ver = format!("{pkg_ver}.0");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="com.trihienkun.laucher" version="1.0.28.0"/>
+  <assemblyIdentity type="win32" name="com.trihienkun.laucher" version="{assembly_ver}"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
@@ -13,8 +17,8 @@ const WINDOWS_APP_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" stand
   </trustInfo>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
-      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
-      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/>
+      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
+      <supportedOS Id="{{1f676c76-80e1-4239-95bb-83d0f6d0da78}}"/>
     </application>
   </compatibility>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
@@ -25,7 +29,9 @@ const WINDOWS_APP_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" stand
     </windowsSettings>
   </application>
 </assembly>
-"#;
+"#
+    )
+}
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -39,7 +45,8 @@ fn main() {
             if ico_path.is_file() {
                 res.set_icon("../../assets/icons/icon.ico");
             }
-            res.set_manifest(WINDOWS_APP_MANIFEST);
+            let manifest = build_windows_app_manifest();
+            res.set_manifest(&manifest);
             res.set("ProductName", "TriHienKun Laucher");
             res.set(
                 "FileDescription",
