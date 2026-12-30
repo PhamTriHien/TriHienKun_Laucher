@@ -13,6 +13,7 @@ const STALL_COOLDOWN: Duration = Duration::from_secs(5);
 pub struct BandwidthLimiter {
     limit_bps: AtomicU64,
     next_allowed: AsyncMutex<tokio::time::Instant>,
+    limit_changed: Notify,
 }
 
 impl BandwidthLimiter {
@@ -20,11 +21,18 @@ impl BandwidthLimiter {
         Self {
             limit_bps: AtomicU64::new(limit_bps),
             next_allowed: AsyncMutex::new(tokio::time::Instant::now()),
+            limit_changed: Notify::new(),
         }
     }
 
     pub fn set_limit_bps(&self, limit_bps: u64) {
-        self.limit_bps.store(limit_bps, Ordering::Relaxed);
+        let prev = self.limit_bps.swap(limit_bps, Ordering::Relaxed);
+        if limit_bps == 0 || (prev > 0 && limit_bps > prev) {
+            if let Ok(mut guard) = self.next_allowed.try_lock() {
+                *guard = tokio::time::Instant::now();
+            }
+            self.limit_changed.notify_waiters();
+        }
     }
 
     pub fn limit_bps(&self) -> u64 {
@@ -40,7 +48,9 @@ impl BandwidthLimiter {
             return Ok(());
         }
 
-        let step = Duration::from_secs_f64((bytes as f64 / bps as f64).max(0.0));
+        let step = Duration::try_from_secs_f64((bytes as f64 / bps as f64).max(0.0))
+            .unwrap_or(Duration::from_secs(60))
+            .min(Duration::from_secs(60));
         let wait_until = {
             let mut guard = self.next_allowed.lock().await;
             let now = tokio::time::Instant::now();
@@ -57,7 +67,12 @@ impl BandwidthLimiter {
         let now = tokio::time::Instant::now();
         if wait_until > now {
             tokio::select! {
-                _ = cancel.cancelled() => return Err(ThkError::Cancelled),
+                _ = cancel.cancelled() => {
+                    let mut guard = self.next_allowed.lock().await;
+                    *guard = guard.checked_sub(step).unwrap_or_else(tokio::time::Instant::now);
+                    return Err(ThkError::Cancelled);
+                }
+                _ = self.limit_changed.notified() => {}
                 _ = tokio::time::sleep_until(wait_until) => {}
             }
         }
@@ -224,8 +239,13 @@ impl AdaptiveConcurrencyController {
     pub fn maybe_rebalance(&self, remaining_files: usize) {
         let now = Instant::now();
         let should_eval = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.auto_mode && now.duration_since(guard.last_eval) >= REBALANCE_INTERVAL
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.auto_mode && now.duration_since(guard.last_eval) >= REBALANCE_INTERVAL {
+                guard.last_eval = now;
+                true
+            } else {
+                false
+            }
         };
         if should_eval {
             let sample_bps = self.speed.bytes_per_sec();
@@ -250,11 +270,12 @@ impl AdaptiveConcurrencyController {
             let max_allowed = guard.hard_cap.min(remaining_files.max(1)).max(1);
             let mut cur = self.target.load(Ordering::Acquire).min(max_allowed).max(1);
 
-            let should_scale_down = guard.stalled_since_last
-                || (guard.last_scaled_up
-                    && guard.prev_bps > 0
-                    && (current_bps as f64) < (guard.prev_bps as f64) * 0.80);
-            if should_scale_down {
+            if guard.stalled_since_last {
+                guard.last_scaled_up = false;
+            } else if guard.last_scaled_up
+                && guard.prev_bps > 0
+                && (current_bps as f64) < (guard.prev_bps as f64) * 0.80
+            {
                 cur = cur.saturating_sub(1).max(1);
                 guard.cooldown_until = Some(now + STALL_COOLDOWN);
                 guard.last_scaled_up = false;

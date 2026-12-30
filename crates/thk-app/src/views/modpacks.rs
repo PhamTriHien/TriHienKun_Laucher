@@ -190,6 +190,7 @@ fn render_top_command_bar(app: &mut LauncherAppState, ui: &mut egui::Ui) {
         app.modpacks.detail_normalized_md = None;
         app.modpacks.selected_preview = None;
         app.modpacks.detail_loading = false;
+        app.modpacks.detail_seq = app.modpacks.detail_seq.wrapping_add(1);
         app.modpacks.md_cache = Default::default();
         ui.ctx().forget_all_images();
         app.search_modpacks();

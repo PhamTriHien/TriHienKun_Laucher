@@ -194,7 +194,9 @@ pub fn extract_canonical_version_number(
 fn strip_archive_extension(input: &str) -> &str {
     let mut s = input.trim();
     for ext in [".disabled", ".mrpack", ".zip", ".jar", ".solder"] {
-        if s.len() > ext.len() && s[s.len() - ext.len()..].eq_ignore_ascii_case(ext) {
+        if s.len() > ext.len()
+            && s.as_bytes()[s.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
+        {
             s = s[..s.len() - ext.len()].trim();
         }
     }
@@ -235,7 +237,8 @@ fn strip_brackets_and_copy_counters(input: &str) -> String {
 
 fn is_mc_version_token(token: &str, game_versions: &[String]) -> bool {
     let clean = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ':' | ',' | ';'));
-    let stripped = if clean.len() > 2 && clean[..2].eq_ignore_ascii_case("mc") {
+    let has_mc_prefix = clean.len() > 2 && clean.as_bytes()[..2].eq_ignore_ascii_case(b"mc");
+    let stripped = if has_mc_prefix {
         clean[2..].trim_start_matches(['-', '_'])
     } else {
         clean
@@ -246,8 +249,7 @@ fn is_mc_version_token(token: &str, game_versions: &[String]) -> bool {
     {
         return true;
     }
-    if clean.len() > 2
-        && clean[..2].eq_ignore_ascii_case("mc")
+    if has_mc_prefix
         && (stripped.starts_with("1.") || stripped.starts_with("26."))
         && stripped.chars().all(|c| c.is_ascii_digit() || c == '.')
     {

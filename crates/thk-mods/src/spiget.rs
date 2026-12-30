@@ -275,20 +275,22 @@ where
         )
         .await?;
 
-    // Remove older JAR versions of the same Spiget resource id so plugins/ has no duplicates
+    let version_suffix = format!("-{}.jar", ver.id);
     let slug_prefix = clean_name
-        .rsplit_once('-')
-        .map(|(lhs, _)| lhs)
+        .strip_suffix(&version_suffix)
+        .or_else(|| clean_name.rsplit_once('-').map(|(lhs, _)| lhs))
         .unwrap_or("");
     if !slug_prefix.is_empty() {
-        if let Ok(entries) = std::fs::read_dir(&plugins_dir) {
-            for entry in entries.flatten() {
+        let match_exact = format!("{slug_prefix}.jar");
+        let match_prefix = format!("{slug_prefix}-");
+        if let Ok(mut entries) = tokio::fs::read_dir(&plugins_dir).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name != clean_name
-                    && (name == format!("{slug_prefix}.jar")
-                        || (name.starts_with(&format!("{slug_prefix}-")) && name.ends_with(".jar")))
+                    && (name == match_exact
+                        || (name.starts_with(&match_prefix) && name.ends_with(".jar")))
                 {
-                    let _ = std::fs::remove_file(entry.path());
+                    let _ = thk_core::remove_file_with_retry(&entry.path()).await;
                 }
             }
         }

@@ -1148,6 +1148,7 @@ fn server_ping_tps_player_config_and_mobile_orientation_regression() {
         app.servers.known_players = vec![KnownPlayerEntry {
             uuid: "00000000-0000-0000-0000-000000000002".into(),
             name: "OfflineExplorer".into(),
+            has_known_name: true,
             expires_on: None,
             has_playerdata: true,
             playerdata_bytes: 4096,
@@ -2320,6 +2321,7 @@ fn servers_long_modpack_paths_and_all_tabs_never_overflow_portrait_or_landscape(
         app.servers.known_players = vec![KnownPlayerEntry {
             uuid: "00000000-0000-0000-0000-000000000099".into(),
             name: "MedievalKnightCommander".into(),
+            has_known_name: true,
             expires_on: Some("2027-01-01 00:00:00 +0000".into()),
             has_playerdata: true,
             playerdata_bytes: 16_384,

@@ -1433,9 +1433,14 @@ impl LocalServerSupervisor {
             .cloned()
             .collect();
 
+        let mut stop_set = tokio::task::JoinSet::new();
         for srv_id in active_ids {
-            let _ = self.stop_server(&srv_id).await;
+            let sup = self.clone();
+            stop_set.spawn(async move {
+                let _ = sup.stop_server(&srv_id).await;
+            });
         }
+        while stop_set.join_next().await.is_some() {}
 
         let mut tunnels_guard = self.tunnels.write().unwrap_or_else(|e| e.into_inner());
         for (_, handle) in tunnels_guard.drain() {

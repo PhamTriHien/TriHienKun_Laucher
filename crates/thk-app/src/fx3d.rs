@@ -26,6 +26,22 @@ pub fn is_low_ram_mode() -> bool {
     LOW_RAM_MODE.load(Ordering::Relaxed)
 }
 
+pub(crate) fn is_ui_recently_active(ctx: &egui::Context) -> bool {
+    let now = ctx.input(|i| i.time);
+    let has_input = ctx.input(|i| !i.events.is_empty() || i.pointer.any_down());
+    let id = Id::unique("thk_last_ui_activity_time");
+    let last = if has_input {
+        ctx.data_mut(|d| d.insert_temp(id, now));
+        now
+    } else {
+        ctx.data(|d| d.get_temp::<f64>(id)).unwrap_or_else(|| {
+            ctx.data_mut(|d| d.insert_temp(id, now));
+            now
+        })
+    };
+    (now - last) < 8.0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon3dKind {
     BrandVoxelCore,
@@ -892,7 +908,7 @@ pub fn paint_icon_3d(ui: &mut Ui, size: f32, kind: Icon3dKind, active: bool) -> 
     let t = if low_ram {
         0.35
     } else {
-        if focused {
+        if (focused && is_ui_recently_active(ui.ctx())) || hovered {
             let interval_ms = if hovered { 16 } else { 33 };
             ui.ctx()
                 .request_repaint_after(Duration::from_millis(interval_ms));
@@ -1180,7 +1196,7 @@ pub fn paint_gaming_3d_backdrop(ui: &Ui, rect: Rect, dark_mode: bool, has_custom
     }
 
     let t = ui.input(|i| i.time) as f32;
-    if ui.ctx().input(|i| i.focused) {
+    if ui.ctx().input(|i| i.focused) && is_ui_recently_active(ui.ctx()) {
         ui.ctx().request_repaint_after(Duration::from_millis(40));
     }
 

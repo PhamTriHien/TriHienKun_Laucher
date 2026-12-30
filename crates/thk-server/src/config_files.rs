@@ -62,6 +62,7 @@ pub struct KnownPlayerEntry {
     pub name: String,
     pub expires_on: Option<String>,
     pub has_playerdata: bool,
+    pub has_known_name: bool,
     pub playerdata_bytes: u64,
 }
 
@@ -595,6 +596,7 @@ pub fn read_known_players(server_dir: &Path) -> ThkResult<Vec<KnownPlayerEntry>>
                                 name: clean_name,
                                 expires_on: entry.expires_on,
                                 has_playerdata,
+                                has_known_name: true,
                                 playerdata_bytes,
                             });
                     }
@@ -613,6 +615,7 @@ pub fn read_known_players(server_dir: &Path) -> ThkResult<Vec<KnownPlayerEntry>>
                     name: op.name,
                     expires_on: None,
                     has_playerdata,
+                    has_known_name: true,
                     playerdata_bytes,
                 });
         }
@@ -627,6 +630,7 @@ pub fn read_known_players(server_dir: &Path) -> ThkResult<Vec<KnownPlayerEntry>>
                     name: wl.name,
                     expires_on: None,
                     has_playerdata,
+                    has_known_name: true,
                     playerdata_bytes,
                 });
         }
@@ -660,6 +664,7 @@ pub fn read_known_players(server_dir: &Path) -> ThkResult<Vec<KnownPlayerEntry>>
                         uuid: canon_uuid,
                         expires_on: None,
                         has_playerdata: true,
+                        has_known_name: false,
                         playerdata_bytes: size,
                     });
             }

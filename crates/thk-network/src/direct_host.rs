@@ -936,6 +936,31 @@ fn update_active_client_count(
     }
 }
 
+async fn connect_local_target_with_fallback(local_target_port: u16) -> Option<TcpStream> {
+    let v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, local_target_port));
+    if let Ok(Ok(stream)) = timeout(Duration::from_secs(2), TcpStream::connect(v4)).await {
+        return Some(stream);
+    }
+    let v6 = SocketAddr::V6(std::net::SocketAddrV6::new(
+        std::net::Ipv6Addr::LOCALHOST,
+        local_target_port,
+        0,
+        0,
+    ));
+    timeout(Duration::from_secs(2), TcpStream::connect(v6))
+        .await
+        .ok()?
+        .ok()
+}
+
+fn enable_tcp_keepalive(stream: &TcpStream) {
+    let sock_ref = socket2::SockRef::from(stream);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    let _ = sock_ref.set_tcp_keepalive(&keepalive);
+}
+
 fn spawn_tcp_bridge_worker(
     listener: TcpListener,
     local_target_port: u16,
@@ -960,6 +985,7 @@ fn spawn_tcp_bridge_worker(
                 continue;
             };
             let _ = inbound.set_nodelay(true);
+            enable_tcp_keepalive(&inbound);
             let child_cancel = cancel.clone();
             let counter = Arc::clone(&active_clients);
             let st_ref = Arc::clone(&status);
@@ -967,14 +993,13 @@ fn spawn_tcp_bridge_worker(
 
             tokio::spawn(async move {
                 let _permit = permit;
-                let target_v4 =
-                    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, local_target_port));
-                let Ok(Ok(mut outbound)) =
-                    timeout(Duration::from_secs(3), TcpStream::connect(target_v4)).await
+                let Some(mut outbound) =
+                    connect_local_target_with_fallback(local_target_port).await
                 else {
                     return;
                 };
                 let _ = outbound.set_nodelay(true);
+                enable_tcp_keepalive(&outbound);
 
                 let now_count = counter.fetch_add(1, Ordering::SeqCst) + 1;
                 update_active_client_count(&st_ref, &tx_ref, now_count);
@@ -986,7 +1011,7 @@ fn spawn_tcp_bridge_worker(
 
                 tokio::select! {
                     _ = child_cancel.cancelled() => {}
-                    _ = copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    _ = timeout(Duration::from_secs(6 * 3600), copy_bidirectional(&mut inbound, &mut outbound)) => {}
                 }
             });
         }
@@ -1106,44 +1131,49 @@ pub async fn start_direct_port_host(
             }
         }
     } else {
-        if let Ok(v4_listener) = bind_tcp_v4_listener(bind_ip, config.host_port) {
-            bridging_tcp = true;
-            spawn_tcp_bridge_worker(
-                v4_listener,
-                config.local_target_port,
-                cancel.clone(),
-                Arc::clone(&active_clients),
-                Arc::clone(&status),
-                events_tx.clone(),
-            );
-        } else if let Some(check_ip) = config.bind_ipv4.or(snap.primary_ipv4) {
+        let already_lan_reachable = if let Some(check_ip) = config.bind_ipv4.or(snap.primary_ipv4) {
             let lan_sock = SocketAddr::V4(SocketAddrV4::new(check_ip, config.host_port));
-            if !is_tcp_addr_reachable(lan_sock, Duration::from_millis(500)).await {
-                let candidate_ips: Vec<Ipv4Addr> = match config.bind_ipv4 {
-                    Some(ip) => vec![ip],
-                    None => snap
-                        .interfaces
-                        .iter()
-                        .filter(|i| !i.is_virtual_hypervisor || snap.interfaces.len() == 1)
-                        .map(|i| i.ipv4)
-                        .collect(),
-                };
-                let mut bound_any = false;
-                for nic_ip in candidate_ips {
-                    if let Ok(nic_listener) = bind_tcp_v4_listener(nic_ip, config.host_port) {
-                        bound_any = true;
-                        bridging_tcp = true;
-                        spawn_tcp_bridge_worker(
-                            nic_listener,
-                            config.local_target_port,
-                            cancel.clone(),
-                            Arc::clone(&active_clients),
-                            Arc::clone(&status),
-                            events_tx.clone(),
-                        );
-                    }
+            is_tcp_addr_reachable(lan_sock, Duration::from_millis(500)).await
+        } else {
+            false
+        };
+        if !already_lan_reachable {
+            let candidate_ips: Vec<Ipv4Addr> = match config.bind_ipv4 {
+                Some(ip) => vec![ip],
+                None => snap
+                    .interfaces
+                    .iter()
+                    .filter(|i| !i.is_virtual_hypervisor || snap.interfaces.len() == 1)
+                    .map(|i| i.ipv4)
+                    .collect(),
+            };
+            let mut bound_any = false;
+            for nic_ip in candidate_ips {
+                if let Ok(nic_listener) = bind_tcp_v4_listener(nic_ip, config.host_port) {
+                    bound_any = true;
+                    bridging_tcp = true;
+                    spawn_tcp_bridge_worker(
+                        nic_listener,
+                        config.local_target_port,
+                        cancel.clone(),
+                        Arc::clone(&active_clients),
+                        Arc::clone(&status),
+                        events_tx.clone(),
+                    );
                 }
-                if !bound_any {
+            }
+            if !bound_any {
+                if let Ok(v4_listener) = bind_tcp_v4_listener(bind_ip, config.host_port) {
+                    bridging_tcp = true;
+                    spawn_tcp_bridge_worker(
+                        v4_listener,
+                        config.local_target_port,
+                        cancel.clone(),
+                        Arc::clone(&active_clients),
+                        Arc::clone(&status),
+                        events_tx.clone(),
+                    );
+                } else {
                     return Err(ThkError::Process(format!(
                         "Cổng {} trên mạng hiện tại đang bận hoặc bị tường lửa chặn.",
                         config.host_port

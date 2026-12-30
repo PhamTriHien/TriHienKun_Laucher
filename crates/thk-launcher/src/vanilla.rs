@@ -20,6 +20,8 @@ pub struct VersionSummary {
     pub url: String,
     #[serde(rename = "releaseTime")]
     pub release_time: String,
+    #[serde(default)]
+    pub sha1: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -114,6 +116,7 @@ pub struct MojangRule {
 pub struct MojangOsRule {
     pub name: Option<String>,
     pub arch: Option<String>,
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -162,8 +165,28 @@ pub async fn resolve_vanilla_version_json(
         })?;
 
     let raw_bytes = downloader.get_bytes(&entry.url).await?;
+    if let Some(expected_sha1) = entry
+        .sha1
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let actual = thk_core::hash::sha1_bytes(&raw_bytes);
+        if !actual.eq_ignore_ascii_case(expected_sha1) {
+            return Err(ThkError::HashMismatch {
+                file: json_path.display().to_string(),
+                expected: expected_sha1.to_string(),
+                actual,
+            });
+        }
+    }
     let parsed: VanillaVersionJson = serde_json::from_slice(&raw_bytes)?;
-    tokio::fs::write(&json_path, &raw_bytes).await?;
+    let tmp_path = json_path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+    tokio::fs::write(&tmp_path, &raw_bytes).await?;
+    if let Err(err) = thk_core::rename_with_retry(&tmp_path, &json_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err.into());
+    }
     Ok(parsed)
 }
 
@@ -292,17 +315,19 @@ where
                 task.label = lib.name.clone();
                 jar_and_lib_tasks.push(task);
             }
-        } else if let Some(rel_path) = maven_coord_to_rel_path(&lib.name) {
-            let base = lib
-                .url
-                .as_deref()
-                .unwrap_or("https://libraries.minecraft.net/")
-                .trim_end_matches('/');
-            let dest = SafePath::resolve_child(&paths.libraries_dir, &rel_path)?;
-            classpath_libs.push(dest.clone());
-            let mut task = DownloadTask::new(format!("{base}/{rel_path}"), dest);
-            task.label = lib.name.clone();
-            jar_and_lib_tasks.push(task);
+        } else if lib.downloads.is_none() {
+            if let Some(rel_path) = maven_coord_to_rel_path(&lib.name) {
+                let base = lib
+                    .url
+                    .as_deref()
+                    .unwrap_or("https://libraries.minecraft.net/")
+                    .trim_end_matches('/');
+                let dest = SafePath::resolve_child(&paths.libraries_dir, &rel_path)?;
+                classpath_libs.push(dest.clone());
+                let mut task = DownloadTask::new(format!("{base}/{rel_path}"), dest);
+                task.label = lib.name.clone();
+                jar_and_lib_tasks.push(task);
+            }
         }
 
         // Legacy (< 1.19) classifier-based natives
@@ -495,7 +520,7 @@ where
     let mut virtual_copies = Vec::new();
 
     for (logical_name, obj) in parsed_idx.objects {
-        if obj.hash.len() < 2 {
+        if obj.hash.len() < 2 || !obj.hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
         let prefix = &obj.hash[0..2];
@@ -529,8 +554,8 @@ where
 
     let tasks = tokio::task::spawn_blocking(move || -> Vec<DownloadTask> {
         let to_task = |cand: &AssetCandidate| -> Option<DownloadTask> {
-            if std::fs::metadata(&cand.obj_dest)
-                .is_ok_and(|m| m.is_file() && (cand.size == 0 || m.len() == cand.size))
+            if std::fs::metadata(&cand.obj_dest).is_ok_and(|m| m.is_file() && m.len() == cand.size)
+                && thk_core::hash::verify_file_sha1(&cand.obj_dest, &cand.hash).is_ok()
             {
                 return None;
             }
@@ -624,6 +649,11 @@ pub fn evaluate_rules(rules: Option<&[MojangRule]>, features: &HashMap<String, b
                     rule_matches = false;
                 }
             }
+            if let Some(ref req_ver) = os.version {
+                if !os_version_matches(req_ver) {
+                    rule_matches = false;
+                }
+            }
         }
 
         if let Some(ref req_feats) = rule.features {
@@ -641,6 +671,38 @@ pub fn evaluate_rules(rules: Option<&[MojangRule]>, features: &HashMap<String, b
         }
     }
     allowed
+}
+
+fn os_version_matches(pattern: &str) -> bool {
+    static HOST_OS_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let version = HOST_OS_VERSION.get_or_init(|| {
+        if cfg!(target_os = "windows") {
+            let mut cmd = std::process::Command::new("cmd");
+            cmd.args(["/d", "/c", "ver"]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            if let Ok(out) = cmd.output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(start) = text.find("[Version ") {
+                    let rest = &text[start + 9..];
+                    if let Some(end) = rest.find(']') {
+                        return rest[..end].trim().to_string();
+                    }
+                }
+            }
+            return "10.0.0".to_string();
+        }
+        String::new()
+    });
+    if version.is_empty() {
+        return false;
+    }
+    regex::Regex::new(pattern)
+        .map(|re| re.is_match(version))
+        .unwrap_or(false)
 }
 
 pub fn current_mojang_os_name() -> &'static str {

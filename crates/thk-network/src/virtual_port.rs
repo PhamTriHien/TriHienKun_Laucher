@@ -1173,7 +1173,7 @@ impl ClientConnHub {
             }
         }
 
-        let new_conn = connect_virtual_room_with_retry(
+        let new_conn = match connect_virtual_room_with_retry(
             &self.endpoint,
             &self.target,
             self.is_id_only_ticket,
@@ -1181,7 +1181,22 @@ impl ClientConnHub {
             cancel,
         )
         .await
-        .map_err(|e| e.to_string())?;
+        {
+            Ok(c) => c,
+            Err(first_err) if !self.is_id_only_ticket => {
+                let id_only = iroh::EndpointAddr::from(self.target.id);
+                connect_virtual_room_with_retry(
+                    &self.endpoint,
+                    &id_only,
+                    true,
+                    Duration::from_secs(10),
+                    cancel,
+                )
+                .await
+                .map_err(|_| first_err.to_string())?
+            }
+            Err(err) => return Err(err.to_string()),
+        };
 
         let prev = {
             let mut guard = self.cached_conn.lock().await;
@@ -1522,11 +1537,9 @@ async fn start_virtual_port_client_inner_with_hook(
                         let mut bcast = Vec::new();
                         for iface in snap.interfaces {
                             ips.insert(iface.ipv4);
-                            if !iface.is_virtual_hypervisor {
-                                bcast.push(iface.ipv4);
-                            }
+                            bcast.push(iface.ipv4);
                         }
-                        if bcast.is_empty() {
+                        if !bcast.contains(&Ipv4Addr::UNSPECIFIED) {
                             bcast.push(Ipv4Addr::UNSPECIFIED);
                         }
                         (bcast, Some(ips))
@@ -1621,7 +1634,7 @@ async fn start_virtual_port_client_inner_with_hook(
                 }
 
                 let mut reconnected = false;
-                for backoff_ms in [0u64, 600, 1500] {
+                for backoff_ms in [0u64, 1_000, 2_000, 4_000, 8_000, 15_000, 20_000] {
                     if backoff_ms > 0 {
                         tokio::select! {
                             _ = cancel_mon.cancelled() => break,

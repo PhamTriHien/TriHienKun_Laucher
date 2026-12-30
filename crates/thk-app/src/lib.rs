@@ -74,66 +74,82 @@ fn try_acquire_single_instance_lock(
     }
 }
 
-#[cfg(target_os = "windows")]
-fn select_windows_wgpu_backends(rt_handle: &tokio::runtime::Handle) -> egui_wgpu::wgpu::Backends {
-    if let Some(env_backends) = egui_wgpu::wgpu::Backends::from_env() {
-        return env_backends;
-    }
-    let mut desc = egui_wgpu::wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = egui_wgpu::wgpu::Backends::VULKAN;
-    let probe = egui_wgpu::wgpu::Instance::new(desc);
-    let has_hw_vulkan = rt_handle
-        .block_on(
-            probe.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions {
-                power_preference: egui_wgpu::wgpu::PowerPreference::LowPower,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-                ..Default::default()
-            }),
-        )
-        .ok()
-        .is_some_and(|adapter| {
-            !matches!(
-                adapter.get_info().device_type,
-                egui_wgpu::wgpu::DeviceType::Cpu
-            )
-        });
-    if has_hw_vulkan {
-        egui_wgpu::wgpu::Backends::VULKAN
-            | egui_wgpu::wgpu::Backends::DX12
-            | egui_wgpu::wgpu::Backends::GL
-    } else {
-        egui_wgpu::wgpu::Backends::DX12 | egui_wgpu::wgpu::Backends::GL
-    }
-}
-
 fn build_low_memory_wgpu_configuration(
     android_gl_only: bool,
     rt_handle: &tokio::runtime::Handle,
 ) -> egui_wgpu::WgpuConfiguration {
-    let _ = rt_handle;
     let mut create_new = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
-    if android_gl_only {
-        create_new.instance_descriptor.backends = egui_wgpu::wgpu::Backends::GL;
+    let mut desc = egui_wgpu::wgpu::InstanceDescriptor::new_without_display_handle();
+    if let Some(env_backends) = egui_wgpu::wgpu::Backends::from_env() {
+        desc.backends = env_backends;
     } else {
         #[cfg(target_os = "windows")]
         {
-            create_new.instance_descriptor.backends = select_windows_wgpu_backends(rt_handle);
+            desc.backends = egui_wgpu::wgpu::Backends::DX12
+                | egui_wgpu::wgpu::Backends::VULKAN
+                | egui_wgpu::wgpu::Backends::GL;
+            desc.backend_options.dx12.shader_compiler =
+                egui_wgpu::wgpu::Dx12Compiler::Fxc.with_env();
         }
         #[cfg(target_os = "macos")]
         {
-            create_new.instance_descriptor.backends =
-                egui_wgpu::wgpu::Backends::from_env().unwrap_or(egui_wgpu::wgpu::Backends::METAL);
+            desc.backends = egui_wgpu::wgpu::Backends::METAL;
         }
     }
+    if android_gl_only {
+        desc.backends = egui_wgpu::wgpu::Backends::GL;
+    }
+    create_new.instance_descriptor = desc;
+    #[cfg(target_os = "windows")]
+    if !android_gl_only {
+        create_new.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+            let compatible: Vec<&egui_wgpu::wgpu::Adapter> = adapters
+                .iter()
+                .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+                .collect();
+            let pool: Vec<&egui_wgpu::wgpu::Adapter> = if compatible.is_empty() {
+                adapters.iter().collect()
+            } else {
+                compatible
+            };
+            let rank = |a: &egui_wgpu::wgpu::Adapter| {
+                let info = a.get_info();
+                let backend_rank = match (info.backend, info.device_type) {
+                    (egui_wgpu::wgpu::Backend::Dx12, egui_wgpu::wgpu::DeviceType::Cpu) => 2,
+                    (egui_wgpu::wgpu::Backend::Dx12, _) => 0,
+                    (egui_wgpu::wgpu::Backend::Vulkan, egui_wgpu::wgpu::DeviceType::Cpu) => 4,
+                    (egui_wgpu::wgpu::Backend::Vulkan, _) => 1,
+                    (egui_wgpu::wgpu::Backend::Gl, _) => 3,
+                    _ => 5,
+                };
+                let power_rank = match info.device_type {
+                    egui_wgpu::wgpu::DeviceType::IntegratedGpu => 0,
+                    egui_wgpu::wgpu::DeviceType::DiscreteGpu => 1,
+                    egui_wgpu::wgpu::DeviceType::VirtualGpu => 2,
+                    egui_wgpu::wgpu::DeviceType::Other => 3,
+                    egui_wgpu::wgpu::DeviceType::Cpu => 4,
+                };
+                (backend_rank, power_rank)
+            };
+            pool.into_iter()
+                .min_by_key(|a| rank(a))
+                .cloned()
+                .ok_or_else(|| "No suitable wgpu adapter found".to_string())
+        }));
+    }
+    let _ = rt_handle;
     create_new.power_preference = egui_wgpu::wgpu::PowerPreference::from_env()
         .unwrap_or(egui_wgpu::wgpu::PowerPreference::LowPower);
     create_new.device_descriptor = Arc::new(|adapter| {
         let adapter_limits = adapter.limits();
         let base_limits = if adapter.get_info().backend == egui_wgpu::wgpu::Backend::Gl {
-            egui_wgpu::wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter_limits)
+            egui_wgpu::wgpu::Limits::downlevel_webgl2_defaults()
+                .using_resolution(adapter_limits.clone())
+                .using_alignment(adapter_limits.clone())
         } else {
-            egui_wgpu::wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits)
+            egui_wgpu::wgpu::Limits::downlevel_defaults()
+                .using_resolution(adapter_limits.clone())
+                .using_alignment(adapter_limits.clone())
         };
         let hw_max_2d = adapter.limits().max_texture_dimension_2d;
         let max_dim = hw_max_2d.min(8192);
@@ -160,6 +176,9 @@ struct TriHienKunApp {
     shutdown_completed: bool,
     was_minimized: bool,
     was_focused: bool,
+    was_game_running_unfocused: bool,
+    focus_signal_path: std::path::PathBuf,
+    last_focus_poll: std::time::Instant,
 }
 
 impl TriHienKunApp {
@@ -168,7 +187,9 @@ impl TriHienKunApp {
         rt_handle: tokio::runtime::Handle,
         paths: AppPaths,
         db: Arc<Database>,
+        recovered_corrupt_backup: Option<std::path::PathBuf>,
     ) -> thk_core::ThkResult<Self> {
+        let focus_signal_path = paths.root.join("focus.request");
         cc.egui_ctx.options_mut(|o| o.reduce_texture_memory = true);
         egui_extras::install_image_loaders(&cc.egui_ctx);
         theme::install_unicode_fonts(&cc.egui_ctx);
@@ -180,6 +201,13 @@ impl TriHienKunApp {
             db,
             cc.wgpu_render_state.as_ref(),
         )?;
+        if let Some(backup) = recovered_corrupt_backup {
+            let msg = format!(
+                "Cơ sở dữ liệu bị lỗi đã được sao lưu tại {} và tạo lại mới.",
+                backup.display()
+            );
+            state.push_toast(crate::state::ToastKind::Error, msg);
+        }
         theme::apply_theme(
             &cc.egui_ctx,
             state.settings.theme,
@@ -195,6 +223,9 @@ impl TriHienKunApp {
             shutdown_completed: false,
             was_minimized: false,
             was_focused: true,
+            was_game_running_unfocused: false,
+            focus_signal_path,
+            last_focus_poll: std::time::Instant::now(),
         })
     }
 
@@ -232,6 +263,21 @@ impl eframe::App for TriHienKunApp {
             self.state.trim_launcher_memory(frame.wgpu_render_state());
         }
 
+        if self.last_focus_poll.elapsed() >= std::time::Duration::from_millis(500) {
+            self.last_focus_poll = std::time::Instant::now();
+            if self.focus_signal_path.exists() {
+                let _ = std::fs::remove_file(&self.focus_signal_path);
+                let was_hidden = self.state.is_hidden_to_tray;
+                self.state.is_hidden_to_tray = false;
+                tray::restore_and_focus_viewport(ctx);
+                if was_hidden && !self.was_minimized {
+                    self.state.sync_custom_background_texture();
+                    self.state.sync_bgm_playback();
+                }
+                ctx.request_repaint();
+            }
+        }
+
         let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
         let focused = ctx.input(|i| i.focused);
         if minimized && !self.was_minimized {
@@ -251,6 +297,16 @@ impl eframe::App for TriHienKunApp {
             self.state.sync_bgm_playback();
         }
         self.was_focused = focused;
+        self.state
+            .sync_ui_visibility_flags(focused && !minimized && !self.state.is_hidden_to_tray);
+        let game_running_unfocused =
+            !self.state.instance_supervisor.running_keys().is_empty() && !focused;
+        if game_running_unfocused && !self.was_game_running_unfocused {
+            self.was_game_running_unfocused = true;
+            self.state.trim_launcher_memory(frame.wgpu_render_state());
+        } else if !game_running_unfocused {
+            self.was_game_running_unfocused = false;
+        }
 
         if let Some(ref mut tray) = self.tray {
             tray.sync_language(self.state.settings.language);
@@ -266,7 +322,7 @@ impl eframe::App for TriHienKunApp {
                         }
                     }
                     TrayAction::QuitApp => {
-                        if self.state.has_active_online_room() {
+                        if self.state.has_active_sessions_blocking_app_update() {
                             let was_hidden = self.state.is_hidden_to_tray;
                             self.state.is_hidden_to_tray = false;
                             tray::restore_and_focus_viewport(ctx);
@@ -287,7 +343,7 @@ impl eframe::App for TriHienKunApp {
 
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if close_requested && !self.state.allow_immediate_quit {
-            let room_active = self.state.has_active_online_room();
+            let blocking_session = self.state.has_active_sessions_blocking_app_update();
             match (self.state.settings.close_behavior, self.tray.is_some()) {
                 (CloseBehavior::MinimizeToTray, true) => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -300,7 +356,7 @@ impl eframe::App for TriHienKunApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                     self.state.show_close_confirm_modal = true;
                 }
-                _ if room_active => {
+                _ if blocking_session => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                     self.state.show_close_confirm_modal = true;
                 }
@@ -457,9 +513,14 @@ pub fn run_desktop_app() -> Result<(), Box<dyn std::error::Error>> {
 
 fn run_desktop_app_inner(dialog_shown: &Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
     let paths = AppPaths::resolve_default()?;
-    let _instance_guard = match try_acquire_single_instance_lock(&paths.root)? {
-        SingleInstanceLockOutcome::Acquired(guard) => guard,
-        SingleInstanceLockOutcome::AlreadyRunning => {
+    let focus_signal_path = paths.root.join("focus.request");
+    init_tracing(Some(&paths.root));
+    let _instance_guard = match try_acquire_single_instance_lock(&paths.root) {
+        Ok(SingleInstanceLockOutcome::Acquired(guard)) => Some(guard),
+        Ok(SingleInstanceLockOutcome::AlreadyRunning) => {
+            if std::fs::write(&focus_signal_path, b"focus").is_ok() {
+                return Ok(());
+            }
             dialog_shown.store(true, Ordering::SeqCst);
             dialogs::show_startup_error_dialog(
                 "TriHienKun Laucher",
@@ -468,9 +529,13 @@ fn run_desktop_app_inner(dialog_shown: &Arc<AtomicBool>) -> Result<(), Box<dyn s
             );
             return Ok(());
         }
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            tracing::warn!(%err, "Single-instance file lock unsupported on target filesystem; continuing");
+            None
+        }
+        Err(err) => return Err(Box::new(err)),
     };
-
-    init_tracing(Some(&paths.root));
+    let _ = std::fs::remove_file(&focus_signal_path);
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         os = std::env::consts::OS,
@@ -493,7 +558,11 @@ fn run_desktop_app_inner(dialog_shown: &Arc<AtomicBool>) -> Result<(), Box<dyn s
 
     let _ = theme::write_icon_assets_if_missing(&paths.root.join("icons"));
 
-    let db = Arc::new(Database::open(&paths.db_file)?);
+    let (raw_db, recovered_corrupt_backup) = Database::open_or_recover_corrupt(&paths.db_file)?;
+    if let Some(ref backup) = recovered_corrupt_backup {
+        tracing::warn!(backup = %backup.display(), "Recovered from corrupt SQLite database");
+    }
+    let db = Arc::new(raw_db);
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("TriHienKun Laucher")
@@ -502,10 +571,16 @@ fn run_desktop_app_inner(dialog_shown: &Arc<AtomicBool>) -> Result<(), Box<dyn s
         .with_min_inner_size([400.0, 520.0])
         .with_icon(Arc::new(theme::build_window_icon_data()));
 
+    let persistence_path = paths.root.join("eframe_state").join("app.ron");
+    if let Some(parent) = persistence_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
     let native_options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: build_low_memory_wgpu_configuration(false, &rt_handle),
+        persistence_path: Some(persistence_path),
         ..Default::default()
     };
 
@@ -513,8 +588,8 @@ fn run_desktop_app_inner(dialog_shown: &Arc<AtomicBool>) -> Result<(), Box<dyn s
     let run_res = eframe::run_native(
         "TriHienKun Laucher",
         native_options,
-        Box::new(
-            move |cc| match TriHienKunApp::new(cc, rt_handle, paths, db) {
+        Box::new(move |cc| {
+            match TriHienKunApp::new(cc, rt_handle, paths, db, recovered_corrupt_backup) {
                 Ok(app) => Ok(Box::new(app)),
                 Err(error) => {
                     tracing::error!(%error, "Launcher initialization failed");
@@ -528,8 +603,8 @@ fn run_desktop_app_inner(dialog_shown: &Arc<AtomicBool>) -> Result<(), Box<dyn s
                 );
                     Err(Box::new(error))
                 }
-            },
-        ),
+            }
+        }),
     );
     runtime.shutdown_timeout(std::time::Duration::from_secs(3));
     run_res.map_err(|e| format!("eframe runtime error: {e}"))?;
@@ -615,7 +690,7 @@ fn run_android_app(
         "TriHienKun Laucher",
         native_options,
         Box::new(
-            move |cc| match TriHienKunApp::new(cc, rt_handle, paths, db) {
+            move |cc| match TriHienKunApp::new(cc, rt_handle, paths, db, None) {
                 Ok(app) => Ok(Box::new(app)),
                 Err(error) => {
                     tracing::error!(%error, "Android launcher initialization failed");
@@ -816,100 +891,100 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 *trihienkun-lau
             crate::ui_assets::UiButtonPlate::Cerulean,
             crate::ui_assets::UiButtonPlate::Violet,
         ] {
-            assert_eq!(atlas.button(plate).size(), [240, 64]);
+            assert_eq!(atlas.button(&ctx, plate).size(), [240, 64]);
         }
         assert_eq!(
             atlas
-                .panel(crate::ui_assets::RpgPanelPlate::CardLight)
+                .panel(&ctx, crate::ui_assets::RpgPanelPlate::CardLight)
                 .size(),
             [192, 192]
         );
         assert_eq!(
             atlas
-                .panel(crate::ui_assets::RpgPanelPlate::CardDark)
+                .panel(&ctx, crate::ui_assets::RpgPanelPlate::CardDark)
                 .size(),
             [192, 192]
         );
         assert_eq!(
             atlas
-                .panel(crate::ui_assets::RpgPanelPlate::CardActiveLight)
+                .panel(&ctx, crate::ui_assets::RpgPanelPlate::CardActiveLight)
                 .size(),
             [192, 192]
         );
         assert_eq!(
             atlas
-                .panel(crate::ui_assets::RpgPanelPlate::CardActiveDark)
+                .panel(&ctx, crate::ui_assets::RpgPanelPlate::CardActiveDark)
                 .size(),
             [192, 192]
         );
         assert_eq!(
             atlas
-                .panel(crate::ui_assets::RpgPanelPlate::RailLight)
+                .panel(&ctx, crate::ui_assets::RpgPanelPlate::RailLight)
                 .size(),
             [192, 192]
         );
         assert_eq!(
             atlas
-                .panel(crate::ui_assets::RpgPanelPlate::RailDark)
+                .panel(&ctx, crate::ui_assets::RpgPanelPlate::RailDark)
                 .size(),
             [192, 192]
         );
         assert_eq!(
             atlas
-                .panel(crate::ui_assets::RpgPanelPlate::ModalLight)
+                .panel(&ctx, crate::ui_assets::RpgPanelPlate::ModalLight)
                 .size(),
             [224, 224]
         );
         assert_eq!(
             atlas
-                .panel(crate::ui_assets::RpgPanelPlate::ModalDark)
+                .panel(&ctx, crate::ui_assets::RpgPanelPlate::ModalDark)
                 .size(),
             [224, 224]
         );
         assert_eq!(
             atlas
-                .panel(crate::ui_assets::RpgPanelPlate::SlotLight)
+                .panel(&ctx, crate::ui_assets::RpgPanelPlate::SlotLight)
                 .size(),
             [128, 128]
         );
         assert_eq!(
             atlas
-                .panel(crate::ui_assets::RpgPanelPlate::SlotDark)
+                .panel(&ctx, crate::ui_assets::RpgPanelPlate::SlotDark)
                 .size(),
             [128, 128]
         );
         assert_eq!(
             atlas
-                .panel(crate::ui_assets::RpgPanelPlate::BadgePlate)
+                .panel(&ctx, crate::ui_assets::RpgPanelPlate::BadgePlate)
                 .size(),
             [128, 40]
         );
         assert_eq!(
             atlas
-                .panel(crate::ui_assets::RpgPanelPlate::ProgressTrack)
+                .panel(&ctx, crate::ui_assets::RpgPanelPlate::ProgressTrack)
                 .size(),
             [240, 40]
         );
         assert_eq!(
             atlas
-                .panel(crate::ui_assets::RpgPanelPlate::ProgressFill)
+                .panel(&ctx, crate::ui_assets::RpgPanelPlate::ProgressFill)
                 .size(),
             [240, 28]
         );
-        assert_eq!(atlas.divider().size(), [320, 24]);
-        assert_eq!(atlas.backdrop(false).size(), [512, 512]);
-        assert_eq!(atlas.backdrop(true).size(), [512, 512]);
+        assert_eq!(atlas.divider(&ctx).size(), [320, 24]);
+        assert_eq!(atlas.backdrop(&ctx, false).size(), [512, 512]);
+        assert_eq!(atlas.backdrop(&ctx, true).size(), [512, 512]);
         assert_eq!(crate::ui_assets::UiAssetIcon::ALL.len(), 79);
         for &asset_icon in crate::ui_assets::UiAssetIcon::ALL {
             assert_eq!(
-                atlas.icon(asset_icon).size(),
+                atlas.icon(&ctx, asset_icon).size(),
                 [96, 96],
                 "icon {:?} failed to decode to 96x96",
                 asset_icon
             );
         }
         for &v_icon in crate::fx3d::VectorIcon::ALL {
-            assert_eq!(atlas.icon(v_icon.ai_asset()).size(), [96, 96]);
+            assert_eq!(atlas.icon(&ctx, v_icon.ai_asset()).size(), [96, 96]);
         }
     }
 

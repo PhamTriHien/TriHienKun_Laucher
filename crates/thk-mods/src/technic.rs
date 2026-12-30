@@ -8,7 +8,9 @@ use md5::{Digest, Md5};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use std::path::{Path, PathBuf};
-use thk_core::archive::{extract_zip_filtered, flatten_single_subdir, read_zip_entry_string};
+use thk_core::archive::{
+    extract_zip_cancellable_filtered, flatten_single_subdir, read_zip_entry_string,
+};
 use thk_core::hash::sha1_file;
 use thk_core::models::{
     ContentKind, DownloadProgress, InstalledContentRecord, LoaderType, ProviderSource,
@@ -25,9 +27,11 @@ async fn technic_get_json<T: DeserializeOwned>(
     downloader: &DownloadManager,
     url: &str,
 ) -> ThkResult<T> {
+    const MAX_TECHNIC_JSON_BYTES: usize = 16 * 1024 * 1024;
     let resp = downloader
         .client()
         .get(url)
+        .timeout(std::time::Duration::from_secs(30))
         .header("User-Agent", TECHNIC_USER_AGENT)
         .header("Accept", "application/json")
         .send()
@@ -38,7 +42,24 @@ async fn technic_get_json<T: DeserializeOwned>(
             resp.status()
         )));
     }
-    resp.json::<T>().await.map_err(ThkError::from)
+    if let Some(len) = resp.content_length() {
+        if len > MAX_TECHNIC_JSON_BYTES as u64 {
+            return Err(ThkError::Provider(format!(
+                "Technic response exceeded 16 MiB limit from {url}"
+            )));
+        }
+    }
+    let mut raw = Vec::new();
+    let mut resp = resp;
+    while let Some(chunk) = resp.chunk().await? {
+        if raw.len().saturating_add(chunk.len()) > MAX_TECHNIC_JSON_BYTES {
+            return Err(ThkError::Provider(format!(
+                "Technic response exceeded 16 MiB limit from {url}"
+            )));
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<T>(&raw).map_err(ThkError::from)
 }
 
 #[derive(Deserialize)]
@@ -259,8 +280,16 @@ pub async fn get_technic_versions(
                         game_versions: mc_vers.clone(),
                         loaders: vec!["forge".into()],
                         files: vec![VersionFile {
-                            url: format!("{base}modpack/{}/{b}", urlencoding::encode(&p.name)),
-                            filename: format!("{}-{b}.solder", p.name),
+                            url: format!(
+                                "{base}modpack/{}/{}",
+                                urlencoding::encode(&p.name),
+                                urlencoding::encode(&b)
+                            ),
+                            filename: format!(
+                                "{}-{}.solder",
+                                p.name,
+                                SafePath::slugify_dir_name(&b)
+                            ),
                             size: 0,
                             sha1: None,
                             sha512: None,
@@ -307,16 +336,69 @@ pub async fn get_technic_versions(
 struct TempPathCleanup {
     path: PathBuf,
     is_dir: bool,
+    active: bool,
+}
+
+impl TempPathCleanup {
+    async fn cleanup_now(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if self.is_dir {
+            let _ = tokio::fs::remove_dir_all(&self.path).await;
+        } else {
+            let _ = tokio::fs::remove_file(&self.path).await;
+        }
+    }
 }
 
 impl Drop for TempPathCleanup {
     fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
         if self.is_dir {
             let _ = std::fs::remove_dir_all(&self.path);
         } else {
             let _ = std::fs::remove_file(&self.path);
         }
     }
+}
+
+fn should_flatten_extracted_subdir(instance_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(instance_dir) else {
+        return false;
+    };
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            return false;
+        }
+        if path.is_dir() {
+            dirs.push(entry.file_name().to_string_lossy().to_ascii_lowercase());
+            if dirs.len() > 1 {
+                return false;
+            }
+        }
+    }
+    let Some(single) = dirs.first() else {
+        return false;
+    };
+    !matches!(
+        single.as_str(),
+        "mods"
+            | "bin"
+            | "config"
+            | "coremods"
+            | "resourcepacks"
+            | "shaderpacks"
+            | "saves"
+            | "scripts"
+            | "kubejs"
+            | "defaultconfigs"
+    )
 }
 
 pub async fn install_technic_modpack_version<F>(
@@ -353,18 +435,20 @@ where
         );
         let manifest: SolderBuildManifest = technic_get_json(downloader, &build_url).await?;
 
+        let safe_build = SafePath::slugify_dir_name(build_id);
         let solder_tmp = SafePath::resolve_child(
             cache_dir,
             format!(
-                "solder-{}-{build_id}-{}",
+                "solder-{}-{safe_build}-{}",
                 SafePath::slugify_dir_name(&pack.name),
                 Uuid::new_v4()
             ),
         )?;
         tokio::fs::create_dir_all(&solder_tmp).await?;
-        let _solder_guard = TempPathCleanup {
+        let mut solder_guard = TempPathCleanup {
             path: solder_tmp.clone(),
             is_dir: true,
+            active: true,
         };
 
         let mut tasks = Vec::new();
@@ -400,12 +484,13 @@ where
                 &format!("Downloading Solder {display_title}"),
                 tasks,
                 10,
-                cancel,
+                cancel.clone(),
                 on_progress,
             )
             .await?;
 
         let inst_owned = instance_dir.to_path_buf();
+        let cancel_extract = cancel.clone();
         type TechnicExtractOutcome = (
             Option<(LoaderType, Option<String>)>,
             Vec<InstalledContentRecord>,
@@ -413,7 +498,17 @@ where
         let (detected_loader, installed_content) =
             tokio::task::spawn_blocking(move || -> ThkResult<TechnicExtractOutcome> {
                 for (zip_file, expected_md5) in &archives {
-                    if let Some(md5_hex) = expected_md5.as_deref().filter(|s| s.len() == 32) {
+                    if cancel_extract
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        return Err(ThkError::Cancelled);
+                    }
+                    if let Some(md5_hex) = expected_md5
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| s.len() == 32)
+                    {
                         use std::io::Read;
                         let mut f = std::fs::File::open(zip_file)?;
                         let mut hasher = Md5::new();
@@ -434,7 +529,20 @@ where
                             });
                         }
                     }
-                    extract_zip_filtered(zip_file, &inst_owned, |_| true)?;
+                }
+                for (zip_file, _) in &archives {
+                    if cancel_extract
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        return Err(ThkError::Cancelled);
+                    }
+                    extract_zip_cancellable_filtered(
+                        zip_file,
+                        &inst_owned,
+                        cancel_extract.as_ref(),
+                        |_| true,
+                    )?;
                 }
                 let detected = detect_loader_from_instance(&inst_owned);
                 let records = scan_pack_content_records(&inst_owned, ProviderSource::Technic);
@@ -442,6 +550,7 @@ where
             })
             .await
             .map_err(|e| ThkError::Process(format!("Solder extraction failed: {e}")))??;
+        solder_guard.cleanup_now().await;
 
         let mc_version = manifest.minecraft.or(pack.minecraft).ok_or_else(|| {
             ThkError::InvalidInput("Technic Solder pack missing Minecraft version".into())
@@ -473,17 +582,19 @@ where
         ThkError::Provider("Technic modpack provides neither Solder nor ZIP URL".into())
     })?;
 
+    let safe_build = SafePath::slugify_dir_name(build_id);
     let tmp_zip = SafePath::resolve_child(
         cache_dir,
         format!(
-            "technic-{}-{build_id}-{}.zip",
+            "technic-{}-{safe_build}-{}.zip",
             SafePath::slugify_dir_name(&pack.name),
             Uuid::new_v4()
         ),
     )?;
-    let _zip_guard = TempPathCleanup {
+    let mut zip_guard = TempPathCleanup {
         path: tmp_zip.clone(),
         is_dir: false,
+        active: true,
     };
     let mut task = DownloadTask::new(zip_url, tmp_zip.clone());
     task.force_overwrite = true;
@@ -494,27 +605,36 @@ where
             &format!("Downloading {display_title}"),
             vec![task],
             1,
-            cancel,
+            cancel.clone(),
             on_progress,
         )
         .await?;
 
     let inst_owned = instance_dir.to_path_buf();
     let zip_clone = tmp_zip.clone();
+    let cancel_extract = cancel;
     type TechnicZipOutcome = (
         Option<(LoaderType, Option<String>)>,
         Vec<InstalledContentRecord>,
     );
     let (detected_loader, installed_content) =
         tokio::task::spawn_blocking(move || -> ThkResult<TechnicZipOutcome> {
-            extract_zip_filtered(&zip_clone, &inst_owned, |_| true)?;
-            flatten_single_subdir(&inst_owned)?;
+            extract_zip_cancellable_filtered(
+                &zip_clone,
+                &inst_owned,
+                cancel_extract.as_ref(),
+                |_| true,
+            )?;
+            if should_flatten_extracted_subdir(&inst_owned) {
+                flatten_single_subdir(&inst_owned)?;
+            }
             let detected = detect_loader_from_instance(&inst_owned);
             let records = scan_pack_content_records(&inst_owned, ProviderSource::Technic);
             Ok((detected, records))
         })
         .await
         .map_err(|e| ThkError::Process(format!("Technic ZIP extraction failed: {e}")))??;
+    zip_guard.cleanup_now().await;
 
     let mc_version = pack.minecraft.ok_or_else(|| {
         ThkError::InvalidInput("Technic modpack missing Minecraft version".into())

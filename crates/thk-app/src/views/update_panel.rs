@@ -11,7 +11,11 @@ use egui::{Margin, RichText, ScrollArea};
 use thk_core::models::Language;
 
 pub fn render_mandatory_update_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
-    let launcher_rel = app.updater.available.clone();
+    let launcher_rel = if app.has_mandatory_launcher_update() {
+        app.updater.available.clone()
+    } else {
+        None
+    };
     let modpack_updates = app.pending_mandatory_modpack_updates();
     if launcher_rel.is_none() && modpack_updates.is_empty() {
         return;
@@ -315,6 +319,30 @@ fn render_launcher_update_section(
                         app.click_sfx();
                         app.open_updates_folder();
                     }
+                    if app.updater.last_error {
+                        if secondary_icon_button(
+                            ui,
+                            VectorIcon::Sliders,
+                            app.i18n.tr("Mở Cài đặt", "Open Settings"),
+                        )
+                        .clicked()
+                        {
+                            app.click_sfx();
+                            app.updater.dismissed_mandatory_version = Some(rel.version.clone());
+                            app.show_settings_modal = true;
+                        }
+                        if secondary_icon_button(
+                            ui,
+                            VectorIcon::Close,
+                            app.i18n
+                                .tr("Tiếp tục ngoại tuyến (Offline)", "Continue Offline"),
+                        )
+                        .clicked()
+                        {
+                            app.click_sfx();
+                            app.updater.dismissed_mandatory_version = Some(rel.version.clone());
+                        }
+                    }
                 });
             } else {
                 ui.horizontal_wrapped(|ui| {
@@ -337,6 +365,30 @@ fn render_launcher_update_section(
                     {
                         if let Err(err) = crate::dialogs::open_external_url(&rel.html_url) {
                             app.push_toast(crate::state::ToastKind::Error, err.to_string());
+                        }
+                    }
+                    if app.updater.last_error {
+                        if secondary_icon_button(
+                            ui,
+                            VectorIcon::Sliders,
+                            app.i18n.tr("Mở Cài đặt", "Open Settings"),
+                        )
+                        .clicked()
+                        {
+                            app.click_sfx();
+                            app.updater.dismissed_mandatory_version = Some(rel.version.clone());
+                            app.show_settings_modal = true;
+                        }
+                        if secondary_icon_button(
+                            ui,
+                            VectorIcon::Close,
+                            app.i18n
+                                .tr("Tiếp tục ngoại tuyến (Offline)", "Continue Offline"),
+                        )
+                        .clicked()
+                        {
+                            app.click_sfx();
+                            app.updater.dismissed_mandatory_version = Some(rel.version.clone());
                         }
                     }
                 });

@@ -771,7 +771,7 @@ pub fn catalog_for_optimization_target(
                     ALTERNATE_CURRENT.entry(ContentKind::Mod, false),
                     SPARK.entry(ContentKind::Mod, false),
                 ],
-                Some(LoaderType::NeoForge) => vec![
+                None | Some(LoaderType::NeoForge) | Some(LoaderType::Vanilla) => vec![
                     LITHIUM.entry(ContentKind::Mod, true),
                     FERRITE_CORE.entry(ContentKind::Mod, true),
                     SERVER_CORE.entry(ContentKind::Mod, true),
@@ -1121,21 +1121,31 @@ async fn prepare_kind_batch(
 ) -> ThkResult<Option<PreparedKindBatch>> {
     check_cancelled(cancel)?;
     let dest_subdir = SafePath::resolve_child(ctx.root_dir, kind.instance_subdir())?;
-    let existing = ctx.db.list_installed_content(ctx.target_profile_id, kind)?;
-    let mut installed_by_project: HashMap<String, InstalledContentRecord> = HashMap::new();
-    for rec in existing {
-        if rec.provider != ProviderSource::Modrinth || rec.project_id.is_empty() {
-            continue;
-        }
-        let rec_active = installed_record_is_active_on_disk(&dest_subdir, &rec);
-        match installed_by_project.get(&rec.project_id) {
-            Some(prev) if installed_record_is_active_on_disk(&dest_subdir, prev) && !rec_active => {
+    let db_scan = ctx.db.clone();
+    let target_pid = ctx.target_profile_id.to_string();
+    let dest_scan = dest_subdir.clone();
+    let installed_by_project = tokio::task::spawn_blocking(
+        move || -> ThkResult<HashMap<String, InstalledContentRecord>> {
+            let existing = db_scan.list_installed_content(&target_pid, kind)?;
+            let mut map: HashMap<String, InstalledContentRecord> = HashMap::new();
+            for rec in existing {
+                if rec.provider != ProviderSource::Modrinth || rec.project_id.is_empty() {
+                    continue;
+                }
+                let rec_active = installed_record_is_active_on_disk(&dest_scan, &rec);
+                match map.get(&rec.project_id) {
+                    Some(prev)
+                        if installed_record_is_active_on_disk(&dest_scan, prev) && !rec_active => {}
+                    _ => {
+                        map.insert(rec.project_id.clone(), rec);
+                    }
+                }
             }
-            _ => {
-                installed_by_project.insert(rec.project_id.clone(), rec);
-            }
-        }
-    }
+            Ok(map)
+        },
+    )
+    .await
+    .map_err(|e| ThkError::Process(format!("Installed content scan failed: {e}")))??;
 
     let mut visited: HashMap<String, String> = HashMap::new();
     let mut to_install: Vec<(ProjectSummary, ProjectVersion)> = Vec::new();
@@ -1388,13 +1398,14 @@ where
             ContentKind::Plugin => "Installing optimization plugins",
             _ => "Installing optimization mods",
         };
-        let installed = crate::install::install_content_batch(
+        let installed = crate::install::install_content_batch_with_options(
             ctx.downloader,
             ctx.db,
             &batch.dest_subdir,
             batch_title,
             batch.tasks,
             batch.pending_records,
+            false,
             cancel.clone(),
             on_progress.clone(),
         )

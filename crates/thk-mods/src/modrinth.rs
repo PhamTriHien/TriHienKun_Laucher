@@ -630,6 +630,30 @@ fn scan_existing_fabric_mod_ids(mods_dir: &Path) -> HashSet<String> {
     ids
 }
 
+const FABRIC_PERF_MOD_SLUGS: [(&str, &str); 8] = [
+    ("P7dR8mSH", "fabric-api"),
+    ("AANobbMI", "sodium"),
+    ("gvQqBUqZ", "lithium"),
+    ("uXXizFIs", "ferritecore"),
+    ("NNAgCjsB", "entityculling"),
+    ("nmDcB62a", "modernfix"),
+    ("YL57xq9U", "iris"),
+    ("mOgUt4GM", "modmenu"),
+];
+
+fn fabric_perf_mod_id_for_project(project_id: &str) -> Option<&'static str> {
+    FABRIC_PERF_MOD_SLUGS
+        .iter()
+        .find(|(pid, _)| pid.eq_ignore_ascii_case(project_id))
+        .map(|(_, mod_id)| *mod_id)
+}
+
+fn mod_id_present(existing_fabric_ids: &HashSet<String>, mod_id: &str) -> bool {
+    let lower = mod_id.to_ascii_lowercase();
+    let norm = lower.replace(['-', '_'], "");
+    existing_fabric_ids.contains(&lower) || existing_fabric_ids.contains(&norm)
+}
+
 pub async fn ensure_fabric_performance_mods<F>(
     downloader: &DownloadManager,
     db: &Database,
@@ -665,9 +689,15 @@ where
     let candidate_ids: Vec<&'static str> = FABRIC_PERF_MOD_IDS
         .into_iter()
         .filter(|pid| {
-            !installed_projects.contains(*pid)
-                && !existing_fabric_ids.contains(&pid.to_ascii_lowercase())
-                && !existing_fabric_ids.contains(&pid.to_ascii_lowercase().replace(['-', '_'], ""))
+            if installed_projects.contains(*pid) {
+                return false;
+            }
+            if let Some(mod_id) = fabric_perf_mod_id_for_project(pid) {
+                if mod_id_present(&existing_fabric_ids, mod_id) {
+                    return false;
+                }
+            }
+            !mod_id_present(&existing_fabric_ids, pid)
         })
         .collect();
     if candidate_ids.is_empty() {
@@ -710,19 +740,44 @@ where
     let mut tasks = Vec::new();
     let mut records = Vec::new();
 
+    let selected_sodium_ver_id = fetched_versions
+        .iter()
+        .find(|(pid, _)| pid == "AANobbMI")
+        .and_then(|(_, v)| v.as_ref().map(|ver| ver.id.clone()));
+    let sodium_already_installed =
+        installed_projects.contains("AANobbMI") || mod_id_present(&existing_fabric_ids, "sodium");
+
     for (project_id, ver_opt) in fetched_versions {
         let Some(ver) = ver_opt else {
             continue;
         };
+        if let Some(known_id) = fabric_perf_mod_id_for_project(&project_id) {
+            if mod_id_present(&existing_fabric_ids, known_id) {
+                continue;
+            }
+        }
         let summary_opt = summaries
             .get(&project_id)
             .or_else(|| summaries.get(&ver.project_id));
         if let Some(sum) = summary_opt {
-            let slug_norm = sum.slug.to_ascii_lowercase().replace(['-', '_'], "");
-            if existing_fabric_ids.contains(&sum.slug.to_ascii_lowercase())
-                || existing_fabric_ids.contains(&slug_norm)
-            {
+            if mod_id_present(&existing_fabric_ids, &sum.slug) {
                 continue;
+            }
+        }
+        if project_id == "YL57xq9U" {
+            let sodium_req = ver.dependencies.iter().find(|d| {
+                d.relation == crate::provider::DependencyRelation::Required
+                    && d.project_id == "AANobbMI"
+            });
+            if let Some(req) = sodium_req {
+                let compat = if let Some(ref req_vid) = req.version_id {
+                    selected_sodium_ver_id.as_deref() == Some(req_vid.as_str())
+                } else {
+                    sodium_already_installed || selected_sodium_ver_id.is_some()
+                };
+                if !compat {
+                    continue;
+                }
             }
         }
         let Some(file) = ver

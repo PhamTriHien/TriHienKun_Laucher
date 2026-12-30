@@ -74,39 +74,67 @@ pub async fn resolve_minecraft_srv(host: &str, explicit_port: Option<u16>) -> (S
     }
 
     let srv_query = format!("_minecraft._tcp.{}.", host.trim_end_matches('.'));
-    static SHARED_DNS: std::sync::OnceLock<Option<hickory_resolver::TokioResolver>> =
-        std::sync::OnceLock::new();
-    let resolver_opt = SHARED_DNS.get_or_init(|| {
-        Resolver::builder_tokio()
-            .and_then(|b| b.build())
-            .or_else(|_| {
-                Resolver::builder_with_config(
-                    hickory_resolver::config::ResolverConfig::udp_and_tcp(
-                        &hickory_resolver::config::CLOUDFLARE,
-                    ),
-                    hickory_resolver::net::runtime::TokioRuntimeProvider::default(),
-                )
-                .build()
-            })
-            .ok()
-    });
-    if let Some(resolver) = resolver_opt {
-        if let Ok(Ok(lookup)) =
-            timeout(Duration::from_secs(3), resolver.srv_lookup(srv_query)).await
-        {
-            if let Some(record) = lookup
-                .answers()
-                .iter()
-                .filter_map(|rec| match &rec.data {
-                    RData::SRV(srv) => Some(srv),
-                    _ => None,
+    static SHARED_DNS: std::sync::OnceLock<
+        std::sync::Mutex<Option<(Instant, hickory_resolver::TokioResolver)>>,
+    > = std::sync::OnceLock::new();
+    let cache = SHARED_DNS.get_or_init(|| std::sync::Mutex::new(None));
+    let resolver_opt = {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_refresh = guard
+            .as_ref()
+            .is_none_or(|(created, _)| created.elapsed() > Duration::from_secs(60));
+        if needs_refresh {
+            let built = hickory_resolver::system_conf::read_system_conf()
+                .ok()
+                .filter(|(cfg, _)| !cfg.name_servers().is_empty())
+                .and_then(|(cfg, opts)| {
+                    Resolver::builder_with_config(
+                        cfg,
+                        hickory_resolver::net::runtime::TokioRuntimeProvider::default(),
+                    )
+                    .with_options(opts)
+                    .build()
+                    .ok()
                 })
-                .min_by_key(|r| (r.priority, u16::MAX - r.weight))
-            {
-                let target = record.target.to_utf8();
-                let clean_target = target.trim_end_matches('.').to_string();
-                if !clean_target.is_empty() {
-                    return (clean_target, record.port);
+                .or_else(|| {
+                    Resolver::builder_with_config(
+                        hickory_resolver::config::ResolverConfig::udp_and_tcp(
+                            &hickory_resolver::config::CLOUDFLARE,
+                        ),
+                        hickory_resolver::net::runtime::TokioRuntimeProvider::default(),
+                    )
+                    .build()
+                    .ok()
+                });
+            if let Some(res) = built {
+                *guard = Some((Instant::now(), res));
+            }
+        }
+        guard.as_ref().map(|(_, r)| r.clone())
+    };
+    if let Some(resolver) = resolver_opt {
+        match timeout(Duration::from_secs(3), resolver.srv_lookup(srv_query)).await {
+            Ok(Ok(lookup)) => {
+                if let Some(record) = lookup
+                    .answers()
+                    .iter()
+                    .filter_map(|rec| match &rec.data {
+                        RData::SRV(srv) => Some(srv),
+                        _ => None,
+                    })
+                    .filter(|r| r.port > 0 && !r.target.to_utf8().trim_end_matches('.').is_empty())
+                    .min_by_key(|r| (r.priority, u16::MAX - r.weight))
+                {
+                    let target = record.target.to_utf8();
+                    let clean_target = target.trim_end_matches('.').to_string();
+                    if !clean_target.is_empty() {
+                        return (clean_target, record.port);
+                    }
+                }
+            }
+            _ => {
+                if let Ok(mut guard) = cache.lock() {
+                    *guard = None;
                 }
             }
         }
@@ -155,7 +183,7 @@ pub async fn ping_minecraft_server(
         .await
         .map_err(|_| ThkError::Process("Timed out reading Minecraft status packet".into()))??;
 
-    let ping_ms = measure_ping_pong(&mut stream, tcp_rtt_ms).await;
+    let ping_ms = measure_ping_pong(&mut stream, tcp_rtt_ms, connect_timeout).await;
 
     let root: Value = serde_json::from_str(&status_json_str)?;
     let version_name = root
@@ -222,19 +250,29 @@ pub async fn ping_minecraft_server(
     })
 }
 
-async fn measure_ping_pong(stream: &mut TcpStream, fallback_ms: u64) -> u64 {
+async fn measure_ping_pong(
+    stream: &mut TcpStream,
+    fallback_ms: u64,
+    connect_timeout: Duration,
+) -> u64 {
     let payload_ts = 0x5448_4B4C_4155_4348i64;
-    let pkt = build_packet(0x01, &payload_ts.to_be_bytes());
+    let payload_bytes = payload_ts.to_be_bytes();
+    let pkt = build_packet(0x01, &payload_bytes);
     let started = Instant::now();
-    let res: Result<u64, ThkError> = timeout(Duration::from_millis(2000), async {
+    let budget = connect_timeout.min(Duration::from_millis(2000));
+    let res: Result<u64, ThkError> = timeout(budget, async {
         stream.write_all(&pkt).await?;
         stream.flush().await?;
-        let pkt_len = read_varint_async(stream).await? as usize;
+        let pkt_len = read_varint_async(stream).await?;
         if !(9..=32).contains(&pkt_len) {
             return Err(ThkError::Process("Unexpected pong length".into()));
         }
-        let mut buf = vec![0u8; pkt_len];
+        let mut buf = vec![0u8; pkt_len as usize];
         stream.read_exact(&mut buf).await?;
+        let (pkt_id, used) = decode_varint_slice(&buf)?;
+        if pkt_id != 0x01 || buf.len() < used + 8 || buf[used..used + 8] != payload_bytes {
+            return Err(ThkError::Process("Invalid pong payload".into()));
+        }
         Ok(started.elapsed().as_millis() as u64)
     })
     .await
@@ -260,8 +298,11 @@ async fn read_status_response_json(stream: &mut TcpStream) -> ThkResult<String> 
         )));
     }
     let (json_len, consumed_len) = decode_varint_slice(&packet_buf[consumed_id..])?;
+    if json_len < 0 {
+        return Err(ThkError::Process("Negative status JSON length".into()));
+    }
     let start = consumed_id + consumed_len;
-    let end = start.saturating_add(json_len.max(0) as usize);
+    let end = start.saturating_add(json_len as usize);
     if end > packet_buf.len() {
         return Err(ThkError::Process("Truncated status JSON payload".into()));
     }

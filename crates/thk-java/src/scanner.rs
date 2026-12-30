@@ -528,6 +528,8 @@ pub fn parse_java_version_output(output: &str) -> Option<(u32, String, String)> 
         "Amazon Corretto"
     } else if lower.contains("liberica") || lower.contains("bellsoft") {
         "BellSoft Liberica"
+    } else if lower.contains("openj9") || lower.contains("semeru") {
+        "IBM Semeru (OpenJ9)"
     } else if lower.contains("openjdk") {
         "OpenJDK"
     } else {

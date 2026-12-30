@@ -556,7 +556,27 @@ impl InstanceSupervisor {
                                     handle.port
                                 ),
                             );
-                            authlib_jvm_args = handle.jvm_args(&agent_jar);
+                            let effective_agent_jar = if cfg!(windows)
+                                && !agent_jar.to_string_lossy().is_ascii()
+                                && relativize_path_to_base(&agent_jar, &req.profile.instance_path)
+                                    .is_none_or(|r| !r.to_string_lossy().is_ascii())
+                            {
+                                let staged_agent = vanilla.natives_dir.join("authlib-injector.jar");
+                                let _ = std::fs::create_dir_all(&vanilla.natives_dir);
+                                if std::fs::hard_link(&agent_jar, &staged_agent)
+                                    .or_else(|_| {
+                                        std::fs::copy(&agent_jar, &staged_agent).map(|_| ())
+                                    })
+                                    .is_ok()
+                                {
+                                    staged_agent
+                                } else {
+                                    agent_jar
+                                }
+                            } else {
+                                agent_jar
+                            };
+                            authlib_jvm_args = handle.jvm_args(&effective_agent_jar);
                             yggdrasil_handle = Some(handle);
                         }
                         Err(e) => {
@@ -1062,22 +1082,115 @@ fn relativize_classpath_entries_if_ascii(classpath: &str, instance_dir: &Path) -
     out.join(&sep.to_string())
 }
 
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".thk-probe-{}", uuid::Uuid::new_v4()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 fn resolve_ascii_argfile_dir(instance_dir: &Path) -> PathBuf {
-    if instance_dir.to_string_lossy().is_ascii() {
+    if instance_dir.to_string_lossy().is_ascii() && is_dir_writable(instance_dir) {
         return instance_dir.to_path_buf();
     }
     let temp = std::env::temp_dir();
-    if temp.to_string_lossy().is_ascii() {
+    if temp.to_string_lossy().is_ascii() && is_dir_writable(&temp) {
         return temp;
     }
     #[cfg(windows)]
     {
         let pub_temp = PathBuf::from(r"C:\Users\Public");
-        if pub_temp.is_dir() {
+        if pub_temp.is_dir() && is_dir_writable(&pub_temp) {
             return pub_temp;
         }
     }
     instance_dir.to_path_buf()
+}
+
+fn relativize_path_arg_if_ascii(raw_value: &str, instance_dir: &Path) -> String {
+    if raw_value.is_ascii() {
+        return raw_value.to_string();
+    }
+    let path = Path::new(raw_value);
+    if let Some(rel) = relativize_path_to_base(path, instance_dir) {
+        let rel_s = rel.display().to_string();
+        if rel_s.is_ascii() {
+            return rel_s;
+        }
+    }
+    raw_value.to_string()
+}
+
+fn relativize_windows_path_args(args: &mut [String], instance_dir: &Path) {
+    const PREFIX_PROPS: [&str; 6] = [
+        "-Djava.library.path=",
+        "-Djna.tmpdir=",
+        "-Dorg.lwjgl.system.SharedLibraryExtractPath=",
+        "-Dio.netty.native.workdir=",
+        "-DlibraryDirectory=",
+        "-Dminecraft.applet.TargetDirectory=",
+    ];
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if (arg == "-cp" || arg == "-classpath" || arg == "-p" || arg == "--module-path")
+            && idx + 1 < args.len()
+        {
+            args[idx + 1] = relativize_classpath_entries_if_ascii(&args[idx + 1], instance_dir);
+            idx += 2;
+            continue;
+        }
+        if (arg == "--gameDir" || arg == "--assetsDir" || arg == "--assetIndex")
+            && idx + 1 < args.len()
+        {
+            if arg == "--gameDir" {
+                args[idx + 1] = ".".to_string();
+            } else if arg == "--assetsDir" {
+                args[idx + 1] = relativize_path_arg_if_ascii(&args[idx + 1], instance_dir);
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("-javaagent:") {
+            if let Some((jar_part, opt_part)) = rest.split_once('=') {
+                let rel_jar = relativize_path_arg_if_ascii(jar_part, instance_dir);
+                args[idx] = format!("-javaagent:{rel_jar}={opt_part}");
+            } else {
+                let rel_jar = relativize_path_arg_if_ascii(rest, instance_dir);
+                args[idx] = format!("-javaagent:{rel_jar}");
+            }
+            idx += 1;
+            continue;
+        }
+        for prefix in PREFIX_PROPS {
+            if let Some(val) = arg.strip_prefix(prefix) {
+                let rel_val = relativize_path_arg_if_ascii(val, instance_dir);
+                args[idx] = format!("{prefix}{rel_val}");
+                break;
+            }
+        }
+        idx += 1;
+    }
+}
+
+fn disallows_manifest_cp_jar(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        let lower = a.to_ascii_lowercase();
+        lower.contains("fabricmc")
+            || lower.contains("quiltmc")
+            || lower.contains("bootstraplauncher")
+            || lower.contains("neoforged")
+            || lower.contains("cpw.mods")
+            || lower.contains("forgebootstrap")
+    })
 }
 
 fn encode_jar_manifest_file_uri(entry: &str, instance_dir: &Path) -> String {
@@ -1170,15 +1283,20 @@ fn prepare_command_args_with_argfile(
     instance_dir: &Path,
 ) -> ThkResult<(Vec<String>, LaunchArgfilesGuard)> {
     const CMDLINE_ARGFILE_THRESHOLD: usize = 24_000;
-    let estimated_chars: usize = full_args.iter().map(|s| s.len() + 3).sum();
+    let mut normalized = full_args.to_vec();
+    if cfg!(windows) {
+        relativize_windows_path_args(&mut normalized, instance_dir);
+    }
+
+    let estimated_chars: usize = normalized.iter().map(|s| s.len() + 3).sum();
     if java_major < 9 || estimated_chars <= CMDLINE_ARGFILE_THRESHOLD {
-        return Ok((full_args.to_vec(), LaunchArgfilesGuard::new(Vec::new())));
+        return Ok((normalized, LaunchArgfilesGuard::new(Vec::new())));
     }
 
     let argfile_dir = resolve_ascii_argfile_dir(instance_dir);
     let can_use_ascii_argfile = argfile_dir.to_string_lossy().is_ascii();
+    let allow_manifest_cp_jar = !disallows_manifest_cp_jar(&normalized);
     let mut created_files = Vec::new();
-    let mut normalized = full_args.to_vec();
 
     for idx in 0..normalized.len().saturating_sub(1) {
         let is_cp = normalized[idx] == "-cp" || normalized[idx] == "-classpath";
@@ -1188,6 +1306,7 @@ fn prepare_command_args_with_argfile(
                 relativize_classpath_entries_if_ascii(&normalized[idx + 1], instance_dir);
             if cfg!(windows)
                 && is_cp
+                && allow_manifest_cp_jar
                 && can_use_ascii_argfile
                 && !normalized[idx + 1].is_ascii()
                 && normalized[idx + 1].len() > 8_000
@@ -2293,7 +2412,10 @@ mod tests {
         let (cmd_args, mut guard) =
             prepare_command_args_with_argfile(&raw_args, 25, &inst_dir).unwrap();
         assert!(cmd_args.iter().any(|a| a.starts_with('@')));
-        assert!(cmd_args.contains(&inst_dir.display().to_string()));
+        assert!(cmd_args.iter().filter(|a| a.starts_with('@')).any(|arg| {
+            std::fs::read_to_string(&arg[1..])
+                .is_ok_and(|c| c.contains("\"--gameDir\"") && c.contains("\".\""))
+        }));
         let total_cmd_chars: usize = cmd_args.iter().map(|s| s.len() + 3).sum();
         assert!(total_cmd_chars < 1024);
         guard.cleanup_now().await;

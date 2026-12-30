@@ -112,7 +112,15 @@ pub async fn check_latest_release_cached(
             return match check_latest_release_via_html_redirect(downloader, repo, current_version)
                 .await
             {
-                Ok(outcome) => Ok((outcome, matching_cache.cloned())),
+                Ok(outcome) => Ok((
+                    outcome.clone(),
+                    Some(UpdateCheckCache {
+                        repo: repo.to_string(),
+                        current_version: current_version.to_string(),
+                        etag: None,
+                        outcome,
+                    }),
+                )),
                 Err(_) => Err(err),
             };
         }
@@ -301,6 +309,7 @@ fn parse_releases_list(
     }
 
     let mut first_newer_err: Option<ThkError> = None;
+    let mut saw_missing_platform_asset = false;
     for (ver, rel) in parsed_valid {
         if !ver.cmp_precedence(&local_ver).is_gt() {
             break;
@@ -308,6 +317,9 @@ fn parse_releases_list(
         match parse_latest_release(rel, current_version) {
             Ok(Some(info)) => return Ok(UpdateCheckOutcome::Available(info)),
             Ok(None) => break,
+            Err(err) if err.to_string().contains("has no update artifact for ") => {
+                saw_missing_platform_asset = true;
+            }
             Err(err) => {
                 if first_newer_err.is_none() {
                     first_newer_err = Some(err);
@@ -318,6 +330,7 @@ fn parse_releases_list(
 
     match first_newer_err {
         Some(err) => Err(err),
+        None if saw_missing_platform_asset => Ok(UpdateCheckOutcome::UpToDate),
         None => Ok(UpdateCheckOutcome::UpToDate),
     }
 }
@@ -556,9 +569,20 @@ pub fn apply_downloaded_update(update: &VerifiedUpdate) -> ThkResult<bool> {
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 let ps_exe = resolve_windows_powershell();
                 if needs_elevation {
+                    let mut cfg: WindowsUpdateConfig =
+                        serde_json::from_slice(&std::fs::read(&config_path)?)?;
+                    cfg.skip_relaunch = true;
+                    let dest_for_relaunch = cfg.destination.clone();
+                    std::fs::write(&config_path, serde_json::to_vec(&cfg)?)?;
                     let elevate_cmd =
                         format_windows_elevated_update_command(&ps_exe, &script_path, &config_path);
-                    let out = std::process::Command::new(&ps_exe)
+                    let esc_ps = |p: &Path| p.to_string_lossy().replace('\'', "''");
+                    let wrapper_cmd = format!(
+                        "$ErrorActionPreference = 'Stop'; $p = {elevate_cmd} -Wait -PassThru; if ($p.ExitCode -eq 0) {{ Start-Process -FilePath '{}' -WorkingDirectory '{}' }} else {{ exit $p.ExitCode }}",
+                        esc_ps(&dest_for_relaunch),
+                        esc_ps(dest_for_relaunch.parent().unwrap_or_else(|| Path::new(".")))
+                    );
+                    let _ = std::process::Command::new(&ps_exe)
                         .env_remove("PSModulePath")
                         .args([
                             "-NoProfile",
@@ -568,11 +592,13 @@ pub fn apply_downloaded_update(update: &VerifiedUpdate) -> ThkResult<bool> {
                             "-WindowStyle",
                             "Hidden",
                             "-Command",
-                            &elevate_cmd,
+                            &wrapper_cmd,
                         ])
                         .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
                         .creation_flags(CREATE_NO_WINDOW)
-                        .output()
+                        .spawn()
                         .map_err(|e| {
                             if let Some(job_dir) = script_path.parent() {
                                 let _ = std::fs::remove_dir_all(job_dir);
@@ -581,17 +607,6 @@ pub fn apply_downloaded_update(update: &VerifiedUpdate) -> ThkResult<bool> {
                                 "Failed to request Administrator permission for update: {e}"
                             ))
                         })?;
-                    if !out.status.success() {
-                        if let Some(job_dir) = script_path.parent() {
-                            let _ = std::fs::remove_dir_all(job_dir);
-                        }
-                        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                        return Err(ThkError::Process(if detail.is_empty() {
-                            "Administrator permission was declined; cannot update launcher inside a protected folder.".into()
-                        } else {
-                            format!("Administrator update launch failed: {detail}")
-                        }));
-                    }
                     return Ok(true);
                 }
 
@@ -623,6 +638,10 @@ pub fn apply_downloaded_update(update: &VerifiedUpdate) -> ThkResult<bool> {
                         ThkError::Process(format!("Failed to launch update helper: {e}"))
                     })?;
                 return Ok(true);
+            } else {
+                return Err(ThkError::InvalidInput(
+                    "Update source is the running executable.".into(),
+                ));
             }
         }
     }
@@ -903,6 +922,8 @@ struct WindowsUpdateConfig {
     failed: PathBuf,
     lock: PathBuf,
     sha256: String,
+    #[serde(default)]
+    skip_relaunch: bool,
 }
 
 #[cfg(windows)]
@@ -936,6 +957,7 @@ fn prepare_windows_update(
         lock: parent.join(format!(".{name}.update-lock")),
         destination,
         sha256: update.sha256.clone(),
+        skip_relaunch: false,
     };
     let job_dir = script_dir.join(format!("apply-{id}"));
     std::fs::create_dir(&job_dir)?;

@@ -130,7 +130,7 @@ pub(crate) fn should_render_3d_viewport(
         return false;
     }
     match section {
-        ActiveSection::Accounts => true,
+        ActiveSection::Accounts => !game_running,
         ActiveSection::Home => !app.settings.low_ram_mode && !game_running,
         ActiveSection::Modpacks | ActiveSection::Servers => false,
     }
@@ -1219,6 +1219,12 @@ pub fn render_detached_viewports(
                                 ) {
                                     app.click_sfx();
                                     app.detached.secondary_section = next_sec;
+                                    if next_sec == ActiveSection::Modpacks
+                                        && app.modpacks.hits.is_empty()
+                                        && !app.modpacks.searching
+                                    {
+                                        app.search_modpacks();
+                                    }
                                 }
                             });
                         });
@@ -1424,14 +1430,18 @@ fn render_bottom_status_bar(
                         ui.label(RichText::new(summary).size(12.2).strong());
                         badge(ui, &speed, ACCENT_EMERALD);
                     } else if let Some(ref msg) = app.busy_message {
-                        ui.spinner();
+                        if ui.ctx().input(|i| i.focused) {
+                            ui.spinner();
+                        }
                         ui.label(RichText::new(msg).size(12.5).strong());
                     } else if let Some(mp_title) = minimized_mp_title
                         .as_ref()
                         .or(minimized_disk_title.as_ref())
                         .or(minimized_git_title.as_ref())
                     {
-                        ui.spinner();
+                        if ui.ctx().input(|i| i.focused) {
+                            ui.spinner();
+                        }
                         ui.label(
                             RichText::new(format!(
                                 "{}: {mp_title}",

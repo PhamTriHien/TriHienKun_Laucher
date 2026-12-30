@@ -1312,12 +1312,17 @@ pub(crate) fn bind_multicast_lan_socket() -> ThkResult<StdUdpSocket> {
     let mut joined_any = sock
         .join_multicast_v4(&MC_LAN_MULTICAST_GROUP, &Ipv4Addr::UNSPECIFIED)
         .is_ok();
+    if sock
+        .join_multicast_v4(&MC_LAN_MULTICAST_GROUP, &Ipv4Addr::LOCALHOST)
+        .is_ok()
+    {
+        joined_any = true;
+    }
     let snap = detect_local_network_snapshot();
     for iface in snap.interfaces {
-        if !iface.is_virtual_hypervisor
-            && sock
-                .join_multicast_v4(&MC_LAN_MULTICAST_GROUP, &iface.ipv4)
-                .is_ok()
+        if sock
+            .join_multicast_v4(&MC_LAN_MULTICAST_GROUP, &iface.ipv4)
+            .is_ok()
         {
             joined_any = true;
         }

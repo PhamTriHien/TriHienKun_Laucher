@@ -44,7 +44,7 @@ pub struct ModSyncManifest {
 
 #[derive(Debug, Clone, Default)]
 pub struct ModDirectoryIndex {
-    cache: HashMap<String, (u64, i64, String)>,
+    cache: HashMap<String, (u64, Option<std::time::SystemTime>, String)>,
     pub revision: u64,
     last_signature: Vec<(String, u64, String)>,
 }
@@ -64,8 +64,26 @@ impl SyncPlan {
     }
 }
 
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem);
+    let upper = base.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper
+                .as_bytes()
+                .get(3)
+                .is_some_and(|b| (b'1'..=b'9').contains(b)))
+}
+
 pub fn parse_mod_filename(name: &str) -> Option<(String, bool)> {
-    if name.starts_with('.') {
+    if name.is_empty() || name != name.trim() || name.starts_with('.') {
+        return None;
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+    {
         return None;
     }
     if SafePath::validate_single_name(name).is_err() {
@@ -74,9 +92,18 @@ pub fn parse_mod_filename(name: &str) -> Option<(String, bool)> {
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".jar.disabled") {
         let base_len = name.len() - ".disabled".len();
-        return Some((name[..base_len].to_string(), false));
+        let base = &name[..base_len];
+        let stem = &base[..base.len() - ".jar".len()];
+        if stem.is_empty() || is_windows_reserved_stem(stem) {
+            return None;
+        }
+        return Some((base.to_string(), false));
     }
     if lower.ends_with(".jar") {
+        let stem = &name[..name.len() - ".jar".len()];
+        if stem.is_empty() || is_windows_reserved_stem(stem) {
+            return None;
+        }
         return Some((name.to_string(), true));
     }
     None
@@ -115,7 +142,8 @@ impl ModDirectoryIndex {
             )));
         }
 
-        let mut next_cache: HashMap<String, (u64, i64, String)> = HashMap::new();
+        let mut next_cache: HashMap<String, (u64, Option<std::time::SystemTime>, String)> =
+            HashMap::new();
         let mut files = Vec::new();
         let mut total_bytes = 0u64;
 
@@ -132,16 +160,20 @@ impl ModDirectoryIndex {
                     continue;
                 };
                 let size = fs_meta.len();
-                let modified_unix = system_time_to_unix(fs_meta.modified());
+                let modified_res = fs_meta.modified();
+                let modified_time = modified_res.as_ref().ok().copied();
+                let modified_unix = system_time_to_unix(modified_res);
                 let sha256 = match self.cache.get(&file_name) {
                     Some((c_size, c_mtime, c_sha))
-                        if *c_size == size && *c_mtime == modified_unix =>
+                        if *c_size == size
+                            && modified_time.is_some()
+                            && *c_mtime == modified_time =>
                     {
                         c_sha.clone()
                     }
                     _ => sha256_file(&path)?,
                 };
-                next_cache.insert(file_name.clone(), (size, modified_unix, sha256.clone()));
+                next_cache.insert(file_name.clone(), (size, modified_time, sha256.clone()));
                 total_bytes = total_bytes.saturating_add(size);
                 files.push(ModSyncFileEntry {
                     file_name,
@@ -250,26 +282,56 @@ pub fn compute_sync_plan(
         valid_entries.push(entry.clone());
     }
 
+    let local_lookup: HashMap<String, (&String, u64, &String)> = local_files
+        .iter()
+        .map(|(k, (sz, sha))| {
+            let lookup_key = if cfg!(windows) {
+                k.to_ascii_lowercase()
+            } else {
+                k.clone()
+            };
+            (lookup_key, (k, *sz, sha))
+        })
+        .collect();
+    let fold_key = |name: &str| {
+        if cfg!(windows) {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_string()
+        }
+    };
+
     let mut claimed_local: HashSet<String> = HashSet::new();
     let mut plan = SyncPlan::default();
 
     for entry in &valid_entries {
-        if let Some((local_size, local_sha)) = local_files.get(&entry.file_name) {
+        if let Some((actual_name, local_size, local_sha)) =
+            local_lookup.get(&fold_key(&entry.file_name))
+        {
             if *local_size == entry.size && local_sha.eq_ignore_ascii_case(&entry.sha256) {
-                claimed_local.insert(entry.file_name.clone());
-                plan.skipped_count += 1;
+                claimed_local.insert((*actual_name).clone());
+                if *actual_name != &entry.file_name {
+                    plan.to_rename
+                        .push(((*actual_name).clone(), entry.file_name.clone()));
+                } else {
+                    plan.skipped_count += 1;
+                }
                 continue;
             }
         }
 
         if let Some(twin_name) = toggle_twin_filename(&entry.file_name) {
-            if !remote_exact_names.contains(&twin_name.to_ascii_lowercase())
-                && !claimed_local.contains(&twin_name)
-            {
-                if let Some((local_size, local_sha)) = local_files.get(&twin_name) {
-                    if *local_size == entry.size && local_sha.eq_ignore_ascii_case(&entry.sha256) {
-                        claimed_local.insert(twin_name.clone());
-                        plan.to_rename.push((twin_name, entry.file_name.clone()));
+            if !remote_exact_names.contains(&twin_name.to_ascii_lowercase()) {
+                if let Some((actual_twin, local_size, local_sha)) =
+                    local_lookup.get(&fold_key(&twin_name))
+                {
+                    if !claimed_local.contains(*actual_twin)
+                        && *local_size == entry.size
+                        && local_sha.eq_ignore_ascii_case(&entry.sha256)
+                    {
+                        claimed_local.insert((*actual_twin).clone());
+                        plan.to_rename
+                            .push(((*actual_twin).clone(), entry.file_name.clone()));
                         continue;
                     }
                 }

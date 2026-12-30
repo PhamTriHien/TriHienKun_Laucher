@@ -74,7 +74,26 @@ pub async fn upload_skin_to_mineskin(
         .await?;
 
     let status = resp.status();
-    let body = resp.text().await?;
+    const MAX_MINESKIN_RESPONSE_BYTES: usize = 1024 * 1024;
+    if let Some(len) = resp.content_length() {
+        if len > MAX_MINESKIN_RESPONSE_BYTES as u64 {
+            return Err(ThkError::Provider(
+                "MineSkin response exceeded 1 MiB safety limit".into(),
+            ));
+        }
+    }
+    let mut raw = Vec::new();
+    let mut resp = resp;
+    while let Some(chunk) = resp.chunk().await? {
+        if raw.len().saturating_add(chunk.len()) > MAX_MINESKIN_RESPONSE_BYTES {
+            return Err(ThkError::Provider(
+                "MineSkin response exceeded 1 MiB safety limit".into(),
+            ));
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8(raw)
+        .map_err(|e| ThkError::Provider(format!("MineSkin response was invalid UTF-8: {e}")))?;
     parse_mineskin_v2_response(status, &body, variant)
 }
 

@@ -112,43 +112,29 @@ pub async fn pick_folder_async(title: &str) -> Option<PathBuf> {
     }
 }
 
-pub fn pick_file_sync() -> Option<PathBuf> {
-    #[cfg(not(target_os = "android"))]
-    {
-        rfd::FileDialog::new().pick_file()
-    }
-    #[cfg(target_os = "android")]
-    {
-        None
-    }
-}
-
-pub fn pick_folder_sync() -> Option<PathBuf> {
-    #[cfg(not(target_os = "android"))]
-    {
-        rfd::FileDialog::new().pick_folder()
-    }
-    #[cfg(target_os = "android")]
-    {
-        None
-    }
-}
-
 pub fn open_external_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || (!lower.starts_with("http://") && !lower.starts_with("https://"))
+    {
+        return Err("Only http:// and https:// URLs are allowed.".to_string());
+    }
     #[cfg(not(target_os = "android"))]
     {
-        open::that(url).map_err(|e| e.to_string())
+        open::that_detached(trimmed).map_err(|e| e.to_string())
     }
     #[cfg(target_os = "android")]
     {
-        thk_core::android_bridge_open_url(url).map_err(|e| e.to_string())
+        thk_core::android_bridge_open_url(trimmed).map_err(|e| e.to_string())
     }
 }
 
 pub fn open_local_path(path: &Path) -> Result<(), String> {
     #[cfg(not(target_os = "android"))]
     {
-        open::that(path).map_err(|e| e.to_string())
+        open::that_detached(path).map_err(|e| e.to_string())
     }
     #[cfg(target_os = "android")]
     {

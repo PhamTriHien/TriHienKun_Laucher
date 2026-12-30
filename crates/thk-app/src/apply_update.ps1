@@ -29,16 +29,29 @@ try {
         }
     }
 
-    $lock = [System.IO.File]::Open($config.lock, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    $lock = New-Object System.IO.FileStream(
+        $config.lock,
+        [System.IO.FileMode]::CreateNew,
+        [System.IO.FileAccess]::Write,
+        [System.IO.FileShare]::None,
+        4096,
+        [System.IO.FileOptions]::DeleteOnClose
+    )
     if ((Test-Path -LiteralPath $config.staged) -or (Test-Path -LiteralPath $config.backup)) {
         throw 'Update staging or backup path already exists; refusing to overwrite recovery data.'
     }
+    $staged = $true
     $copyAttempt = 0
     while ($true) {
         try {
             [System.IO.File]::Copy($config.source, $config.staged, $false)
             break
         } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+            try {
+                if (Test-Path -LiteralPath $config.staged) {
+                    [System.IO.File]::Delete($config.staged)
+                }
+            } catch {}
             $copyAttempt++
             if ($copyAttempt -ge 15) {
                 throw
@@ -46,7 +59,6 @@ try {
             Start-Sleep -Milliseconds 250
         }
     }
-    $staged = $true
     $sha256 = [System.Security.Cryptography.SHA256]::Create()
     try {
         $stream = [System.IO.File]::OpenRead($config.staged)
@@ -70,7 +82,7 @@ try {
             break
         } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
             $replaceAttempt++
-            if ($replaceAttempt -ge 25) {
+            if ($replaceAttempt -ge 40) {
                 throw
             }
             Start-Sleep -Milliseconds 250
@@ -78,16 +90,25 @@ try {
     }
     $staged = $false
     $replaced = $true
-    $workDir = [System.IO.Path]::GetDirectoryName($config.destination)
-    $process = Start-Process -FilePath $config.destination -WorkingDirectory $workDir -PassThru
-    $replaced = $false
+    try {
+        Unblock-File -LiteralPath $config.destination -ErrorAction Ignore
+    } catch {}
+    $skipRelaunch = ($null -ne $config.PSObject.Properties['skip_relaunch']) -and [bool]$config.skip_relaunch
+    if ($skipRelaunch) {
+        $replaced = $false
+        Write-UpdateLog "Update applied (relaunch delegated to non-elevated caller). Backup: $($config.backup)"
+    } else {
+        $workDir = [System.IO.Path]::GetDirectoryName($config.destination)
+        $process = Start-Process -FilePath $config.destination -WorkingDirectory $workDir -PassThru
+        $replaced = $false
+        Write-UpdateLog "Update applied; started process $($process.Id). Backup: $($config.backup)"
+        $process.Dispose()
+    }
     try {
         if (Test-Path -LiteralPath $config.backup) {
             [System.IO.File]::SetAttributes($config.backup, [System.IO.FileAttributes]::Hidden)
         }
     } catch {}
-    Write-UpdateLog "Update applied; started process $($process.Id). Backup: $($config.backup)"
-    $process.Dispose()
     try {
         if (Test-Path -LiteralPath $config.source) {
             [System.IO.File]::Delete($config.source)
@@ -99,11 +120,23 @@ try {
 } catch {
     $failure = $_.Exception.Message
     if ($replaced) {
-        try {
-            [System.IO.File]::Replace($config.backup, $config.destination, $config.failed)
-            Write-UpdateLog 'Original executable restored.'
-        } catch {
-            $failure += " Rollback failed: $($_.Exception.Message). Recovery backup: $($config.backup)"
+        $rbAttempt = 0
+        while ($true) {
+            try {
+                [System.IO.File]::Replace($config.backup, $config.destination, $config.failed)
+                Write-UpdateLog 'Original executable restored.'
+                break
+            } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+                $rbAttempt++
+                if ($rbAttempt -ge 25) {
+                    $failure += " Rollback failed: $($_.Exception.Message). Recovery backup: $($config.backup)"
+                    break
+                }
+                Start-Sleep -Milliseconds 250
+            } catch {
+                $failure += " Rollback failed: $($_.Exception.Message). Recovery backup: $($config.backup)"
+                break
+            }
         }
     }
     Write-UpdateLog "ERROR: $failure"
@@ -112,7 +145,9 @@ try {
 } finally {
     if ($staged) {
         try {
-            [System.IO.File]::Delete($config.staged)
+            if (Test-Path -LiteralPath $config.staged) {
+                [System.IO.File]::Delete($config.staged)
+            }
         } catch {
             Write-UpdateLog "Could not remove staging file: $($_.Exception.Message)"
         }
@@ -120,7 +155,9 @@ try {
     if ($null -ne $lock) {
         $lock.Dispose()
         try {
-            [System.IO.File]::Delete($config.lock)
+            if (Test-Path -LiteralPath $config.lock) {
+                [System.IO.File]::Delete($config.lock)
+            }
         } catch {
             Write-UpdateLog "Could not release update lock: $($_.Exception.Message)"
         }

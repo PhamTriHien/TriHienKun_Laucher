@@ -835,7 +835,8 @@ where
         .unwrap_or_default();
 
     let include_client_jar_on_cp = !prof.main_class.contains("BootstrapLauncher")
-        && !prof.main_class.contains("ForgeBootstrap");
+        && !prof.main_class.contains("ForgeBootstrap")
+        && !prof.main_class.contains("net.neoforged.fml.startup.");
 
     Ok(LoaderLaunchPatch {
         main_class: prof.main_class,
@@ -959,18 +960,34 @@ fn verify_processor_outputs(
     let game_strs = extract_string_args(&args.game);
 
     if let Some(pos) = game_strs.iter().position(|s| s == "--fml.neoFormVersion") {
-        if let Some(neo_form) = game_strs.get(pos + 1) {
-            let mc_client_dir = libraries_dir
+        let patched_nf_ok = is_neoforge && {
+            let nf_ver = game_strs
+                .iter()
+                .position(|s| s == "--fml.neoForgeVersion")
+                .and_then(|p| game_strs.get(p + 1).map(String::as_str))
+                .unwrap_or(raw_loader_ver);
+            let patched = libraries_dir
                 .join("net")
-                .join("minecraft")
-                .join("client")
-                .join(format!("{mc_version}-{neo_form}"));
-            let srg = mc_client_dir.join(format!("client-{mc_version}-{neo_form}-srg.jar"));
-            let extra = mc_client_dir.join(format!("client-{mc_version}-{neo_form}-extra.jar"));
-            if !std::fs::metadata(&srg).is_ok_and(|m| m.is_file() && m.len() > 0)
-                || !std::fs::metadata(&extra).is_ok_and(|m| m.is_file() && m.len() > 0)
-            {
-                return false;
+                .join("neoforged")
+                .join("minecraft-client-patched")
+                .join(nf_ver)
+                .join(format!("minecraft-client-patched-{nf_ver}.jar"));
+            std::fs::metadata(&patched).is_ok_and(|m| m.is_file() && m.len() > 0)
+        };
+        if !patched_nf_ok {
+            if let Some(neo_form) = game_strs.get(pos + 1) {
+                let mc_client_dir = libraries_dir
+                    .join("net")
+                    .join("minecraft")
+                    .join("client")
+                    .join(format!("{mc_version}-{neo_form}"));
+                let srg = mc_client_dir.join(format!("client-{mc_version}-{neo_form}-srg.jar"));
+                let extra = mc_client_dir.join(format!("client-{mc_version}-{neo_form}-extra.jar"));
+                if !std::fs::metadata(&srg).is_ok_and(|m| m.is_file() && m.len() > 0)
+                    || !std::fs::metadata(&extra).is_ok_and(|m| m.is_file() && m.len() > 0)
+                {
+                    return false;
+                }
             }
         }
     } else if let Some(pos) = game_strs.iter().position(|s| s == "--fml.mcpVersion") {
@@ -1041,12 +1058,27 @@ where
 {
     let mut cmd = Command::new(java_bin);
     thk_java::configure_tokio_java_command_env(&mut cmd, java_bin, Some(launcher_dir));
+    let installer_jar_arg = if cfg!(windows) {
+        installer_jar
+            .strip_prefix(launcher_dir)
+            .ok()
+            .filter(|rel| rel.to_string_lossy().is_ascii())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| installer_jar.to_path_buf())
+    } else {
+        installer_jar.to_path_buf()
+    };
+    let install_client_arg = if cfg!(windows) {
+        PathBuf::from(".")
+    } else {
+        launcher_dir.to_path_buf()
+    };
     cmd.args(thk_java::android_jvm_system_property_args(launcher_dir))
         .arg("-Djava.awt.headless=true")
         .arg("-jar")
-        .arg(installer_jar)
+        .arg(&installer_jar_arg)
         .arg("--installClient")
-        .arg(launcher_dir)
+        .arg(&install_client_arg)
         .current_dir(launcher_dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());

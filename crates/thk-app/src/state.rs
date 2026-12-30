@@ -10,6 +10,7 @@ use egui_commonmark::CommonMarkCache;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thk_auth::{
@@ -42,10 +43,11 @@ use thk_launcher::{
     VersionSummary,
 };
 use thk_mods::{
-    check_git_modpack_update, check_local_content_updates, delete_local_content,
-    delete_local_world, delete_server_addon_file, enrich_unmatched_via_curseforge_fingerprint,
-    enrich_unmatched_via_modrinth_sha1, fetch_git_modpack_manifest, fetch_provider_project,
-    fetch_provider_versions, import_curseforge_zip, import_mrpack_archive, import_server_addon_jar,
+    check_git_modpack_update, check_git_modpack_update_fast, check_local_content_updates,
+    delete_local_content, delete_local_world, delete_server_addon_file,
+    enrich_unmatched_via_curseforge_fingerprint, enrich_unmatched_via_modrinth_sha1,
+    fetch_git_modpack_manifest, fetch_provider_project, fetch_provider_versions,
+    import_curseforge_zip, import_mrpack_archive, import_server_addon_jar,
     inspect_modpack_for_server, install_curseforge_content, install_curseforge_modpack_version,
     install_ftb_modpack_version, install_git_modpack, install_modrinth_content,
     install_modrinth_modpack_version, install_selected_optimizations,
@@ -150,6 +152,14 @@ pub enum TextureSlot {
     Skin,
     Cape,
     Elytra,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerTarget {
+    HomeProfileJava,
+    NewProfileCustomDir,
+    NewServerCustomDir,
+    ServerEditJava,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,6 +291,9 @@ pub enum AppAsyncEvent {
         total_hits: usize,
     },
     InlineProjectSelected {
+        seq: u64,
+        profile_id: String,
+        kind: ContentKind,
         detail: ProjectDetail,
         versions: Vec<ProjectVersion>,
     },
@@ -362,6 +375,7 @@ pub enum AppAsyncEvent {
     },
     ModpackRemoteImageLoaded {
         cache_key: String,
+        epoch: u64,
         image: Option<egui::ColorImage>,
     },
     ModpackCustomDirPicked(PathBuf),
@@ -407,6 +421,8 @@ pub enum AppAsyncEvent {
         total_hits: usize,
     },
     ServerAddonVersionsLoaded {
+        seq: u64,
+        server_id: String,
         summary: ProjectSummary,
         versions: Vec<ProjectVersion>,
     },
@@ -417,6 +433,7 @@ pub enum AppAsyncEvent {
         result: Result<(Vec<ProjectSummary>, usize), String>,
     },
     NewServerCloudVersionsLoaded {
+        seq: u64,
         project_id: String,
         result: Result<Vec<ProjectVersion>, String>,
     },
@@ -433,9 +450,15 @@ pub enum AppAsyncEvent {
         result: Result<FtpDeploySummary, String>,
         cancelled: bool,
     },
-    DeviceCodeReady(DeviceCodeSession),
+    DeviceCodeReady {
+        seq: u64,
+        session: DeviceCodeSession,
+    },
     MicrosoftAccountLoggedIn(Account),
-    AuthError(String),
+    AuthError {
+        device_seq: Option<u64>,
+        message: String,
+    },
     AccountTextureSaved {
         account: Account,
         slot: TextureSlot,
@@ -450,10 +473,16 @@ pub enum AppAsyncEvent {
     },
     RemoteAccountTextureCached {
         cache_key: String,
+        succeeded: bool,
     },
     ServerSkinCommandReady {
+        seq: u64,
         account_id: String,
         result: Result<MineSkinUploadResult, String>,
+    },
+    FileOrFolderPicked {
+        target: PickerTarget,
+        path: PathBuf,
     },
     JavaScanCompleted(Vec<JavaInstallation>),
     JavaDistroPackagesLoaded {
@@ -470,9 +499,13 @@ pub enum AppAsyncEvent {
         cancelled: bool,
     },
     UpdateApplyCompleted(Result<bool, String>),
-    ModSyncHostEvent(ModSyncHostEvent),
+    ModSyncHostEvent {
+        generation: u64,
+        event: ModSyncHostEvent,
+    },
     ModSyncHostStarted {
         source_key: String,
+        generation: u64,
         handle: ModSyncHostHandle,
     },
     ModSyncClientProgress {
@@ -733,15 +766,17 @@ pub struct HomeViewState {
     pub mojang_versions: Vec<VersionSummary>,
     pub include_snapshots: bool,
     pub loader_versions: HashMap<(String, LoaderType), Vec<LoaderVersionEntry>>,
+    pub loader_versions_loading: HashSet<(String, LoaderType)>,
     pub local_items: Vec<LocalContentItem>,
     pub local_filter: String,
     pub content_updates: Vec<ContentUpdateCandidate>,
-    pub checking_updates: bool,
+    pub checking_updates_target: Option<(String, ContentKind)>,
     pub show_online_browser: bool,
     pub online_provider: ProviderSource,
     pub online_query: String,
     pub online_page: usize,
     pub online_search_seq: u64,
+    pub online_select_seq: u64,
     pub online_total_hits: usize,
     pub online_hits: Vec<ProjectSummary>,
     pub online_selected: Option<(ProjectDetail, Vec<ProjectVersion>)>,
@@ -775,15 +810,17 @@ impl Default for HomeViewState {
             mojang_versions: Vec::new(),
             include_snapshots: false,
             loader_versions: HashMap::new(),
+            loader_versions_loading: HashSet::new(),
             local_items: Vec::new(),
             local_filter: String::new(),
             content_updates: Vec::new(),
-            checking_updates: false,
+            checking_updates_target: None,
             show_online_browser: false,
             online_provider: ProviderSource::Modrinth,
             online_query: String::new(),
             online_page: 0,
             online_search_seq: 0,
+            online_select_seq: 0,
             online_total_hits: 0,
             online_hits: Vec::new(),
             online_selected: None,
@@ -889,6 +926,7 @@ pub struct ModpacksViewState {
     pub texture_order: VecDeque<String>,
     pub texture_bytes: HashMap<String, usize>,
     pub texture_total_bytes: usize,
+    pub texture_epoch: u64,
     pub pending_textures: HashSet<String>,
     pub failed_textures: HashSet<String>,
     pub detail_normalized_md: Option<(String, Arc<str>)>,
@@ -930,6 +968,7 @@ impl Default for ModpacksViewState {
             texture_order: VecDeque::new(),
             texture_bytes: HashMap::new(),
             texture_total_bytes: 0,
+            texture_epoch: 0,
             pending_textures: HashSet::new(),
             failed_textures: HashSet::new(),
             detail_normalized_md: None,
@@ -968,6 +1007,7 @@ pub struct NewServerDraft {
     pub cloud_hits: Vec<ProjectSummary>,
     pub cloud_searching: bool,
     pub cloud_search_seq: u64,
+    pub cloud_versions_seq: u64,
     pub cloud_loading_versions: bool,
     pub cloud_selected: Option<(ProjectSummary, Vec<ProjectVersion>)>,
     pub cloud_chosen_ver_idx: usize,
@@ -1001,6 +1041,7 @@ impl Default for NewServerDraft {
             cloud_hits: Vec::new(),
             cloud_searching: false,
             cloud_search_seq: 0,
+            cloud_versions_seq: 0,
             cloud_loading_versions: false,
             cloud_selected: None,
             cloud_chosen_ver_idx: 0,
@@ -1045,6 +1086,7 @@ pub struct ServersViewState {
     pub new_draft: NewServerDraft,
     pub edit_draft: ServerEditDraft,
     pub engine_versions: HashMap<ServerEngine, Vec<String>>,
+    pub engine_versions_loading: HashSet<ServerEngine>,
     pub runnable_targets: Vec<String>,
     pub console_input: String,
     pub server_logs: HashMap<String, Vec<String>>,
@@ -1089,6 +1131,7 @@ pub struct ServersViewState {
     pub addon_query: String,
     pub addon_page: usize,
     pub addon_search_seq: u64,
+    pub addon_versions_seq: u64,
     pub addon_total_hits: usize,
     pub addon_hits: Vec<ProjectSummary>,
     pub addon_selected: Option<(ProjectSummary, Vec<ProjectVersion>)>,
@@ -1096,8 +1139,8 @@ pub struct ServersViewState {
     pub ftp_config: FtpDeployConfig,
     pub ftp_password: String,
     pub ftp_loaded_for_id: String,
-    pub ftp_testing: bool,
-    pub ftp_deploying: bool,
+    pub ftp_testing: Option<String>,
+    pub ftp_deploying: Option<String>,
     pub ftp_deploy_cancel: Option<CancellationToken>,
     pub ftp_last_status: Option<(bool, String)>,
     pub selected_server_git_binding: Option<GitModpackBinding>,
@@ -1112,6 +1155,7 @@ impl Default for ServersViewState {
             new_draft: NewServerDraft::default(),
             edit_draft: ServerEditDraft::default(),
             engine_versions: HashMap::new(),
+            engine_versions_loading: HashSet::new(),
             runnable_targets: Vec::new(),
             console_input: String::new(),
             server_logs: HashMap::new(),
@@ -1156,6 +1200,7 @@ impl Default for ServersViewState {
             addon_query: String::new(),
             addon_page: 0,
             addon_search_seq: 0,
+            addon_versions_seq: 0,
             addon_total_hits: 0,
             addon_hits: Vec::new(),
             addon_selected: None,
@@ -1163,8 +1208,8 @@ impl Default for ServersViewState {
             ftp_config: FtpDeployConfig::default(),
             ftp_password: String::new(),
             ftp_loaded_for_id: String::new(),
-            ftp_testing: false,
-            ftp_deploying: false,
+            ftp_testing: None,
+            ftp_deploying: None,
             ftp_deploy_cancel: None,
             ftp_last_status: None,
             selected_server_git_binding: None,
@@ -1179,6 +1224,7 @@ pub struct AccountsViewState {
     pub offline_variant: SkinVariant,
     pub device_session: Option<DeviceCodeSession>,
     pub device_cancel: Option<CancellationToken>,
+    pub device_flow_seq: u64,
     pub desktop_challenge: Option<DesktopAuthChallenge>,
     pub desktop_redirect_input: String,
     pub custom_client_id: String,
@@ -1188,8 +1234,10 @@ pub struct AccountsViewState {
     pub last_viewport_fast_key: String,
     pub last_back_mode_account_id: Option<String>,
     pub remote_tex_fetching: HashSet<String>,
+    pub remote_tex_failed_at: HashMap<String, Instant>,
     pub synced_profile_ids: HashSet<String>,
     pub server_skin_uploading: bool,
+    pub server_skin_seq: u64,
     pub server_skin_command: Option<(String, String)>,
 }
 
@@ -1202,6 +1250,7 @@ impl Default for AccountsViewState {
             offline_variant: SkinVariant::Wide,
             device_session: None,
             device_cancel: None,
+            device_flow_seq: 0,
             desktop_challenge: None,
             desktop_redirect_input: String::new(),
             custom_client_id: String::new(),
@@ -1211,8 +1260,10 @@ impl Default for AccountsViewState {
             last_viewport_fast_key: String::new(),
             last_back_mode_account_id: None,
             remote_tex_fetching: HashSet::new(),
+            remote_tex_failed_at: HashMap::new(),
             synced_profile_ids: HashSet::new(),
             server_skin_uploading: false,
+            server_skin_seq: 0,
             server_skin_command: None,
         }
     }
@@ -1341,6 +1392,7 @@ pub struct ModSyncViewState {
     pub selected_host_source_key: String,
     pub host_configs: HashMap<String, ModSyncHostStoredConfig>,
     pub host_handles: HashMap<String, ModSyncHostHandle>,
+    pub host_generations: HashMap<String, u64>,
     pub host_statuses: HashMap<String, ModSyncHostStatus>,
     pub host_stopping: HashSet<String>,
     pub client_configs: HashMap<String, ModSyncClientStoredConfig>,
@@ -1398,6 +1450,7 @@ pub struct UpdaterViewState {
     pub download_cancel: Option<CancellationToken>,
     pub auto_apply_deadline: Option<Instant>,
     pub available: Option<UpdateReleaseInfo>,
+    pub dismissed_mandatory_version: Option<String>,
     pub downloaded_file: Option<VerifiedUpdate>,
     pub status_line: Option<String>,
 }
@@ -1489,6 +1542,9 @@ pub struct LauncherAppState {
     pub font_scale_drag_dirty: bool,
     pub settings_slider_dirty: bool,
     pub cached_custom_music_file: Option<PathBuf>,
+    pub(crate) ui_focused_and_visible: Arc<AtomicBool>,
+    pub(crate) viewing_game_logs: Arc<AtomicBool>,
+    pub(crate) viewing_server_console_or_stats: Arc<AtomicBool>,
 
     pub home: HomeViewState,
     pub modpacks: ModpacksViewState,
@@ -1583,12 +1639,17 @@ impl LauncherAppState {
             LocalServerSupervisor::new(paths.clone(), downloader.clone());
         let (lan_coordinator, mut lan_rx) = LanShareCoordinator::new();
 
+        let ui_focused_and_visible = Arc::new(AtomicBool::new(true));
+        let viewing_game_logs = Arc::new(AtomicBool::new(false));
+        let viewing_server_console_or_stats = Arc::new(AtomicBool::new(false));
+
         let (ui_tx, ui_rx) = mpsc::unbounded_channel::<AppAsyncEvent>();
 
         {
             let tx = ui_tx.clone();
             let ctx = egui_ctx.clone();
             let rt_repaint = rt.clone();
+            let view_logs = Arc::clone(&viewing_game_logs);
             rt.spawn(async move {
                 let mut last_log_repaint = Instant::now()
                     .checked_sub(Duration::from_millis(70))
@@ -1612,6 +1673,9 @@ impl LauncherAppState {
                                 break;
                             }
                         }
+                        if !view_logs.load(Ordering::Relaxed) {
+                            continue;
+                        }
                         let now = Instant::now();
                         if now.duration_since(last_log_repaint) >= Duration::from_millis(66) {
                             last_log_repaint = now;
@@ -1620,9 +1684,12 @@ impl LauncherAppState {
                         } else if !trailing_scheduled {
                             trailing_scheduled = true;
                             let ctx_trail = ctx.clone();
+                            let view_logs_trail = Arc::clone(&view_logs);
                             rt_repaint.spawn(async move {
                                 tokio::time::sleep(Duration::from_millis(66)).await;
-                                ctx_trail.request_repaint();
+                                if view_logs_trail.load(Ordering::Relaxed) {
+                                    ctx_trail.request_repaint();
+                                }
                             });
                         }
                     } else {
@@ -1636,6 +1703,7 @@ impl LauncherAppState {
             let tx = ui_tx.clone();
             let ctx = egui_ctx.clone();
             let rt_repaint = rt.clone();
+            let view_srv = Arc::clone(&viewing_server_console_or_stats);
             rt.spawn(async move {
                 let mut last_log_repaint = Instant::now()
                     .checked_sub(Duration::from_millis(70))
@@ -1659,6 +1727,9 @@ impl LauncherAppState {
                                 break;
                             }
                         }
+                        if !view_srv.load(Ordering::Relaxed) {
+                            continue;
+                        }
                         let now = Instant::now();
                         if now.duration_since(last_log_repaint) >= Duration::from_millis(66) {
                             last_log_repaint = now;
@@ -1667,10 +1738,18 @@ impl LauncherAppState {
                         } else if !trailing_scheduled {
                             trailing_scheduled = true;
                             let ctx_trail = ctx.clone();
+                            let view_srv_trail = Arc::clone(&view_srv);
                             rt_repaint.spawn(async move {
                                 tokio::time::sleep(Duration::from_millis(66)).await;
-                                ctx_trail.request_repaint();
+                                if view_srv_trail.load(Ordering::Relaxed) {
+                                    ctx_trail.request_repaint();
+                                }
                             });
+                        }
+                    } else if matches!(ev, ServerSupervisorEvent::StatsUpdated { .. }) {
+                        let _ = tx.send(AppAsyncEvent::Server(ev));
+                        if view_srv.load(Ordering::Relaxed) {
+                            ctx.request_repaint();
                         }
                     } else {
                         let _ = tx.send(AppAsyncEvent::Server(ev));
@@ -1811,6 +1890,9 @@ impl LauncherAppState {
             font_scale_drag_dirty: false,
             settings_slider_dirty: false,
             cached_custom_music_file,
+            ui_focused_and_visible,
+            viewing_game_logs,
+            viewing_server_console_or_stats,
             home: HomeViewState {
                 profiles,
                 selected_profile_id,
@@ -1925,7 +2007,70 @@ impl LauncherAppState {
     }
 
     pub fn has_mandatory_launcher_update(&self) -> bool {
-        self.updater.available.is_some()
+        self.updater.available.as_ref().is_some_and(|rel| {
+            self.updater.dismissed_mandatory_version.as_deref() != Some(rel.version.as_str())
+        })
+    }
+
+    pub(crate) fn sync_ui_visibility_flags(&self, focused_and_visible: bool) {
+        self.ui_focused_and_visible
+            .store(focused_and_visible, Ordering::Relaxed);
+        #[cfg(not(target_os = "android"))]
+        let detached_logs = self.detached.game_logs_window_open;
+        #[cfg(target_os = "android")]
+        let detached_logs = false;
+        let view_logs = focused_and_visible
+            && ((self.section == ActiveSection::Home && self.home.active_tab == HomeTab::Logs)
+                || detached_logs);
+        self.viewing_game_logs.store(view_logs, Ordering::Relaxed);
+
+        #[cfg(not(target_os = "android"))]
+        let detached_srv = self.detached.server_console_window_open;
+        #[cfg(target_os = "android")]
+        let detached_srv = false;
+        let view_srv = focused_and_visible
+            && ((self.section == ActiveSection::Servers
+                && matches!(
+                    self.servers.active_tab,
+                    ServerTab::Console | ServerTab::AccessControl
+                ))
+                || detached_srv);
+        self.viewing_server_console_or_stats
+            .store(view_srv, Ordering::Relaxed);
+    }
+
+    pub fn pick_file_for(&self, target: PickerTarget) {
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let title = match target {
+            PickerTarget::HomeProfileJava | PickerTarget::ServerEditJava => self
+                .i18n
+                .tr("Chọn tệp thực thi Java", "Select Java executable"),
+            _ => self.i18n.tr("Chọn tệp", "Select File"),
+        }
+        .to_string();
+        self.rt.spawn(async move {
+            let exts: &[&str] = match target {
+                PickerTarget::HomeProfileJava | PickerTarget::ServerEditJava => &["exe"],
+                _ => &[],
+            };
+            if let Some(path) = crate::dialogs::pick_file_async(&title, Some("Files"), exts).await {
+                let _ = tx.send(AppAsyncEvent::FileOrFolderPicked { target, path });
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn pick_folder_for(&self, target: PickerTarget) {
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let title = self.i18n.tr("Chọn thư mục", "Select Folder").to_string();
+        self.rt.spawn(async move {
+            if let Some(path) = crate::dialogs::pick_folder_async(&title).await {
+                let _ = tx.send(AppAsyncEvent::FileOrFolderPicked { target, path });
+                ctx.request_repaint();
+            }
+        });
     }
 
     pub fn has_pending_modpack_update_for(&self, is_server: bool, target_id: &str) -> bool {
@@ -2608,6 +2753,7 @@ impl LauncherAppState {
         self.modpacks.texture_order.clear();
         self.modpacks.texture_bytes.clear();
         self.modpacks.texture_total_bytes = 0;
+        self.modpacks.texture_epoch = self.modpacks.texture_epoch.wrapping_add(1);
         self.modpacks.pending_textures.clear();
         self.modpacks.failed_textures.clear();
         self.modpacks.md_cache = CommonMarkCache::default();
@@ -2642,6 +2788,9 @@ impl LauncherAppState {
         }
         self.accounts.loaded_viewport_key.clear();
         self.accounts.last_viewport_fast_key.clear();
+        if self.is_hidden_to_tray || self.settings.low_ram_mode {
+            crate::ui_assets::evict_ui_textures(&self.egui_ctx);
+        }
         self.egui_ctx.forget_all_images();
         self.db.shrink_memory();
     }
@@ -2975,6 +3124,11 @@ impl LauncherAppState {
         self.home.editing_file_text.shrink_to_fit();
         self.home.selected_entries.clear();
         self.home.content_updates.clear();
+        self.home.online_hits.clear();
+        self.home.online_selected = None;
+        self.home.online_page = 0;
+        self.home.online_search_seq = self.home.online_search_seq.wrapping_add(1);
+        self.home.online_select_seq = self.home.online_select_seq.wrapping_add(1);
         self.sync_profile_edit_draft();
         self.sync_selected_profile_git_binding();
         self.refresh_selected_profile_tabs();
@@ -2995,7 +3149,18 @@ impl LauncherAppState {
         self.servers.editing_file_text.clear();
         self.servers.editing_file_text.shrink_to_fit();
         self.servers.selected_entries.clear();
+        self.servers.addon_hits.clear();
         self.servers.addon_selected = None;
+        self.servers.addon_page = 0;
+        self.servers.addon_search_seq = self.servers.addon_search_seq.wrapping_add(1);
+        self.servers.addon_versions_seq = self.servers.addon_versions_seq.wrapping_add(1);
+        if let Some(srv) = self.servers.servers.iter().find(|s| s.id == server_id) {
+            if !srv.engine.supports_plugins()
+                && self.servers.addon_provider == ProviderSource::Spiget
+            {
+                self.servers.addon_provider = ProviderSource::Modrinth;
+            }
+        }
         self.sync_server_edit_draft();
         self.sync_selected_server_ftp_config();
         self.sync_selected_server_room_config();
@@ -3150,6 +3315,10 @@ impl LauncherAppState {
         let Some(src) = self.selected_profile().cloned() else {
             return;
         };
+        let task_id = format!("dup-profile:{}", src.id);
+        if self.active_tasks.contains_key(&task_id) {
+            return;
+        }
         let new_id = Uuid::new_v4().to_string();
         let copy_suffix = self.i18n.tr("Bản sao", "Copy");
         let new_name = format!("{} ({copy_suffix})", src.name);
@@ -3161,6 +3330,21 @@ impl LauncherAppState {
         let lang = self.settings.language;
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
+        self.update_keyed_task(
+            task_id.clone(),
+            Some(DownloadProgress {
+                phase: "Duplicate".into(),
+                message: src.name.clone(),
+                completed_files: 0,
+                total_files: 1,
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                bytes_per_sec: 0,
+                percent: 0.0,
+            }),
+            None,
+            None,
+        );
         self.busy_message = Some(if lang == Language::Vi {
             format!("Đang nhân bản Profile '{}'...", src.name)
         } else {
@@ -3205,6 +3389,11 @@ impl LauncherAppState {
             .map_err(|e| e.to_string())
             .and_then(|r| r.map_err(|e| e.to_string()));
 
+            let _ = tx.send(AppAsyncEvent::KeyedTaskProgress {
+                task_id,
+                progress: None,
+                cancel: None,
+            });
             let _ = tx.send(AppAsyncEvent::BusyStatus(None));
             match res {
                 Ok(profile) => {
@@ -3273,6 +3462,30 @@ impl LauncherAppState {
                     .db
                     .set_kv(&format!("git_pack_profile:{profile_id}"), None);
                 let git_key = format!("profile:{profile_id}");
+                if self.git_pack_syncing_id.as_deref() == Some(git_key.as_str()) {
+                    if let Some(tok) = self.git_pack_sync_cancel.take() {
+                        tok.cancel();
+                    }
+                    self.git_pack_syncing_id = None;
+                }
+                let launch_prefix = format!("launch:{profile_id}:");
+                let addon_prefix = format!("inline-addon:{profile_id}:");
+                let to_cancel: Vec<String> = self
+                    .active_tasks
+                    .keys()
+                    .filter(|k| k.starts_with(&launch_prefix) || k.starts_with(&addon_prefix))
+                    .cloned()
+                    .collect();
+                for tid in to_cancel {
+                    if let Some(entry) = self.active_tasks.remove(&tid) {
+                        if let Some(tok) = entry.cancel {
+                            tok.cancel();
+                        }
+                    }
+                }
+                self.home
+                    .instance_logs
+                    .retain(|k, _| k.profile_id != profile_id);
                 self.git_pack_bindings.remove(&git_key);
                 self.git_pack_updates.remove(&git_key);
                 self.git_pack_checking_keys.remove(&git_key);
@@ -3382,6 +3595,35 @@ impl LauncherAppState {
                     .db
                     .set_kv(&format!("git_pack_server:{server_id}"), None);
                 let git_key = format!("server:{server_id}");
+                if self.git_pack_syncing_id.as_deref() == Some(git_key.as_str()) {
+                    if let Some(tok) = self.git_pack_sync_cancel.take() {
+                        tok.cancel();
+                    }
+                    self.git_pack_syncing_id = None;
+                }
+                let srv_addon_prefix = format!("srv-addon:{server_id}:");
+                let ftp_task_id = format!("ftp-deploy:{server_id}");
+                let to_cancel: Vec<String> = self
+                    .active_tasks
+                    .keys()
+                    .filter(|k| k.starts_with(&srv_addon_prefix) || k.as_str() == ftp_task_id)
+                    .cloned()
+                    .collect();
+                for tid in to_cancel {
+                    if let Some(entry) = self.active_tasks.remove(&tid) {
+                        if let Some(tok) = entry.cancel {
+                            tok.cancel();
+                        }
+                    }
+                }
+                if self.servers.ftp_deploying.as_deref() == Some(server_id.as_str()) {
+                    if let Some(tok) = self.servers.ftp_deploy_cancel.take() {
+                        tok.cancel();
+                    }
+                }
+                self.servers.server_logs.remove(&server_id);
+                self.servers.server_stats.remove(&server_id);
+                self.servers.server_states.remove(&server_id);
                 self.git_pack_bindings.remove(&git_key);
                 self.git_pack_updates.remove(&git_key);
                 self.git_pack_checking_keys.remove(&git_key);
@@ -3703,24 +3945,26 @@ impl LauncherAppState {
             return;
         }
         let key = (mc_version.to_string(), loader);
-        if self.home.loader_versions.contains_key(&key) {
+        if self.home.loader_versions.contains_key(&key)
+            || !self.home.loader_versions_loading.insert(key.clone())
+        {
             return;
         }
-        self.home.loader_versions.insert(key.clone(), Vec::new());
 
         let dl = self.downloader.clone();
         let mc_owned = mc_version.to_string();
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
-            if let Ok(entries) = list_loader_versions(&dl, loader, &mc_owned).await {
-                let _ = tx.send(AppAsyncEvent::LoaderVersionsLoaded {
-                    mc_version: mc_owned,
-                    loader,
-                    entries,
-                });
-                ctx.request_repaint();
-            }
+            let entries = list_loader_versions(&dl, loader, &mc_owned)
+                .await
+                .unwrap_or_default();
+            let _ = tx.send(AppAsyncEvent::LoaderVersionsLoaded {
+                mc_version: mc_owned,
+                loader,
+                entries,
+            });
+            ctx.request_repaint();
         });
     }
 
@@ -4022,10 +4266,10 @@ impl LauncherAppState {
         let Some(prof) = self.selected_profile().cloned() else {
             return;
         };
-        if self.home.checking_updates {
+        if self.home.checking_updates_target.is_some() {
             return;
         }
-        self.home.checking_updates = true;
+        self.home.checking_updates_target = Some((prof.id.clone(), kind));
         self.home.content_updates.clear();
 
         let dl = self.downloader.clone();
@@ -4318,6 +4562,9 @@ impl LauncherAppState {
         let ctx = self.egui_ctx.clone();
         let loader =
             (kind == ContentKind::Mod && prof.loader != LoaderType::Vanilla).then_some(prof.loader);
+        self.home.online_select_seq = self.home.online_select_seq.wrapping_add(1);
+        let seq = self.home.online_select_seq;
+        let prof_id = prof.id.clone();
         self.busy_message = Some(if lang == Language::Vi {
             format!("Đang tải phiên bản của '{}'...", summary.title)
         } else {
@@ -4344,7 +4591,13 @@ impl LauncherAppState {
             let _ = tx.send(AppAsyncEvent::BusyStatus(None));
             match (det_res, ver_res) {
                 (Ok(detail), Ok(versions)) => {
-                    let _ = tx.send(AppAsyncEvent::InlineProjectSelected { detail, versions });
+                    let _ = tx.send(AppAsyncEvent::InlineProjectSelected {
+                        seq,
+                        profile_id: prof_id,
+                        kind,
+                        detail,
+                        versions,
+                    });
                 }
                 (Err(e), _) | (_, Err(e)) => {
                     let _ = tx.send(AppAsyncEvent::Toast {
@@ -4374,6 +4627,9 @@ impl LauncherAppState {
             return;
         };
         let task_id = format!("inline-addon:{}:{}", prof.id, summary.project_id);
+        if self.active_tasks.contains_key(&task_id) {
+            return;
+        }
         let dl = self.downloader.clone();
         let db = Arc::clone(&self.db);
         let cf_key = self.settings.curseforge_api_key.clone();
@@ -5236,7 +5492,7 @@ impl LauncherAppState {
                         percent: 5.0,
                     });
                     let check_res = tokio::select! {
-                        res = check_git_modpack_update(&dl, &binding) => res,
+                        res = check_git_modpack_update_fast(&dl, &binding, Duration::from_secs(6)) => res,
                         _ = cancel.cancelled() => return Err(thk_core::ThkError::Cancelled),
                     };
                     match check_res {
@@ -5490,8 +5746,10 @@ impl LauncherAppState {
                 }
 
                 let binding_json = serde_json::to_string(&summary.binding)?;
-                db.upsert_server(&srv)?;
-                db.set_kv(&kv_key, Some(&binding_json))?;
+                if db.get_server(&srv.id)?.is_some() {
+                    db.upsert_server(&srv)?;
+                    db.set_kv(&kv_key, Some(&binding_json))?;
+                }
                 Ok(summary)
             }
             .await;
@@ -5578,7 +5836,9 @@ impl LauncherAppState {
             return true;
         }
 
-        if self.load_profile_git_binding(&profile.id).is_some()
+        if self
+            .load_profile_git_binding(&profile.id)
+            .is_some_and(|b| b.auto_sync_before_launch)
             || self.has_pending_modpack_update_for(false, &profile.id)
         {
             if self.git_pack_syncing_id.is_some() {
@@ -6488,7 +6748,13 @@ impl LauncherAppState {
         {
             return None;
         }
+        if !self.instance_supervisor.running_keys().is_empty()
+            && !self.ui_focused_and_visible.load(Ordering::Relaxed)
+        {
+            return None;
+        }
 
+        let epoch = self.modpacks.texture_epoch;
         self.modpacks.pending_textures.insert(cache_key.clone());
         let sem = Arc::clone(&self.modpacks.image_semaphore);
         let dl = self.downloader.clone();
@@ -6536,6 +6802,7 @@ impl LauncherAppState {
 
             let _ = tx.send(AppAsyncEvent::ModpackRemoteImageLoaded {
                 cache_key,
+                epoch,
                 image: decoded,
             });
             ctx.request_repaint();
@@ -6574,6 +6841,7 @@ impl LauncherAppState {
             return None;
         }
 
+        let epoch = self.modpacks.texture_epoch;
         self.modpacks.pending_textures.insert(cache_key.clone());
         let owned_path = path.to_path_buf();
         let tx = self.ui_tx.clone();
@@ -6603,6 +6871,7 @@ impl LauncherAppState {
 
             let _ = tx.send(AppAsyncEvent::ModpackRemoteImageLoaded {
                 cache_key,
+                epoch,
                 image: decoded,
             });
             ctx.request_repaint();
@@ -6612,18 +6881,20 @@ impl LauncherAppState {
     }
 
     pub fn ensure_engine_versions(&mut self, engine: ServerEngine) {
-        if self.servers.engine_versions.contains_key(&engine) {
+        if self.servers.engine_versions.contains_key(&engine)
+            || !self.servers.engine_versions_loading.insert(engine)
+        {
             return;
         }
-        self.servers.engine_versions.insert(engine, Vec::new());
         let dl = self.downloader.clone();
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
-            if let Ok(versions) = list_supported_versions_for_engine(&dl, engine).await {
-                let _ = tx.send(AppAsyncEvent::EngineVersionsLoaded { engine, versions });
-                ctx.request_repaint();
-            }
+            let versions = list_supported_versions_for_engine(&dl, engine)
+                .await
+                .unwrap_or_default();
+            let _ = tx.send(AppAsyncEvent::EngineVersionsLoaded { engine, versions });
+            ctx.request_repaint();
         });
     }
 
@@ -6836,6 +7107,9 @@ impl LauncherAppState {
             (!t.is_empty()).then(|| t.to_string())
         };
         self.servers.new_draft.cloud_selected = Some((summary, Vec::new()));
+        self.servers.new_draft.cloud_versions_seq =
+            self.servers.new_draft.cloud_versions_seq.wrapping_add(1);
+        let versions_seq = self.servers.new_draft.cloud_versions_seq;
 
         let cf_key = self.settings.curseforge_api_key.clone();
         let dl = self.downloader.clone();
@@ -6864,6 +7138,7 @@ impl LauncherAppState {
                 .await;
             }
             let _ = tx.send(AppAsyncEvent::NewServerCloudVersionsLoaded {
+                seq: versions_seq,
                 project_id,
                 result: res.map_err(|e| e.to_string()),
             });
@@ -7443,6 +7718,12 @@ impl LauncherAppState {
         let Some(srv) = self.selected_server().cloned() else {
             return;
         };
+        if self
+            .active_tasks
+            .contains_key(&format!("srv-jar:{}", srv.id))
+        {
+            return;
+        }
         self.spawn_server_jar_and_optional_optimizations(srv, Vec::new());
     }
 
@@ -7458,6 +7739,22 @@ impl LauncherAppState {
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
 
+        let task_id = format!("srv-jar:{}", srv.id);
+        self.update_keyed_task(
+            task_id.clone(),
+            Some(DownloadProgress {
+                phase: "Server".into(),
+                message: srv.name.clone(),
+                completed_files: 0,
+                total_files: 1,
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                bytes_per_sec: 0,
+                percent: 0.0,
+            }),
+            None,
+            None,
+        );
         self.busy_message = Some(if lang == Language::Vi {
             format!(
                 "Đang cài đặt lõi {} ({})...",
@@ -7525,7 +7822,9 @@ impl LauncherAppState {
                 Ok(jar_target) => {
                     let mut updated = srv.clone();
                     updated.jar_file = jar_target.clone();
-                    let _ = db.upsert_server(&updated);
+                    if db.get_server(&srv.id).ok().flatten().is_some() {
+                        let _ = db.upsert_server(&updated);
+                    }
                     let _ = tx.send(AppAsyncEvent::ServerJarInstalled {
                         server_id: srv.id,
                         jar_file: jar_target,
@@ -8745,6 +9044,9 @@ impl LauncherAppState {
         let dl = self.downloader.clone();
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
+        self.servers.addon_versions_seq = self.servers.addon_versions_seq.wrapping_add(1);
+        let seq = self.servers.addon_versions_seq;
+        let srv_id = srv.id.clone();
         self.busy_message = Some(if lang == Language::Vi {
             format!("Đang tải phiên bản của '{}'...", summary.title)
         } else {
@@ -8764,7 +9066,12 @@ impl LauncherAppState {
             let _ = tx.send(AppAsyncEvent::BusyStatus(None));
             match ver_res {
                 Ok(versions) => {
-                    let _ = tx.send(AppAsyncEvent::ServerAddonVersionsLoaded { summary, versions });
+                    let _ = tx.send(AppAsyncEvent::ServerAddonVersionsLoaded {
+                        seq,
+                        server_id: srv_id,
+                        summary,
+                        versions,
+                    });
                 }
                 Err(e) => {
                     let _ = tx.send(AppAsyncEvent::Toast {
@@ -8805,6 +9112,9 @@ impl LauncherAppState {
         let ctx = self.egui_ctx.clone();
         let cancel = CancellationToken::new();
         let task_id = format!("srv-addon:{}:{}", srv.id, summary.project_id);
+        if self.active_tasks.contains_key(&task_id) {
+            return;
+        }
 
         self.rt.spawn(async move {
             let tx_p = tx.clone();
@@ -9116,8 +9426,14 @@ impl LauncherAppState {
         self.start_server_virtual_host_by_id(&srv.id);
     }
 
-    pub fn regenerate_selected_server_room_code(&mut self) {
-        let Some(srv) = self.selected_server().cloned() else {
+    pub fn regenerate_server_room_code(&mut self, server_id: &str) {
+        let Some(srv) = self
+            .servers
+            .servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .cloned()
+        else {
             return;
         };
         let status = self.server_supervisor.server_virtual_host_status(&srv.id);
@@ -9221,7 +9537,7 @@ impl LauncherAppState {
     }
 
     pub fn test_selected_server_ftp(&mut self) {
-        if self.servers.ftp_testing || self.servers.ftp_deploying {
+        if self.servers.ftp_testing.is_some() || self.servers.ftp_deploying.is_some() {
             return;
         }
         let Some(srv) = self.selected_server().cloned() else {
@@ -9233,7 +9549,7 @@ impl LauncherAppState {
         let server_id = srv.id;
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
-        self.servers.ftp_testing = true;
+        self.servers.ftp_testing = Some(server_id.clone());
         self.servers.ftp_last_status = None;
 
         self.rt.spawn(async move {
@@ -9249,7 +9565,7 @@ impl LauncherAppState {
     }
 
     pub fn deploy_selected_server_ftp(&mut self) {
-        if self.servers.ftp_deploying || self.servers.ftp_testing {
+        if self.servers.ftp_deploying.is_some() || self.servers.ftp_testing.is_some() {
             return;
         }
         let Some(srv) = self.selected_server().cloned() else {
@@ -9261,7 +9577,7 @@ impl LauncherAppState {
         let server_id = srv.id.clone();
         let server_dir = srv.server_dir.clone();
         let cancel = CancellationToken::new();
-        self.servers.ftp_deploying = true;
+        self.servers.ftp_deploying = Some(server_id.clone());
         self.servers.ftp_deploy_cancel = Some(cancel.clone());
         self.servers.ftp_last_status = None;
 
@@ -9346,8 +9662,11 @@ impl LauncherAppState {
         if let Some(prev) = self.accounts.device_cancel.take() {
             prev.cancel();
         }
+        self.accounts.device_flow_seq = self.accounts.device_flow_seq.wrapping_add(1);
+        let seq = self.accounts.device_flow_seq;
         let cancel = CancellationToken::new();
         self.accounts.device_cancel = Some(cancel.clone());
+        self.accounts.device_session = None;
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
         self.busy_message = Some(
@@ -9363,7 +9682,13 @@ impl LauncherAppState {
             match start_device_code_login(true).await {
                 Ok(sess) => {
                     let _ = tx.send(AppAsyncEvent::BusyStatus(None));
-                    let _ = tx.send(AppAsyncEvent::DeviceCodeReady(sess.clone()));
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    let _ = tx.send(AppAsyncEvent::DeviceCodeReady {
+                        seq,
+                        session: sess.clone(),
+                    });
                     ctx.request_repaint();
 
                     match poll_device_code_login(&sess, cancel).await {
@@ -9373,17 +9698,34 @@ impl LauncherAppState {
                         }
                         Err(thk_core::ThkError::Cancelled) => {}
                         Err(e) => {
-                            let _ = tx.send(AppAsyncEvent::AuthError(e.to_string()));
+                            let _ = tx.send(AppAsyncEvent::AuthError {
+                                device_seq: Some(seq),
+                                message: e.to_string(),
+                            });
                         }
                     }
                 }
                 Err(e) => {
                     let _ = tx.send(AppAsyncEvent::BusyStatus(None));
-                    let _ = tx.send(AppAsyncEvent::AuthError(e.to_string()));
+                    if !cancel.is_cancelled() {
+                        let _ = tx.send(AppAsyncEvent::AuthError {
+                            device_seq: Some(seq),
+                            message: e.to_string(),
+                        });
+                    }
                 }
             }
             ctx.request_repaint();
         });
+    }
+
+    pub fn cancel_ms_device_flow(&mut self) {
+        if let Some(tok) = self.accounts.device_cancel.take() {
+            tok.cancel();
+        }
+        self.accounts.device_flow_seq = self.accounts.device_flow_seq.wrapping_add(1);
+        self.accounts.device_session = None;
+        self.busy_message = None;
     }
 
     pub fn open_ms_desktop_redirect_flow(&mut self) {
@@ -9415,7 +9757,10 @@ impl LauncherAppState {
                     let _ = tx.send(AppAsyncEvent::MicrosoftAccountLoggedIn(authed.account));
                 }
                 Err(e) => {
-                    let _ = tx.send(AppAsyncEvent::AuthError(e.to_string()));
+                    let _ = tx.send(AppAsyncEvent::AuthError {
+                        device_seq: None,
+                        message: e.to_string(),
+                    });
                 }
             }
             ctx.request_repaint();
@@ -9460,7 +9805,10 @@ impl LauncherAppState {
                 }
                 Err(thk_core::ThkError::Cancelled) => {}
                 Err(e) => {
-                    let _ = tx.send(AppAsyncEvent::AuthError(e.to_string()));
+                    let _ = tx.send(AppAsyncEvent::AuthError {
+                        device_seq: None,
+                        message: e.to_string(),
+                    });
                 }
             }
             ctx.request_repaint();
@@ -9497,7 +9845,10 @@ impl LauncherAppState {
                     let _ = tx.send(AppAsyncEvent::MicrosoftAccountLoggedIn(authed.account));
                 }
                 Err(e) => {
-                    let _ = tx.send(AppAsyncEvent::AuthError(e.to_string()));
+                    let _ = tx.send(AppAsyncEvent::AuthError {
+                        device_seq: None,
+                        message: e.to_string(),
+                    });
                 }
             }
             ctx.request_repaint();
@@ -9830,6 +10181,8 @@ impl LauncherAppState {
         };
 
         self.accounts.server_skin_uploading = true;
+        self.accounts.server_skin_seq = self.accounts.server_skin_seq.wrapping_add(1);
+        let seq = self.accounts.server_skin_seq;
         let account_id = acct.id.clone();
         let variant = acct.skin_variant;
         let tx = self.ui_tx.clone();
@@ -9842,7 +10195,11 @@ impl LauncherAppState {
                     .map_err(|e| e.to_string()),
                 Err(e) => Err(e.to_string()),
             };
-            let _ = tx.send(AppAsyncEvent::ServerSkinCommandReady { account_id, result });
+            let _ = tx.send(AppAsyncEvent::ServerSkinCommandReady {
+                seq,
+                account_id,
+                result,
+            });
             ctx.request_repaint();
         });
     }
@@ -9909,9 +10266,15 @@ impl LauncherAppState {
                     .await
                     .is_ok()
                 {
-                    let _ = db.upsert_account(&acct_sync);
-                    let _ = tx.send(AppAsyncEvent::AccountProfileSynced { account: acct_sync });
-                    ctx.request_repaint();
+                    if let Ok(Some(mut latest)) = db.get_account(&acct_sync.id) {
+                        latest.username = acct_sync.username.clone();
+                        latest.skin_url = acct_sync.skin_url.clone();
+                        latest.cape_url = acct_sync.cape_url.clone();
+                        latest.skin_variant = acct_sync.skin_variant;
+                        let _ = db.upsert_account(&latest);
+                        let _ = tx.send(AppAsyncEvent::AccountProfileSynced { account: latest });
+                        ctx.request_repaint();
+                    }
                 }
             });
         }
@@ -9927,7 +10290,15 @@ impl LauncherAppState {
         });
         if acct.custom_skin_path.is_none() {
             if let Some((ref url, ref cache_path)) = remote_skin_cache {
-                if !cache_path.is_file() && !self.accounts.remote_tex_fetching.contains(url) {
+                let backed_off = self
+                    .accounts
+                    .remote_tex_failed_at
+                    .get(url)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(300));
+                if !cache_path.is_file()
+                    && !backed_off
+                    && !self.accounts.remote_tex_fetching.contains(url)
+                {
                     self.accounts.remote_tex_fetching.insert(url.clone());
                     let fetch_url = url.clone();
                     let dest = cache_path.clone();
@@ -9935,20 +10306,24 @@ impl LauncherAppState {
                     let tx = self.ui_tx.clone();
                     let ctx = self.egui_ctx.clone();
                     self.rt.spawn(async move {
+                        let mut succeeded = false;
                         if let Ok(bytes) = dl.get_bytes(&fetch_url).await {
-                            let saved = tokio::task::spawn_blocking(move || {
+                            succeeded = tokio::task::spawn_blocking(move || {
                                 if let Ok(rgba) = load_and_normalize_skin_png(&bytes) {
                                     if let Some(parent) = dest.parent() {
                                         let _ = std::fs::create_dir_all(parent);
                                     }
-                                    let _ = rgba.save(&dest);
+                                    rgba.save(&dest).is_ok()
+                                } else {
+                                    false
                                 }
                             })
-                            .await;
-                            let _ = saved;
+                            .await
+                            .unwrap_or(false);
                         }
                         let _ = tx.send(AppAsyncEvent::RemoteAccountTextureCached {
                             cache_key: fetch_url,
+                            succeeded,
                         });
                         ctx.request_repaint();
                     });
@@ -9967,7 +10342,15 @@ impl LauncherAppState {
         });
         if acct.custom_cape_path.is_none() {
             if let Some((ref url, ref cache_path)) = remote_cape_cache {
-                if !cache_path.is_file() && !self.accounts.remote_tex_fetching.contains(url) {
+                let backed_off = self
+                    .accounts
+                    .remote_tex_failed_at
+                    .get(url)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(300));
+                if !cache_path.is_file()
+                    && !backed_off
+                    && !self.accounts.remote_tex_fetching.contains(url)
+                {
                     self.accounts.remote_tex_fetching.insert(url.clone());
                     let fetch_url = url.clone();
                     let dest = cache_path.clone();
@@ -9975,20 +10358,24 @@ impl LauncherAppState {
                     let tx = self.ui_tx.clone();
                     let ctx = self.egui_ctx.clone();
                     self.rt.spawn(async move {
+                        let mut succeeded = false;
                         if let Ok(bytes) = dl.get_bytes(&fetch_url).await {
-                            let saved = tokio::task::spawn_blocking(move || {
+                            succeeded = tokio::task::spawn_blocking(move || {
                                 if let Ok(rgba) = load_and_normalize_cape_png(&bytes) {
                                     if let Some(parent) = dest.parent() {
                                         let _ = std::fs::create_dir_all(parent);
                                     }
-                                    let _ = rgba.save(&dest);
+                                    rgba.save(&dest).is_ok()
+                                } else {
+                                    false
                                 }
                             })
-                            .await;
-                            let _ = saved;
+                            .await
+                            .unwrap_or(false);
                         }
                         let _ = tx.send(AppAsyncEvent::RemoteAccountTextureCached {
                             cache_key: fetch_url,
+                            succeeded,
                         });
                         ctx.request_repaint();
                     });
@@ -10178,13 +10565,16 @@ impl LauncherAppState {
     }
 
     pub fn install_java_package(&mut self, pkg: DistroReleasePackage) {
+        let task_id = format!("java:{}:{}", pkg.distro.display_name(), pkg.major_version);
+        if self.active_tasks.contains_key(&task_id) {
+            return;
+        }
         let dl = self.downloader.clone();
         let runtimes = self.paths.runtimes_dir.clone();
         let lang = self.settings.language;
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
         let cancel = CancellationToken::new();
-        let task_id = format!("java:{}:{}", pkg.distro.display_name(), pkg.major_version);
 
         self.rt.spawn(async move {
             let tx_p = tx.clone();
@@ -10510,6 +10900,9 @@ impl LauncherAppState {
         let ctx = self.egui_ctx.clone();
         let cancel = CancellationToken::new();
         let task_id = format!("crash-fix:{mod_owned}");
+        if self.active_tasks.contains_key(&task_id) {
+            return;
+        }
 
         self.rt.spawn(async move {
             let tx_p = tx.clone();
@@ -10584,7 +10977,7 @@ impl LauncherAppState {
     }
 
     pub fn auto_upgrade_profile_loader(&mut self, profile_id: &str, min_version: Option<&str>) {
-        let Some(mut prof) = self
+        let Some(prof) = self
             .home
             .profiles
             .iter()
@@ -10670,12 +11063,16 @@ impl LauncherAppState {
                         return;
                     };
 
-                    prof.loader_version = Some(target.version.clone());
-                    match db.upsert_profile(&prof) {
+                    let Some(mut latest) = db.get_profile(&prof.id).ok().flatten() else {
+                        ctx.request_repaint();
+                        return;
+                    };
+                    latest.loader_version = Some(target.version.clone());
+                    match db.upsert_profile(&latest) {
                         Ok(()) => {
                             let _ = tx.send(AppAsyncEvent::ProfileLoaderUpgraded {
-                                profile_id: prof.id,
-                                loader: prof.loader,
+                                profile_id: latest.id,
+                                loader: latest.loader,
                                 new_version: target.version,
                             });
                         }
@@ -11005,6 +11402,13 @@ impl LauncherAppState {
             old_handle.stop();
         }
         self.mod_sync.host_stopping.remove(source_key);
+        let gen = self
+            .mod_sync
+            .host_generations
+            .entry(source_key.to_string())
+            .or_insert(0);
+        *gen = gen.wrapping_add(1);
+        let host_gen = *gen;
 
         let cfg = {
             let entry = self
@@ -11062,7 +11466,10 @@ impl LauncherAppState {
             let ctx_fwd = ctx.clone();
             tokio::spawn(async move {
                 while let Some(ev) = ev_rx.recv().await {
-                    let _ = tx_fwd.send(AppAsyncEvent::ModSyncHostEvent(ev));
+                    let _ = tx_fwd.send(AppAsyncEvent::ModSyncHostEvent {
+                        generation: host_gen,
+                        event: ev,
+                    });
                     ctx_fwd.request_repaint();
                 }
             });
@@ -11071,16 +11478,18 @@ impl LauncherAppState {
                 Ok(handle) => {
                     let _ = tx.send(AppAsyncEvent::ModSyncHostStarted {
                         source_key: source_key_owned,
+                        generation: host_gen,
                         handle,
                     });
                 }
                 Err(e) => {
-                    let _ = tx.send(AppAsyncEvent::ModSyncHostEvent(
-                        ModSyncHostEvent::StatusChanged {
+                    let _ = tx.send(AppAsyncEvent::ModSyncHostEvent {
+                        generation: host_gen,
+                        event: ModSyncHostEvent::StatusChanged {
                             source_key: source_key_owned,
                             status: ModSyncHostStatus::Error(e.to_string()),
                         },
-                    ));
+                    });
                 }
             }
             ctx.request_repaint();
@@ -11088,6 +11497,12 @@ impl LauncherAppState {
     }
 
     pub fn stop_mod_sync_host_for(&mut self, source_key: &str) {
+        let gen = self
+            .mod_sync
+            .host_generations
+            .entry(source_key.to_string())
+            .or_insert(0);
+        *gen = gen.wrapping_add(1);
         self.mod_sync.host_stopping.insert(source_key.to_string());
         if let Some(handle) = self.mod_sync.host_handles.remove(source_key) {
             handle.stop();
@@ -11780,22 +12195,38 @@ impl LauncherAppState {
                 AppAsyncEvent::MojangVersionsLoaded(vers) => {
                     self.home.mojang_versions = vers;
                 }
+                AppAsyncEvent::FileOrFolderPicked { target, path } => match target {
+                    PickerTarget::HomeProfileJava => {
+                        self.home.edit_draft.java_path_str = path.to_string_lossy().to_string();
+                    }
+                    PickerTarget::NewProfileCustomDir => {
+                        self.home.new_draft.custom_dir = Some(path);
+                    }
+                    PickerTarget::NewServerCustomDir => {
+                        self.servers.new_draft.custom_dir = Some(path);
+                    }
+                    PickerTarget::ServerEditJava => {
+                        self.servers.edit_draft.java_path_str = path.to_string_lossy().to_string();
+                    }
+                },
                 AppAsyncEvent::LoaderVersionsLoaded {
                     mc_version,
                     loader,
                     entries,
                 } => {
-                    if self.home.new_draft.game_version == mc_version
-                        && self.home.new_draft.loader == loader
-                        && self.home.new_draft.loader_version.is_empty()
-                    {
-                        if let Some(first) = entries.first() {
-                            self.home.new_draft.loader_version = first.version.clone();
+                    let key = (mc_version.clone(), loader);
+                    self.home.loader_versions_loading.remove(&key);
+                    if !entries.is_empty() {
+                        if self.home.new_draft.game_version == mc_version
+                            && self.home.new_draft.loader == loader
+                            && self.home.new_draft.loader_version.is_empty()
+                        {
+                            if let Some(first) = entries.first() {
+                                self.home.new_draft.loader_version = first.version.clone();
+                            }
                         }
+                        self.home.loader_versions.insert(key, entries);
                     }
-                    self.home
-                        .loader_versions
-                        .insert((mc_version, loader), entries);
                 }
                 AppAsyncEvent::LocalContentRefreshed {
                     profile_id,
@@ -11838,16 +12269,32 @@ impl LauncherAppState {
                         }
                     }
                 }
-                AppAsyncEvent::InlineProjectSelected { detail, versions } => {
-                    self.home.online_chosen_ver_idx = 0;
-                    self.home.online_selected = Some((detail, versions));
+                AppAsyncEvent::InlineProjectSelected {
+                    seq,
+                    profile_id,
+                    kind,
+                    detail,
+                    versions,
+                } => {
+                    if seq == self.home.online_select_seq
+                        && self.home.selected_profile_id.as_deref() == Some(profile_id.as_str())
+                        && matches!(
+                            (self.home.active_tab, kind),
+                            (HomeTab::Mods, ContentKind::Mod)
+                                | (HomeTab::Shaders, ContentKind::Shader)
+                                | (HomeTab::ResourcePacks, ContentKind::ResourcePack)
+                        )
+                    {
+                        self.home.online_chosen_ver_idx = 0;
+                        self.home.online_selected = Some((detail, versions));
+                    }
                 }
                 AppAsyncEvent::ContentUpdatesChecked {
                     profile_id,
                     kind,
                     result,
                 } => {
-                    self.home.checking_updates = false;
+                    self.home.checking_updates_target = None;
                     let matches_selected =
                         self.home.selected_profile_id.as_deref() == Some(&profile_id);
                     let matches_tab = matches!(
@@ -12019,14 +12466,20 @@ impl LauncherAppState {
                     bookmark_id,
                     result,
                 } => {
-                    self.home.bookmark_pings.insert(bookmark_id, result);
+                    if self.home.bookmarks.iter().any(|b| b.id == bookmark_id) {
+                        self.home.bookmark_pings.insert(bookmark_id, result);
+                    }
                 }
                 AppAsyncEvent::DiskPackArchiveInspected(modal_state) => {
-                    self.disk_pack_modal = Some(modal_state);
+                    if !self.disk_pack_modal.as_ref().is_some_and(|m| m.installing) {
+                        self.disk_pack_modal = Some(modal_state);
+                    }
                 }
                 AppAsyncEvent::DiskPackCustomDirPicked(dir) => {
                     if let Some(m) = self.disk_pack_modal.as_mut() {
-                        m.custom_dir = Some(dir);
+                        if !m.installing {
+                            m.custom_dir = Some(dir);
+                        }
                     }
                 }
                 AppAsyncEvent::DiskPackImportFinished { result, cancelled } => {
@@ -12586,7 +13039,14 @@ impl LauncherAppState {
                         }
                     }
                 }
-                AppAsyncEvent::ModpackRemoteImageLoaded { cache_key, image } => {
+                AppAsyncEvent::ModpackRemoteImageLoaded {
+                    cache_key,
+                    epoch,
+                    image,
+                } => {
+                    if epoch != self.modpacks.texture_epoch {
+                        continue;
+                    }
                     self.modpacks.pending_textures.remove(&cache_key);
                     if let Some(color_img) = image {
                         let new_bytes = color_img.size[0]
@@ -12605,6 +13065,14 @@ impl LauncherAppState {
                         if let Some(old_bytes) = self.modpacks.texture_bytes.remove(&cache_key) {
                             self.modpacks.texture_total_bytes =
                                 self.modpacks.texture_total_bytes.saturating_sub(old_bytes);
+                        }
+                        if let Some(pos) = self
+                            .modpacks
+                            .texture_order
+                            .iter()
+                            .position(|k| k == &cache_key)
+                        {
+                            self.modpacks.texture_order.remove(pos);
                         }
                         while !self.modpacks.textures.is_empty()
                             && (self.modpacks.textures.len() >= max_tex
@@ -12634,12 +13102,17 @@ impl LauncherAppState {
                             self.modpacks.texture_total_bytes.saturating_add(new_bytes);
                         self.modpacks.texture_order.push_back(cache_key);
                     } else {
+                        if self.modpacks.failed_textures.len() >= 512 {
+                            self.modpacks.failed_textures.clear();
+                        }
                         self.modpacks.failed_textures.insert(cache_key);
                     }
                 }
                 AppAsyncEvent::ModpackCustomDirPicked(dir) => {
                     if let Some(modal) = self.modpacks.install_modal.as_mut() {
-                        modal.custom_dir = Some(dir);
+                        if !modal.installing {
+                            modal.custom_dir = Some(dir);
+                        }
                     }
                 }
                 AppAsyncEvent::ModpackInstallFinished { result, cancelled } => {
@@ -12738,15 +13211,17 @@ impl LauncherAppState {
                     }
                 }
                 AppAsyncEvent::EngineVersionsLoaded { engine, versions } => {
-                    if self.servers.new_draft.engine == engine
-                        && !versions.is_empty()
-                        && !versions.contains(&self.servers.new_draft.game_version)
-                    {
-                        self.servers.new_draft.game_version = versions[0].clone();
-                    }
-                    self.servers.engine_versions.insert(engine, versions);
-                    if self.show_new_server_modal {
-                        self.ensure_server_optimization_suggestions(false);
+                    self.servers.engine_versions_loading.remove(&engine);
+                    if !versions.is_empty() {
+                        if self.servers.new_draft.engine == engine
+                            && !versions.contains(&self.servers.new_draft.game_version)
+                        {
+                            self.servers.new_draft.game_version = versions[0].clone();
+                        }
+                        self.servers.engine_versions.insert(engine, versions);
+                        if self.show_new_server_modal {
+                            self.ensure_server_optimization_suggestions(false);
+                        }
                     }
                 }
                 AppAsyncEvent::OptimizationSuggestionsLoaded {
@@ -12856,9 +13331,18 @@ impl LauncherAppState {
                         }
                     }
                 }
-                AppAsyncEvent::ServerAddonVersionsLoaded { summary, versions } => {
-                    self.servers.addon_chosen_ver_idx = 0;
-                    self.servers.addon_selected = Some((summary, versions));
+                AppAsyncEvent::ServerAddonVersionsLoaded {
+                    seq,
+                    server_id,
+                    summary,
+                    versions,
+                } => {
+                    if seq == self.servers.addon_versions_seq
+                        && self.servers.selected_server_id.as_deref() == Some(server_id.as_str())
+                    {
+                        self.servers.addon_chosen_ver_idx = 0;
+                        self.servers.addon_selected = Some((summary, versions));
+                    }
                 }
                 AppAsyncEvent::NewServerModpackInspected(res) => match res {
                     Ok((path, info)) => {
@@ -12910,13 +13394,18 @@ impl LauncherAppState {
                         }
                     }
                 }
-                AppAsyncEvent::NewServerCloudVersionsLoaded { project_id, result } => {
-                    let matches_selected = self
-                        .servers
-                        .new_draft
-                        .cloud_selected
-                        .as_ref()
-                        .is_some_and(|(s, _)| s.project_id == project_id);
+                AppAsyncEvent::NewServerCloudVersionsLoaded {
+                    seq,
+                    project_id,
+                    result,
+                } => {
+                    let matches_selected = seq == self.servers.new_draft.cloud_versions_seq
+                        && self
+                            .servers
+                            .new_draft
+                            .cloud_selected
+                            .as_ref()
+                            .is_some_and(|(s, _)| s.project_id == project_id);
                     if matches_selected {
                         self.servers.new_draft.cloud_loading_versions = false;
                         match result {
@@ -12976,7 +13465,7 @@ impl LauncherAppState {
                     }
                 }
                 AppAsyncEvent::ServerFtpTested { server_id, result } => {
-                    self.servers.ftp_testing = false;
+                    self.servers.ftp_testing = None;
                     let is_selected =
                         self.servers.selected_server_id.as_deref() == Some(&server_id);
                     match result {
@@ -13004,7 +13493,7 @@ impl LauncherAppState {
                     result,
                     cancelled,
                 } => {
-                    self.servers.ftp_deploying = false;
+                    self.servers.ftp_deploying = None;
                     self.servers.ftp_deploy_cancel = None;
                     let is_selected =
                         self.servers.selected_server_id.as_deref() == Some(&server_id);
@@ -13049,8 +13538,10 @@ impl LauncherAppState {
                         }
                     }
                 }
-                AppAsyncEvent::DeviceCodeReady(sess) => {
-                    self.accounts.device_session = Some(sess);
+                AppAsyncEvent::DeviceCodeReady { seq, session } => {
+                    if seq == self.accounts.device_flow_seq {
+                        self.accounts.device_session = Some(session);
+                    }
                 }
                 AppAsyncEvent::MicrosoftAccountLoggedIn(mut acct) => {
                     if let Some(prev) = self.accounts.accounts.iter().find(|a| a.id == acct.id) {
@@ -13084,8 +13575,19 @@ impl LauncherAppState {
                     };
                     self.push_toast(ToastKind::Success, msg);
                 }
-                AppAsyncEvent::AuthError(err) => {
-                    self.push_toast(ToastKind::Error, err);
+                AppAsyncEvent::AuthError {
+                    device_seq,
+                    message,
+                } => {
+                    if let Some(seq) = device_seq {
+                        if seq == self.accounts.device_flow_seq {
+                            self.accounts.device_session = None;
+                            self.accounts.device_cancel = None;
+                        } else {
+                            continue;
+                        }
+                    }
+                    self.push_toast(ToastKind::Error, message);
                 }
                 AppAsyncEvent::AccountTextureSaved { account, slot } => {
                     if matches!(slot, TextureSlot::Skin)
@@ -13152,11 +13654,28 @@ impl LauncherAppState {
                     self.accounts.accounts = self.db.list_accounts().unwrap_or_default();
                     self.accounts.loaded_viewport_key.clear();
                 }
-                AppAsyncEvent::RemoteAccountTextureCached { cache_key } => {
+                AppAsyncEvent::RemoteAccountTextureCached {
+                    cache_key,
+                    succeeded,
+                } => {
                     self.accounts.remote_tex_fetching.remove(&cache_key);
+                    if succeeded {
+                        self.accounts.remote_tex_failed_at.remove(&cache_key);
+                    } else {
+                        self.accounts
+                            .remote_tex_failed_at
+                            .insert(cache_key, Instant::now());
+                    }
                     self.accounts.loaded_viewport_key.clear();
                 }
-                AppAsyncEvent::ServerSkinCommandReady { account_id, result } => {
+                AppAsyncEvent::ServerSkinCommandReady {
+                    seq,
+                    account_id,
+                    result,
+                } => {
+                    if seq != self.accounts.server_skin_seq {
+                        continue;
+                    }
                     self.accounts.server_skin_uploading = false;
                     match result {
                         Ok(res) => {
@@ -13213,6 +13732,9 @@ impl LauncherAppState {
                                 self.updater.downloaded_file = None;
                                 self.updater.auto_apply_deadline = None;
                                 self.updater.auto_apply_failed = false;
+                                self.updater.dismissed_mandatory_version = None;
+                            } else if self.updater.last_check_was_manual {
+                                self.updater.dismissed_mandatory_version = None;
                             }
                             self.updater.last_error = false;
                             self.updater.status_line =
@@ -13251,6 +13773,7 @@ impl LauncherAppState {
                             self.updater.check_cache = next_cache;
                             self.updater.last_error = false;
                             self.updater.available = None;
+                            self.updater.dismissed_mandatory_version = None;
                             self.updater.downloaded_file = None;
                             self.updater.auto_apply_deadline = None;
                             self.updater.status_line = Some(
@@ -13271,6 +13794,7 @@ impl LauncherAppState {
                             self.updater.check_cache = next_cache;
                             self.updater.last_error = false;
                             self.updater.available = None;
+                            self.updater.dismissed_mandatory_version = None;
                             self.updater.downloaded_file = None;
                             self.updater.auto_apply_deadline = None;
                             self.updater.status_line = Some(
@@ -13370,20 +13894,45 @@ impl LauncherAppState {
                         }
                     }
                 }
-                AppAsyncEvent::ModSyncHostStarted { source_key, handle } => {
-                    if self.mod_sync.host_stopping.remove(&source_key) {
+                AppAsyncEvent::ModSyncHostStarted {
+                    source_key,
+                    generation,
+                    handle,
+                } => {
+                    let is_current = self
+                        .mod_sync
+                        .host_generations
+                        .get(&source_key)
+                        .copied()
+                        .unwrap_or(0)
+                        == generation;
+                    if !is_current || self.mod_sync.host_stopping.remove(&source_key) {
                         handle.stop();
-                        self.mod_sync
-                            .host_statuses
-                            .insert(source_key, ModSyncHostStatus::Stopped);
+                        if is_current {
+                            self.mod_sync
+                                .host_statuses
+                                .insert(source_key, ModSyncHostStatus::Stopped);
+                        }
                     } else {
                         let st = handle.current_status();
                         self.mod_sync.host_statuses.insert(source_key.clone(), st);
-                        self.mod_sync.host_handles.insert(source_key, handle);
+                        if let Some(old) = self.mod_sync.host_handles.insert(source_key, handle) {
+                            old.stop();
+                        }
                     }
                 }
-                AppAsyncEvent::ModSyncHostEvent(ev) => match ev {
+                AppAsyncEvent::ModSyncHostEvent { generation, event } => match event {
                     ModSyncHostEvent::StatusChanged { source_key, status } => {
+                        let is_current = self
+                            .mod_sync
+                            .host_generations
+                            .get(&source_key)
+                            .copied()
+                            .unwrap_or(0)
+                            == generation;
+                        if !is_current {
+                            continue;
+                        }
                         if let ModSyncHostStatus::Error(ref err) = status {
                             self.push_toast(ToastKind::Error, err.clone());
                         }
@@ -13457,13 +14006,26 @@ impl LauncherAppState {
                                             )
                                             .to_string();
                                         self.push_toast(ToastKind::Error, msg);
-                                    } else if self.load_profile_git_binding(&profile_id).is_some()
-                                        && self.git_pack_syncing_id.is_none()
+                                    } else if self
+                                        .load_profile_git_binding(&profile_id)
+                                        .is_some_and(|b| b.auto_sync_before_launch)
+                                        || self.has_pending_modpack_update_for(false, &profile_id)
                                     {
-                                        self.start_git_pack_sync_for_profile_inner(
-                                            profile_id.clone(),
-                                            Some(qp),
-                                        );
+                                        if self.git_pack_syncing_id.is_some() {
+                                            let msg = self
+                                                .i18n
+                                                .tr(
+                                                    "Đang cập nhật Modpack, vui lòng đợi hoàn tất rồi vào game.",
+                                                    "Modpack update is in progress, please wait before launching.",
+                                                )
+                                                .to_string();
+                                            self.push_toast(ToastKind::Info, msg);
+                                        } else {
+                                            self.start_git_pack_sync_for_profile_inner(
+                                                profile_id.clone(),
+                                                Some(qp),
+                                            );
+                                        }
                                     } else if let (Some(prof), Some(acct)) = (
                                         self.home
                                             .profiles
@@ -13680,7 +14242,7 @@ impl LauncherAppState {
                     self.sync_android_keep_alive_service();
                 } else {
                     self.pending_memory_trim = true;
-                    if self.settings.hide_launcher_on_launch {
+                    if self.settings.hide_launcher_on_launch && self.has_system_tray {
                         self.is_hidden_to_tray = true;
                         self.egui_ctx
                             .send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -13713,7 +14275,7 @@ impl LauncherAppState {
                     self.sync_android_keep_alive_service();
                 } else if self.instance_supervisor.running_keys().is_empty() {
                     self.sync_custom_background_texture();
-                    if self.settings.hide_launcher_on_launch {
+                    if self.settings.hide_launcher_on_launch && self.has_system_tray {
                         self.is_hidden_to_tray = false;
                         crate::tray::restore_and_focus_viewport(&self.egui_ctx);
                     }
@@ -13995,7 +14557,7 @@ impl LauncherAppState {
         }
         let sup = self.server_supervisor.clone();
         self.rt.block_on(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(12), sup.shutdown_all()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(50), sup.shutdown_all()).await;
         });
     }
 }
@@ -14102,17 +14664,31 @@ async fn process_and_save_account_texture(
         }
     }
 
-    if env.db.upsert_account(&acct).is_ok() {
-        let _ = env.tx.send(AppAsyncEvent::AccountTextureSaved {
-            account: acct,
-            slot,
-        });
+    if let Ok(Some(mut latest)) = env.db.get_account(&acct.id) {
+        match slot {
+            TextureSlot::Skin => {
+                latest.custom_skin_path = acct.custom_skin_path.clone();
+                latest.skin_variant = acct.skin_variant;
+            }
+            TextureSlot::Cape => {
+                latest.custom_cape_path = acct.custom_cape_path.clone();
+            }
+            TextureSlot::Elytra => {
+                latest.custom_elytra_path = acct.custom_elytra_path.clone();
+            }
+        }
+        if env.db.upsert_account(&latest).is_ok() {
+            let _ = env.tx.send(AppAsyncEvent::AccountTextureSaved {
+                account: latest,
+                slot,
+            });
+        }
     }
     env.ctx.request_repaint();
 }
 
 async fn process_and_save_account_custom_model(
-    mut acct: Account,
+    acct: Account,
     src_path: PathBuf,
     env: TextureUploadEnv,
 ) {
@@ -14188,15 +14764,16 @@ async fn process_and_save_account_custom_model(
         return;
     }
 
-    acct.custom_model_path = Some(dest);
-    acct.custom_model_engine = Some(inspected.engine);
-
-    if env.db.upsert_account(&acct).is_ok() {
-        let _ = env.tx.send(AppAsyncEvent::AccountCustomModelSaved {
-            account: acct,
-            engine: inspected.engine,
-            display_name: inspected.display_name,
-        });
+    if let Ok(Some(mut latest)) = env.db.get_account(&acct.id) {
+        latest.custom_model_path = Some(dest);
+        latest.custom_model_engine = Some(inspected.engine);
+        if env.db.upsert_account(&latest).is_ok() {
+            let _ = env.tx.send(AppAsyncEvent::AccountCustomModelSaved {
+                account: latest,
+                engine: inspected.engine,
+                display_name: inspected.display_name,
+            });
+        }
     }
     env.ctx.request_repaint();
 }

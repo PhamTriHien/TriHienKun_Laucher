@@ -256,50 +256,53 @@ pub struct LoadedUiTextures {
     bg_rpg_light: OnceLock<TextureHandle>,
     bg_rpg_dark: OnceLock<TextureHandle>,
     icons: Vec<OnceLock<TextureHandle>>,
-    ctx: Context,
 }
 
 impl LoadedUiTextures {
     fn get_or_upload<'a>(
         &'a self,
+        ctx: &Context,
         slot: &'a OnceLock<TextureHandle>,
         name: &str,
         bytes: &[u8],
     ) -> &'a TextureHandle {
-        slot.get_or_init(|| {
-            self.ctx
-                .load_texture(name, decode_png_rgba(bytes), TextureOptions::LINEAR)
-        })
+        slot.get_or_init(|| ctx.load_texture(name, decode_png_rgba(bytes), TextureOptions::LINEAR))
     }
 
-    pub fn button(&self, plate: UiButtonPlate) -> &TextureHandle {
+    pub fn button(&self, ctx: &Context, plate: UiButtonPlate) -> &TextureHandle {
         match plate {
             UiButtonPlate::Emerald => self.get_or_upload(
+                ctx,
                 &self.btn_emerald,
                 "thk_ui_btn_emerald",
                 include_bytes!("../../../assets/ui/btn_emerald.png"),
             ),
             UiButtonPlate::Sky => self.get_or_upload(
+                ctx,
                 &self.btn_sky,
                 "thk_ui_btn_sky",
                 include_bytes!("../../../assets/ui/btn_sky.png"),
             ),
             UiButtonPlate::Amber => self.get_or_upload(
+                ctx,
                 &self.btn_amber,
                 "thk_ui_btn_amber",
                 include_bytes!("../../../assets/ui/btn_amber.png"),
             ),
             UiButtonPlate::Ruby => self.get_or_upload(
+                ctx,
                 &self.btn_ruby,
                 "thk_ui_btn_ruby",
                 include_bytes!("../../../assets/ui/btn_ruby.png"),
             ),
             UiButtonPlate::Cerulean => self.get_or_upload(
+                ctx,
                 &self.btn_cerulean,
                 "thk_ui_btn_cerulean",
                 include_bytes!("../../../assets/ui/btn_cerulean.png"),
             ),
             UiButtonPlate::Violet => self.get_or_upload(
+                ctx,
                 &self.btn_violet,
                 "thk_ui_btn_violet",
                 include_bytes!("../../../assets/ui/btn_violet.png"),
@@ -307,69 +310,82 @@ impl LoadedUiTextures {
         }
     }
 
-    pub fn panel(&self, plate: RpgPanelPlate) -> &TextureHandle {
+    pub fn panel(&self, ctx: &Context, plate: RpgPanelPlate) -> &TextureHandle {
         match plate {
             RpgPanelPlate::CardLight => self.get_or_upload(
+                ctx,
                 &self.panel_card_light,
                 "thk_ui_panel_card_light",
                 include_bytes!("../../../assets/ui/panel_card_light.png"),
             ),
             RpgPanelPlate::CardDark => self.get_or_upload(
+                ctx,
                 &self.panel_card_dark,
                 "thk_ui_panel_card_dark",
                 include_bytes!("../../../assets/ui/panel_card_dark.png"),
             ),
             RpgPanelPlate::CardActiveLight => self.get_or_upload(
+                ctx,
                 &self.panel_card_active_light,
                 "thk_ui_panel_card_active_light",
                 include_bytes!("../../../assets/ui/panel_card_active_light.png"),
             ),
             RpgPanelPlate::CardActiveDark => self.get_or_upload(
+                ctx,
                 &self.panel_card_active_dark,
                 "thk_ui_panel_card_active_dark",
                 include_bytes!("../../../assets/ui/panel_card_active_dark.png"),
             ),
             RpgPanelPlate::RailLight => self.get_or_upload(
+                ctx,
                 &self.panel_rail_light,
                 "thk_ui_panel_rail_light",
                 include_bytes!("../../../assets/ui/panel_rail_light.png"),
             ),
             RpgPanelPlate::RailDark => self.get_or_upload(
+                ctx,
                 &self.panel_rail_dark,
                 "thk_ui_panel_rail_dark",
                 include_bytes!("../../../assets/ui/panel_rail_dark.png"),
             ),
             RpgPanelPlate::ModalLight => self.get_or_upload(
+                ctx,
                 &self.panel_modal_light,
                 "thk_ui_panel_modal_light",
                 include_bytes!("../../../assets/ui/panel_modal_light.png"),
             ),
             RpgPanelPlate::ModalDark => self.get_or_upload(
+                ctx,
                 &self.panel_modal_dark,
                 "thk_ui_panel_modal_dark",
                 include_bytes!("../../../assets/ui/panel_modal_dark.png"),
             ),
             RpgPanelPlate::SlotLight => self.get_or_upload(
+                ctx,
                 &self.panel_slot_light,
                 "thk_ui_panel_slot_light",
                 include_bytes!("../../../assets/ui/panel_slot_light.png"),
             ),
             RpgPanelPlate::SlotDark => self.get_or_upload(
+                ctx,
                 &self.panel_slot_dark,
                 "thk_ui_panel_slot_dark",
                 include_bytes!("../../../assets/ui/panel_slot_dark.png"),
             ),
             RpgPanelPlate::BadgePlate => self.get_or_upload(
+                ctx,
                 &self.badge_plate,
                 "thk_ui_badge_plate",
                 include_bytes!("../../../assets/ui/badge_plate.png"),
             ),
             RpgPanelPlate::ProgressTrack => self.get_or_upload(
+                ctx,
                 &self.bar_progress_track,
                 "thk_ui_bar_progress_track",
                 include_bytes!("../../../assets/ui/bar_progress_track.png"),
             ),
             RpgPanelPlate::ProgressFill => self.get_or_upload(
+                ctx,
                 &self.bar_progress_fill,
                 "thk_ui_bar_progress_fill",
                 include_bytes!("../../../assets/ui/bar_progress_fill.png"),
@@ -377,15 +393,16 @@ impl LoadedUiTextures {
         }
     }
 
-    pub fn divider(&self) -> &TextureHandle {
+    pub fn divider(&self, ctx: &Context) -> &TextureHandle {
         self.get_or_upload(
+            ctx,
             &self.divider_rpg,
             "thk_ui_divider_rpg",
             include_bytes!("../../../assets/ui/divider_rpg.png"),
         )
     }
 
-    pub fn backdrop(&self, dark_mode: bool) -> &TextureHandle {
+    pub fn backdrop(&self, ctx: &Context, dark_mode: bool) -> &TextureHandle {
         let repeat_opts = TextureOptions {
             wrap_mode: TextureWrapMode::Repeat,
             ..TextureOptions::LINEAR
@@ -393,21 +410,19 @@ impl LoadedUiTextures {
         if dark_mode {
             self.bg_rpg_dark.get_or_init(|| {
                 let img = decode_png_rgba(include_bytes!("../../../assets/ui/bg_rpg_dark.png"));
-                self.ctx
-                    .load_texture("thk_ui_bg_rpg_dark", img, repeat_opts)
+                ctx.load_texture("thk_ui_bg_rpg_dark", img, repeat_opts)
             })
         } else {
             self.bg_rpg_light.get_or_init(|| {
                 let img = decode_png_rgba(include_bytes!("../../../assets/ui/bg_rpg_light.png"));
-                self.ctx
-                    .load_texture("thk_ui_bg_rpg_light", img, repeat_opts)
+                ctx.load_texture("thk_ui_bg_rpg_light", img, repeat_opts)
             })
         }
     }
 
-    pub fn icon(&self, kind: UiAssetIcon) -> &TextureHandle {
+    pub fn icon(&self, ctx: &Context, kind: UiAssetIcon) -> &TextureHandle {
         let slot = &self.icons[kind as usize];
-        self.get_or_upload(slot, kind.texture_name(), kind.png_bytes())
+        self.get_or_upload(ctx, slot, kind.texture_name(), kind.png_bytes())
     }
 }
 
@@ -455,11 +470,15 @@ pub fn ui_textures(ctx: &Context) -> Arc<LoadedUiTextures> {
         bg_rpg_light: OnceLock::new(),
         bg_rpg_dark: OnceLock::new(),
         icons,
-        ctx: ctx.clone(),
     });
 
     ctx.data_mut(|d| d.insert_temp(cache_id, loaded.clone()));
     loaded
+}
+
+pub(crate) fn evict_ui_textures(ctx: &Context) {
+    let cache_id = Id::unique("thk_loaded_ui_textures_v3_rpg");
+    ctx.data_mut(|d| d.remove::<Arc<LoadedUiTextures>>(cache_id));
 }
 
 fn build_nine_slice_shape(
@@ -534,7 +553,7 @@ fn build_nine_slice_shape(
 /// Builds a 9-slice RPG panel mesh ready for deferred `painter.set(bg_idx, ...)` insertion.
 pub fn rpg_panel_shape(ctx: &Context, rect: Rect, plate: RpgPanelPlate, tint: Color32) -> Shape {
     let atlas = ui_textures(ctx);
-    let tex = atlas.panel(plate);
+    let tex = atlas.panel(ctx, plate);
     let (src_size, src_borders, dst_caps) = plate.slice_spec();
     build_nine_slice_shape(tex.id(), rect, src_size, src_borders, dst_caps, tint, false)
 }
@@ -549,7 +568,7 @@ pub fn rpg_panel_border_shape(
     tint: Color32,
 ) -> Shape {
     let atlas = ui_textures(ctx);
-    let tex = atlas.panel(plate);
+    let tex = atlas.panel(ctx, plate);
     let (src_size, src_borders, _) = plate.slice_spec();
     let caps = [border_cap_pt; 4];
     build_nine_slice_shape(tex.id(), rect, src_size, src_borders, caps, tint, true)
@@ -574,7 +593,7 @@ pub fn paint_tiled_rpg_backdrop(
         return;
     }
     let atlas = ui_textures(painter.ctx());
-    let tex = atlas.backdrop(dark_mode);
+    let tex = atlas.backdrop(painter.ctx(), dark_mode);
     let tile_pt = 420.0_f32;
     let u0 = rect.left() / tile_pt;
     let v0 = rect.top() / tile_pt;
@@ -614,7 +633,7 @@ pub fn paint_rpg_divider(painter: &egui::Painter, rect: Rect, tint: Color32) {
         return;
     }
     let atlas = ui_textures(painter.ctx());
-    let tex = atlas.divider();
+    let tex = atlas.divider(painter.ctx());
     let h = rect.height().clamp(8.0, 14.0);
     let draw_rect = Rect::from_center_size(rect.center(), vec2(rect.width(), h));
 
@@ -665,7 +684,7 @@ pub fn paint_nine_slice_button(
         return;
     }
     let atlas = ui_textures(painter.ctx());
-    let tex = atlas.button(plate);
+    let tex = atlas.button(painter.ctx(), plate);
 
     let scale = (rect.height() / 42.0).clamp(0.45, 1.25);
     let cap_x = (17.0 * scale).min(rect.width() * 0.42);
@@ -699,7 +718,7 @@ pub fn paint_tilted_ai_icon(
         return;
     }
     let atlas = ui_textures(painter.ctx());
-    let tex = atlas.icon(icon);
+    let tex = atlas.icon(painter.ctx(), icon);
 
     let center = rect.center() + vec2(0.0, bob_px);
     let half_w = rect.width() * 0.5;

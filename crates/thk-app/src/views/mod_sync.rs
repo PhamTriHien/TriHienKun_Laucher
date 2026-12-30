@@ -457,8 +457,7 @@ fn render_client_tab(app: &mut LauncherAppState, ui: &mut egui::Ui) {
         .unwrap_or_default();
 
     let is_syncing_any = app.mod_sync.client_syncing_profile_id.is_some();
-    let is_linked =
-        app.mod_sync.client_configs.contains_key(&profile_id) && !key_buf.trim().is_empty();
+    let is_linked = app.mod_sync.client_configs.contains_key(&profile_id);
     let lang = app.settings.language;
 
     let mut do_save_key = false;

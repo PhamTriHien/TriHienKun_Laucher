@@ -2,8 +2,12 @@
 
 #[cfg(windows)]
 fn build_windows_app_manifest() -> String {
-    let pkg_ver = env!("CARGO_PKG_VERSION");
-    let assembly_ver = format!("{pkg_ver}.0");
+    let assembly_ver = format!(
+        "{}.{}.{}.0",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH")
+    );
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">

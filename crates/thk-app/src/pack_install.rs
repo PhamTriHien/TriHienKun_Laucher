@@ -63,14 +63,12 @@ impl PackInstallation {
             .unwrap_or_else(|error| error.into_inner());
         check_cancelled(cancel)?;
         require_empty_destination(&self.destination)?;
-        let canonical_destination = fs::canonicalize(&self.destination).ok();
+        let normalized_destination = normalize_path_for_collision(&self.destination);
         if profile.instance_path != self.destination
             || db.list_profiles()?.iter().any(|saved| {
                 saved.id == profile.id
                     || saved.instance_path == self.destination
-                    || canonical_destination.as_ref().is_some_and(|destination| {
-                        fs::canonicalize(&saved.instance_path).as_ref().ok() == Some(destination)
-                    })
+                    || normalize_path_for_collision(&saved.instance_path) == normalized_destination
             })
         {
             return Err(ThkError::InvalidInput("Conflicting modpack profile".into()));
@@ -178,12 +176,12 @@ impl PackInstallation {
     ) -> ThkError {
         let mut failures = Vec::new();
         for path in installed.iter().rev() {
-            if let Err(error) = fs::remove_file(path) {
+            if let Err(error) = remove_file_clearing_readonly_retry(path) {
                 failures.push(format!("{}: {error}", path.display()));
             }
         }
         for path in created_dirs.iter().rev() {
-            if let Err(error) = fs::remove_dir(path) {
+            if let Err(error) = remove_dir_clearing_readonly_retry(path) {
                 failures.push(format!("{}: {error}", path.display()));
             }
         }
@@ -207,6 +205,103 @@ impl Drop for PackInstallation {
             }
         }
     }
+}
+
+fn normalize_path_for_collision(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        #[cfg(windows)]
+        {
+            return PathBuf::from(canon.to_string_lossy().to_ascii_lowercase());
+        }
+        #[cfg(not(windows))]
+        {
+            return canon;
+        }
+    }
+    let mut missing = Vec::new();
+    let mut cursor = path;
+    while let Some(name) = cursor.file_name() {
+        missing.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if let Ok(canon) = fs::canonicalize(parent) {
+            let mut joined = canon;
+            for part in missing.into_iter().rev() {
+                #[cfg(windows)]
+                {
+                    joined.push(part.to_string_lossy().to_ascii_lowercase());
+                }
+                #[cfg(not(windows))]
+                {
+                    joined.push(part);
+                }
+            }
+            #[cfg(windows)]
+            {
+                return PathBuf::from(joined.to_string_lossy().to_ascii_lowercase());
+            }
+            #[cfg(not(windows))]
+            {
+                return joined;
+            }
+        }
+        cursor = parent;
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(path.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+fn remove_file_clearing_readonly_retry(path: &Path) -> std::io::Result<()> {
+    for attempt in 0..4 {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                #[cfg(windows)]
+                {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    perms.set_mode(perms.mode() | 0o200);
+                }
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if attempt < 3 => {
+                let _ = err;
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn remove_dir_clearing_readonly_retry(path: &Path) -> std::io::Result<()> {
+    for attempt in 0..4 {
+        match fs::remove_dir(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if attempt < 3 => {
+                let _ = err;
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 fn check_cancelled(cancel: Option<&CancellationToken>) -> ThkResult<()> {

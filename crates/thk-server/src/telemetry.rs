@@ -63,17 +63,28 @@ pub fn fallback_tps_probe_command(current_cmd: &str, game_version: &str) -> Opti
     }
 }
 
+fn is_chat_payload(payload: &str) -> bool {
+    payload.starts_with('<')
+        || payload.starts_with("[Not Secure]")
+        || payload.starts_with("[Server]")
+}
+
 pub fn parse_tps_or_mspt_line(line: &str) -> Option<(Option<f32>, Option<f32>)> {
     static PAPER_TPS_RE: OnceLock<Regex> = OnceLock::new();
     static FORGE_OVERALL_RE: OnceLock<Regex> = OnceLock::new();
     static TICK_QUERY_RE: OnceLock<Regex> = OnceLock::new();
 
+    let payload = strip_log_prefix(line);
+    if is_chat_payload(payload) {
+        return None;
+    }
+
     let paper_re = PAPER_TPS_RE.get_or_init(|| {
-        Regex::new(r"(?i)TPS from last [^\r\n:]+:\s*\*?([0-9]+(?:\.[0-9]+)?)")
+        Regex::new(r"(?i)^TPS from last [^\r\n:]+:\s*\*?([0-9]+(?:[.,][0-9]+)?)")
             .expect("valid paper tps regex")
     });
-    if let Some(caps) = paper_re.captures(line) {
-        if let Ok(tps) = caps[1].parse::<f32>() {
+    if let Some(caps) = paper_re.captures(payload) {
+        if let Ok(tps) = caps[1].replace(',', ".").parse::<f32>() {
             if tps.is_finite() && (0.0..=200.0).contains(&tps) {
                 return Some((Some(tps), None));
             }
@@ -82,12 +93,15 @@ pub fn parse_tps_or_mspt_line(line: &str) -> Option<(Option<f32>, Option<f32>)> 
 
     let forge_re = FORGE_OVERALL_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)Overall:\s*Mean tick time:\s*([0-9]+(?:\.[0-9]+)?)\s*ms\.?\s*Mean TPS:\s*([0-9]+(?:\.[0-9]+)?)",
+            r"(?i)^Overall:\s*Mean tick time:\s*([0-9]+(?:[.,][0-9]+)?)\s*ms\.?\s*Mean TPS:\s*([0-9]+(?:[.,][0-9]+)?)",
         )
         .expect("valid forge tps regex")
     });
-    if let Some(caps) = forge_re.captures(line) {
-        if let (Ok(mspt), Ok(tps)) = (caps[1].parse::<f32>(), caps[2].parse::<f32>()) {
+    if let Some(caps) = forge_re.captures(payload) {
+        if let (Ok(mspt), Ok(tps)) = (
+            caps[1].replace(',', ".").parse::<f32>(),
+            caps[2].replace(',', ".").parse::<f32>(),
+        ) {
             if mspt.is_finite() && mspt >= 0.0 && tps.is_finite() && (0.0..=200.0).contains(&tps) {
                 return Some((Some(tps), Some(mspt)));
             }
@@ -96,16 +110,16 @@ pub fn parse_tps_or_mspt_line(line: &str) -> Option<(Option<f32>, Option<f32>)> 
 
     let tick_re = TICK_QUERY_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)Average time per tick:\s*([0-9]+(?:\.[0-9]+)?)\s*ms(?:\s*\(Target:\s*([0-9]+(?:\.[0-9]+)?)\s*ms\))?",
+            r"(?i)^Average time per tick:\s*([0-9]+(?:[.,][0-9]+)?)\s*ms(?:\s*\(Target:\s*([0-9]+(?:[.,][0-9]+)?)\s*ms\))?",
         )
         .expect("valid tick query regex")
     });
-    if let Some(caps) = tick_re.captures(line) {
-        if let Ok(mspt) = caps[1].parse::<f32>() {
+    if let Some(caps) = tick_re.captures(payload) {
+        if let Ok(mspt) = caps[1].replace(',', ".").parse::<f32>() {
             if mspt.is_finite() && mspt >= 0.0 {
                 let target_ms = caps
                     .get(2)
-                    .and_then(|m| m.as_str().parse::<f32>().ok())
+                    .and_then(|m| m.as_str().replace(',', ".").parse::<f32>().ok())
                     .filter(|&v| v.is_finite() && v > 0.0)
                     .unwrap_or(50.0);
                 let target_tps = 1000.0 / target_ms;
@@ -114,7 +128,9 @@ pub fn parse_tps_or_mspt_line(line: &str) -> Option<(Option<f32>, Option<f32>)> 
                 } else {
                     (1000.0 / mspt).min(target_tps)
                 };
-                return Some((Some(effective_tps), Some(mspt)));
+                if effective_tps.is_finite() && (0.0..=10_000.0).contains(&effective_tps) {
+                    return Some((Some(effective_tps), Some(mspt)));
+                }
             }
         }
     }
@@ -132,16 +148,24 @@ pub fn is_unknown_command_line(line: &str) -> bool {
 pub fn is_automated_tps_probe_noise(line: &str) -> bool {
     static FORGE_DIM_RE: OnceLock<Regex> = OnceLock::new();
     let dim_re = FORGE_DIM_RE.get_or_init(|| {
-        Regex::new(r"Mean tick time:\s*[0-9]+(?:\.[0-9]+)?\s*ms\.\s*Mean TPS:")
+        Regex::new(r"Mean tick time:\s*[0-9]+(?:[.,][0-9]+)?\s*ms\.?\s*Mean TPS:")
             .expect("valid forge dim tps regex")
     });
 
-    if parse_tps_or_mspt_line(line).is_some() || dim_re.is_match(line) {
+    if parse_tps_or_mspt_line(line).is_some() {
         return true;
     }
 
     let payload = strip_log_prefix(line);
-    payload.starts_with("Current Memory Usage:")
+    if is_chat_payload(payload) {
+        return false;
+    }
+    dim_re.is_match(payload)
+        || payload.starts_with("Current Memory Usage:")
+        || payload.starts_with("The game is running normally")
+        || payload.starts_with("The game is running, but can't keep up")
+        || payload.starts_with("The game is frozen")
+        || payload.starts_with("The game is sprinting")
         || payload.starts_with("Server is running normally")
         || payload.starts_with("Server is frozen")
         || payload.starts_with("Server is sprinting")
@@ -167,11 +191,24 @@ pub fn extract_player_join_or_leave(line: &str) -> Option<(String, bool)> {
 }
 
 pub fn strip_log_prefix(line: &str) -> &str {
-    if let Some((_, tail)) = line.rsplit_once("]: ") {
-        tail.trim()
-    } else {
-        line.trim()
+    let mut rest = line.trim();
+    while rest.starts_with('[') {
+        let Some(close_idx) = rest.find(']') else {
+            break;
+        };
+        let after = &rest[close_idx + 1..];
+        if let Some(tail) = after.strip_prefix(": ") {
+            rest = tail.trim_start();
+            break;
+        }
+        let trimmed_after = after.trim_start();
+        if trimmed_after.starts_with('[') {
+            rest = trimmed_after;
+        } else {
+            break;
+        }
     }
+    rest
 }
 
 fn is_plausible_mc_username(name: &str) -> bool {

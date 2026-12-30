@@ -1,14 +1,43 @@
-use image::{Rgba, RgbaImage};
+use image::{GenericImageView, ImageReader, Limits, Rgba, RgbaImage};
+use std::io::Cursor;
 use std::path::Path;
 use thk_core::models::SkinVariant;
 use thk_core::{ThkError, ThkResult};
 
+const MAX_SKIN_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CAPE_WIDTH: u32 = 1024;
+
+fn decode_image_with_limits(bytes: &[u8], label: &str) -> ThkResult<image::DynamicImage> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| ThkError::InvalidInput(format!("Invalid {label}: {e}")))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map_err(|e| ThkError::InvalidInput(format!("Invalid {label}: {e}")))
+}
+
 pub fn load_and_normalize_skin_png(bytes: &[u8]) -> ThkResult<RgbaImage> {
-    let mut dyn_img = image::load_from_memory(bytes)
-        .map_err(|e| ThkError::InvalidInput(format!("Invalid skin PNG image: {e}")))?;
-    if dyn_img.width() > 1024 || dyn_img.height() > 1024 {
+    if bytes.len() as u64 > MAX_SKIN_FILE_BYTES {
+        return Err(ThkError::InvalidInput(
+            "Skin image file exceeds 16 MiB limit".into(),
+        ));
+    }
+    let mut dyn_img = decode_image_with_limits(bytes, "skin PNG image")?;
+    let (w, h) = dyn_img.dimensions();
+    let valid_aspect = w >= 64 && w % 64 == 0 && (h == w || h.checked_mul(2) == Some(w));
+    if !valid_aspect {
+        return Err(ThkError::InvalidInput(format!(
+            "Unsupported skin dimensions {w}x{h} (width must be multiple of 64, aspect 1:1 or 2:1)"
+        )));
+    }
+    if w > 1024 || h > 1024 {
         let target_w = 1024;
-        let target_h = if dyn_img.height() * 2 == dyn_img.width() {
+        let target_h = if h.checked_mul(2) == Some(w) {
             512
         } else {
             1024
@@ -20,6 +49,12 @@ pub fn load_and_normalize_skin_png(bytes: &[u8]) -> ThkResult<RgbaImage> {
 }
 
 pub fn load_and_normalize_skin_file(path: &Path) -> ThkResult<RgbaImage> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_SKIN_FILE_BYTES {
+        return Err(ThkError::InvalidInput(
+            "Skin image file exceeds 16 MiB limit".into(),
+        ));
+    }
     let bytes = std::fs::read(path)?;
     load_and_normalize_skin_png(&bytes)
 }
@@ -140,18 +175,28 @@ fn strip_opaque_legacy_hat_black(mut img: RgbaImage) -> RgbaImage {
 }
 
 pub fn load_and_normalize_cape_png(bytes: &[u8]) -> ThkResult<RgbaImage> {
-    let dyn_img = image::load_from_memory(bytes)
-        .map_err(|e| ThkError::InvalidInput(format!("Invalid cape/elytra PNG: {e}")))?;
+    if bytes.len() as u64 > MAX_SKIN_FILE_BYTES {
+        return Err(ThkError::InvalidInput(
+            "Cape/elytra image file exceeds 16 MiB limit".into(),
+        ));
+    }
+    let dyn_img = decode_image_with_limits(bytes, "cape/elytra PNG")?;
     Ok(normalize_cape_rgba(dyn_img.to_rgba8()))
 }
 
 pub fn load_and_normalize_cape_file(path: &Path) -> ThkResult<RgbaImage> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_SKIN_FILE_BYTES {
+        return Err(ThkError::InvalidInput(
+            "Cape/elytra image file exceeds 16 MiB limit".into(),
+        ));
+    }
     let bytes = std::fs::read(path)?;
     load_and_normalize_cape_png(&bytes)
 }
 
-pub fn normalize_cape_rgba(src: RgbaImage) -> RgbaImage {
-    let (w, mut h) = src.dimensions();
+pub fn normalize_cape_rgba(mut src: RgbaImage) -> RgbaImage {
+    let (mut w, mut h) = src.dimensions();
     if w == 0 || h == 0 {
         return RgbaImage::from_pixel(64, 32, Rgba([0, 0, 0, 0]));
     }
@@ -170,12 +215,29 @@ pub fn normalize_cape_rgba(src: RgbaImage) -> RgbaImage {
             }
         }
     }
+    if h < src.height() {
+        src = image::imageops::crop_imm(&src, 0, 0, w, h).to_image();
+    }
 
-    let mut canvas = if w >= 64 && w % 64 == 0 && h * 2 == w && h == src.height() {
+    let max_cape_h = MAX_CAPE_WIDTH / 2;
+    if w > MAX_CAPE_WIDTH || h > max_cape_h {
+        let scale = (MAX_CAPE_WIDTH as f64 / w as f64).min(max_cape_h as f64 / h as f64);
+        let new_w = ((w as f64 * scale).round() as u32).clamp(1, MAX_CAPE_WIDTH);
+        let new_h = ((h as f64 * scale).round() as u32).clamp(1, max_cape_h);
+        src = image::imageops::resize(&src, new_w, new_h, image::imageops::FilterType::Nearest);
+        w = new_w;
+        h = new_h;
+    }
+
+    let mut canvas = if (64..=MAX_CAPE_WIDTH).contains(&w)
+        && w % 64 == 0
+        && h.checked_mul(2) == Some(w)
+        && h == src.height()
+    {
         src
     } else {
         let mut target_w = 64u32;
-        while target_w < w || (target_w / 2) < h {
+        while (target_w < w || (target_w / 2) < h) && target_w < MAX_CAPE_WIDTH {
             target_w *= 2;
         }
         let target_h = target_w / 2;
@@ -214,7 +276,7 @@ fn populate_missing_elytra_from_cape(canvas: &mut RgbaImage) {
     let wing_h = 20 * s;
     let cape_h = 16 * s;
     for wy in 0..wing_h {
-        let cy = (wy * cape_h) / wing_h;
+        let cy = ((u64::from(wy) * u64::from(cape_h)) / u64::from(wing_h)) as u32;
         for wx in 0..wing_w {
             let outer_px = *canvas.get_pixel(s + wx, s + cy);
             canvas.put_pixel(24 * s + wx, 2 * s + wy, outer_px);

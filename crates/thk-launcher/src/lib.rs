@@ -126,6 +126,7 @@ mod tests {
                 os: Some(MojangOsRule {
                     name: Some(current_mojang_os_name().into()),
                     arch: None,
+                    version: None,
                 }),
                 features: None,
             },

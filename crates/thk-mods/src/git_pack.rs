@@ -646,6 +646,41 @@ pub async fn check_git_modpack_update(
     compare_manifest_against_binding(binding, &manifest)
 }
 
+pub async fn check_git_modpack_update_fast(
+    downloader: &DownloadManager,
+    binding: &GitModpackBinding,
+    timeout: std::time::Duration,
+) -> ThkResult<GitModpackUpdateCheck> {
+    let resp = downloader
+        .client()
+        .get(&binding.manifest_url)
+        .timeout(timeout)
+        .header("Cache-Control", "no-cache")
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        return Err(ThkError::Provider(format!(
+            "HTTP {} fetching {}",
+            resp.status(),
+            binding.manifest_url
+        )));
+    }
+    const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+    let mut raw = Vec::new();
+    let mut resp = resp;
+    while let Some(chunk) = resp.chunk().await? {
+        if raw.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
+            return Err(ThkError::Provider(
+                "Git modpack manifest exceeded 16 MiB safety limit".into(),
+            ));
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    let manifest: GitModpackManifest = serde_json::from_slice(&raw)?;
+    validate_git_modpack_manifest(&manifest)?;
+    compare_manifest_against_binding(binding, &manifest)
+}
+
 pub fn manifest_side_counts(
     manifest: &GitModpackManifest,
     target: GitModpackTargetSide,
@@ -1205,6 +1240,33 @@ where
     let enabled_states = scan_outcome.enabled_states;
     let tasks = scan_outcome.tasks;
     let downloaded_files = tasks.len();
+    #[cfg(windows)]
+    if !tasks.is_empty() {
+        let lock_targets: Vec<PathBuf> = tasks
+            .iter()
+            .filter(|t| t.dest.is_file())
+            .map(|t| t.dest.clone())
+            .collect();
+        if !lock_targets.is_empty() {
+            tokio::task::spawn_blocking(move || -> ThkResult<()> {
+                for path in lock_targets {
+                    if let Err(err) = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&path)
+                    {
+                        return Err(ThkError::Process(format!(
+                            "Tệp '{}' đang bị khóa (hãy đóng Minecraft trước khi đồng bộ): {err}",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        )));
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| ThkError::Process(format!("Lock check worker failed: {e}")))??;
+        }
+    }
     if !tasks.is_empty() {
         downloader
             .download_batch(

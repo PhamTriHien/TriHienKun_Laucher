@@ -30,8 +30,37 @@ pub(crate) async fn install_content_batch<F>(
     db: &Database,
     dest_dir: &Path,
     title: &str,
+    tasks: Vec<DownloadTask>,
+    pending: Vec<(PathBuf, InstalledContentRecord)>,
+    cancel: Option<CancellationToken>,
+    on_progress: F,
+) -> ThkResult<Vec<PathBuf>>
+where
+    F: Fn(DownloadProgress) + Send + Sync + 'static,
+{
+    install_content_batch_with_options(
+        downloader,
+        db,
+        dest_dir,
+        title,
+        tasks,
+        pending,
+        true,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn install_content_batch_with_options<F>(
+    downloader: &DownloadManager,
+    db: &Database,
+    dest_dir: &Path,
+    title: &str,
     mut tasks: Vec<DownloadTask>,
     pending: Vec<(PathBuf, InstalledContentRecord)>,
+    preserve_disabled_state: bool,
     cancel: Option<CancellationToken>,
     on_progress: F,
 ) -> ThkResult<Vec<PathBuf>>
@@ -100,17 +129,34 @@ where
         {
             return Err(ThkError::Cancelled);
         }
-        commit_batch(&db_owned, &dest_owned, &mut staging, &mut records)
+        commit_batch_with_options(
+            &db_owned,
+            &dest_owned,
+            &mut staging,
+            &mut records,
+            preserve_disabled_state,
+        )
     })
     .await
     .map_err(|e| ThkError::Process(format!("Content commit worker failed: {e}")))?
 }
 
+#[cfg(test)]
 fn commit_batch(
     db: &Database,
     dest_dir: &Path,
     staging: &mut StagingDirectory,
     records: &mut [InstalledContentRecord],
+) -> ThkResult<Vec<PathBuf>> {
+    commit_batch_with_options(db, dest_dir, staging, records, true)
+}
+
+fn commit_batch_with_options(
+    db: &Database,
+    dest_dir: &Path,
+    staging: &mut StagingDirectory,
+    records: &mut [InstalledContentRecord],
+    preserve_disabled_state: bool,
 ) -> ThkResult<Vec<PathBuf>> {
     let mut old_paths = HashSet::new();
     let mut destination_names = HashSet::new();
@@ -120,8 +166,10 @@ fn commit_batch(
         let same_project = |item: &&InstalledContentRecord| {
             item.provider == rec.provider && item.project_id == rec.project_id
         };
-        if let Some(old) = existing.iter().find(same_project) {
-            rec.enabled = old.enabled;
+        if preserve_disabled_state {
+            if let Some(old) = existing.iter().find(same_project) {
+                rec.enabled = old.enabled;
+            }
         }
         let file_name = if rec.enabled {
             rec.file_name.clone()

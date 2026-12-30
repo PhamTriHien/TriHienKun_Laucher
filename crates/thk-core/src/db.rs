@@ -24,8 +24,10 @@ impl Database {
             "PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;",
         )?;
-        match conn.query_row("PRAGMA journal_mode = WAL;", [], |r| r.get::<_, String>(0)) {
-            Ok(mode) if mode.eq_ignore_ascii_case("wal") => {}
+        let wal_enabled = match conn
+            .query_row("PRAGMA journal_mode = WAL;", [], |r| r.get::<_, String>(0))
+        {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => true,
             Ok(other_mode) => {
                 tracing::warn!(
                     path = %path.display(),
@@ -33,6 +35,7 @@ impl Database {
                     "SQLite WAL mode unsupported on target filesystem; falling back to DELETE journal mode"
                 );
                 let _ = conn.execute_batch("PRAGMA journal_mode = DELETE;");
+                false
             }
             Err(err) => {
                 tracing::warn!(
@@ -41,18 +44,56 @@ impl Database {
                     "Failed enabling SQLite WAL mode; falling back to DELETE journal mode"
                 );
                 let _ = conn.execute_batch("PRAGMA journal_mode = DELETE;");
+                false
             }
-        }
-        conn.execute_batch(
-            "PRAGMA synchronous = NORMAL;
+        };
+        let sync_mode = if wal_enabled { "NORMAL" } else { "FULL" };
+        conn.execute_batch(&format!(
+            "PRAGMA synchronous = {sync_mode};
              PRAGMA cache_size = -512;
-             PRAGMA wal_autocheckpoint = 200;",
-        )?;
+             PRAGMA wal_autocheckpoint = 200;"
+        ))?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
         };
         db.init_schema()?;
         Ok(db)
+    }
+
+    pub fn open_or_recover_corrupt(path: &Path) -> ThkResult<(Self, Option<PathBuf>)> {
+        match Self::open(path) {
+            Ok(db) => Ok((db, None)),
+            Err(crate::error::ThkError::Database(sql_err))
+                if matches!(
+                    sql_err.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+                ) =>
+            {
+                let stamp = Utc::now().timestamp();
+                let base_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("thk_laucher.db");
+                let backup_path = path.with_file_name(format!("{base_name}.corrupt.{stamp}"));
+                tracing::error!(
+                    error = %sql_err,
+                    db = %path.display(),
+                    backup = %backup_path.display(),
+                    "Corrupt SQLite database detected; backing up and recreating fresh database"
+                );
+                for suffix in ["", "-wal", "-shm"] {
+                    let src = path.with_file_name(format!("{base_name}{suffix}"));
+                    if src.exists() {
+                        let dst =
+                            path.with_file_name(format!("{base_name}.corrupt.{stamp}{suffix}"));
+                        let _ = std::fs::rename(&src, &dst);
+                    }
+                }
+                let db = Self::open(path)?;
+                Ok((db, Some(backup_path)))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub fn shrink_memory(&self) {

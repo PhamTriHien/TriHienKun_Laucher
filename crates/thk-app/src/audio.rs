@@ -3,17 +3,20 @@ use rodio::source::Source;
 use rodio::{Decoder, DeviceSinkBuilder, Player};
 use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{Cursor, Read};
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::SystemTime;
 
 const SAMPLE_RATE_HZ: u32 = 22_050;
 const SAMPLE_RATE: f32 = SAMPLE_RATE_HZ as f32;
 const BGM_BEAT_SEC: f32 = 0.90;
 const BGM_TOTAL_BEATS: usize = 64;
 pub(crate) const BGM_TOTAL_FRAMES: usize = 1_270_080;
+const MAX_CUSTOM_BGM_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoundEffect {
@@ -36,32 +39,44 @@ enum AudioCommand {
 #[derive(Clone)]
 pub struct AudioEngine {
     tx: Arc<Mutex<Option<mpsc::Sender<AudioCommand>>>>,
+    shut_down: Arc<AtomicBool>,
 }
 
 impl AudioEngine {
     pub fn start() -> Self {
         Self {
             tx: Arc::new(Mutex::new(None)),
+            shut_down: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn ensure_tx(&self) -> mpsc::Sender<AudioCommand> {
+    fn ensure_tx(&self) -> Option<mpsc::Sender<AudioCommand>> {
+        if self.shut_down.load(Ordering::Acquire) {
+            return None;
+        }
         let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .get_or_insert_with(|| {
-                let (tx, rx) = mpsc::channel::<AudioCommand>();
-                thread::Builder::new()
-                    .name("thk-audio-worker".into())
-                    .spawn(move || audio_worker_loop(rx))
-                    .ok();
-                tx
-            })
-            .clone()
+        if self.shut_down.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(
+            guard
+                .get_or_insert_with(|| {
+                    let (tx, rx) = mpsc::channel::<AudioCommand>();
+                    thread::Builder::new()
+                        .name("thk-audio-worker".into())
+                        .spawn(move || audio_worker_loop(rx))
+                        .ok();
+                    tx
+                })
+                .clone(),
+        )
     }
 
     pub fn play_sfx(&self, enabled: bool, effect: SoundEffect) {
         if enabled {
-            let _ = self.ensure_tx().send(AudioCommand::PlaySfx(effect));
+            if let Some(tx) = self.ensure_tx() {
+                let _ = tx.send(AudioCommand::PlaySfx(effect));
+            }
         }
     }
 
@@ -77,14 +92,17 @@ impl AudioEngine {
             }
             return;
         }
-        let _ = self.ensure_tx().send(AudioCommand::ConfigureMusic {
-            enabled,
-            volume: volume.clamp(0.0, 1.0),
-            custom_file,
-        });
+        if let Some(tx) = self.ensure_tx() {
+            let _ = tx.send(AudioCommand::ConfigureMusic {
+                enabled,
+                volume: volume.clamp(0.0, 1.0),
+                custom_file,
+            });
+        }
     }
 
     pub fn shutdown(&self) {
+        self.shut_down.store(true, Ordering::Release);
         let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = guard.take() {
             let _ = tx.send(AudioCommand::Shutdown);
@@ -92,68 +110,163 @@ impl AudioEngine {
     }
 }
 
-fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>) {
-    let Ok(sink_handle) = DeviceSinkBuilder::open_default_sink() else {
-        while let Ok(cmd) = rx.recv() {
-            if matches!(cmd, AudioCommand::Shutdown) {
-                break;
-            }
-        }
-        return;
-    };
+fn cached_ambient_loop() -> Vec<f32> {
+    static AMBIENT_PCM: OnceLock<Arc<[f32]>> = OnceLock::new();
+    AMBIENT_PCM
+        .get_or_init(|| synthesize_ambient_loop().into())
+        .to_vec()
+}
 
-    let sfx_player = Player::connect_new(sink_handle.mixer());
-    let music_player = Player::connect_new(sink_handle.mixer());
-    let mut active_music_path: Option<PathBuf> = None;
+struct OpenedAudioSink {
+    sink: rodio::MixerDeviceSink,
+    sfx_player: Player,
+    music_player: Player,
+    broken: Arc<AtomicBool>,
+}
+
+impl OpenedAudioSink {
+    fn open_default() -> Option<Self> {
+        let broken = Arc::new(AtomicBool::new(false));
+        let broken_cb = Arc::clone(&broken);
+        let sink = DeviceSinkBuilder::from_default_device()
+            .ok()?
+            .with_error_callback(move |err| {
+                tracing::warn!(%err, "Audio output device error; marking stream for reopen");
+                broken_cb.store(true, Ordering::Release);
+            })
+            .open_sink_or_fallback()
+            .ok()?;
+        let sfx_player = Player::connect_new(sink.mixer());
+        let music_player = Player::connect_new(sink.mixer());
+        Some(Self {
+            sink,
+            sfx_player,
+            music_player,
+            broken,
+        })
+    }
+
+    fn reset_music_player(&mut self, volume: f32) {
+        let new_player = Player::connect_new(self.sink.mixer());
+        new_player.set_volume(volume);
+        let old = std::mem::replace(&mut self.music_player, new_player);
+        old.stop();
+        drop(old);
+    }
+}
+
+fn custom_bgm_cache_key(path: &PathBuf) -> Option<(PathBuf, u64, Option<SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_CUSTOM_BGM_BYTES {
+        return None;
+    }
+    Some((path.clone(), meta.len(), meta.modified().ok()))
+}
+
+fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>) {
+    let mut active_sink = OpenedAudioSink::open_default();
+    let mut active_music_key: Option<(PathBuf, u64, Option<SystemTime>)> = None;
+    let mut failed_music_key: Option<(PathBuf, u64, Option<SystemTime>)> = None;
     let mut active_ambient = false;
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
             AudioCommand::Shutdown => {
-                sfx_player.stop();
-                music_player.stop();
+                if let Some(sink) = active_sink.take() {
+                    sink.sfx_player.stop();
+                    sink.music_player.stop();
+                }
                 break;
             }
             AudioCommand::PlaySfx(kind) => {
-                let pcm = synthesize_sfx_samples(kind);
-                let channels = NonZeroU16::new(1).expect("non-zero channel");
-                let sample_rate = NonZeroU32::new(SAMPLE_RATE_HZ).expect("non-zero sample rate");
-                let buf = SamplesBuffer::new(channels, sample_rate, pcm);
-                sfx_player.append(buf);
+                if active_sink
+                    .as_ref()
+                    .is_some_and(|s| s.broken.load(Ordering::Acquire))
+                {
+                    active_sink = None;
+                    active_music_key = None;
+                    active_ambient = false;
+                }
+                if active_sink.is_none() {
+                    active_sink = OpenedAudioSink::open_default();
+                }
+                if let Some(ref sink) = active_sink {
+                    let pcm = synthesize_sfx_samples(kind);
+                    let channels = NonZeroU16::new(1).expect("non-zero channel");
+                    let sample_rate =
+                        NonZeroU32::new(SAMPLE_RATE_HZ).expect("non-zero sample rate");
+                    let buf = SamplesBuffer::new(channels, sample_rate, pcm);
+                    sink.sfx_player.append(buf);
+                }
             }
             AudioCommand::ConfigureMusic {
                 enabled,
                 volume,
                 custom_file,
             } => {
-                music_player.set_volume(volume);
                 if !enabled {
-                    music_player.stop();
-                    active_music_path = None;
+                    if let Some(ref mut sink) = active_sink {
+                        sink.reset_music_player(volume);
+                    }
+                    active_music_key = None;
                     active_ambient = false;
                     continue;
                 }
 
+                if active_sink
+                    .as_ref()
+                    .is_some_and(|s| s.broken.load(Ordering::Acquire))
+                {
+                    active_sink = None;
+                    active_music_key = None;
+                    active_ambient = false;
+                }
+                if active_sink.is_none() {
+                    active_sink = OpenedAudioSink::open_default();
+                    active_music_key = None;
+                    active_ambient = false;
+                }
+                let Some(ref mut sink) = active_sink else {
+                    continue;
+                };
+                sink.music_player.set_volume(volume);
+
                 if let Some(path) = custom_file.filter(|p| p.is_file()) {
-                    if active_music_path.as_ref() != Some(&path) || music_player.empty() {
-                        music_player.stop();
-                        if let Ok(file) = File::open(&path) {
-                            if let Ok(decoder) = Decoder::try_from(BufReader::new(file)) {
-                                music_player.append(decoder.repeat_infinite());
-                                active_music_path = Some(path);
+                    let key = custom_bgm_cache_key(&path);
+                    if key.is_some() && failed_music_key == key {
+                        continue;
+                    }
+                    if active_music_key != key || sink.music_player.empty() {
+                        sink.reset_music_player(volume);
+                        let loaded_bytes = File::open(&path).ok().and_then(|file| {
+                            let mut bytes = Vec::new();
+                            file.take(MAX_CUSTOM_BGM_BYTES + 1)
+                                .read_to_end(&mut bytes)
+                                .ok()?;
+                            (bytes.len() as u64 <= MAX_CUSTOM_BGM_BYTES).then_some(bytes)
+                        });
+                        if let Some(bytes) = loaded_bytes {
+                            if let Ok(decoder) = Decoder::try_from(Cursor::new(bytes)) {
+                                sink.music_player.append(decoder.repeat_infinite());
+                                active_music_key = key;
+                                failed_music_key = None;
                                 active_ambient = false;
+                                continue;
                             }
                         }
+                        failed_music_key = key;
+                        active_music_key = None;
+                        active_ambient = false;
                     }
-                } else if !active_ambient || music_player.empty() {
-                    music_player.stop();
-                    let stereo_bgm = synthesize_ambient_loop();
+                } else if !active_ambient || sink.music_player.empty() {
+                    sink.reset_music_player(volume);
+                    let stereo_bgm = cached_ambient_loop();
                     let channels = NonZeroU16::new(2).expect("stereo channels");
                     let sample_rate =
                         NonZeroU32::new(SAMPLE_RATE_HZ).expect("non-zero sample rate");
                     let buf = SamplesBuffer::new(channels, sample_rate, stereo_bgm);
-                    music_player.append(buf.repeat_infinite());
-                    active_music_path = None;
+                    sink.music_player.append(buf.repeat_infinite());
+                    active_music_key = None;
                     active_ambient = true;
                 }
             }

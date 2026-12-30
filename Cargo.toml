@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.30"
+version = "1.0.31"
 edition = "2021"
 license = "MIT"
 authors = ["TriHienKun"]
@@ -36,7 +36,7 @@ thk-renderer3d = { path = "crates/thk-renderer3d" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "process", "sync", "time", "signal"] }
 tokio-util = { version = "0.7", features = ["rt", "io"] }
 futures-util = "0.3"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "stream", "gzip", "form", "query", "multipart", "http2"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "stream", "gzip", "form", "query", "multipart", "http2", "system-proxy"] }
 axum = { version = "0.8.9", features = ["json", "query", "tokio", "http1"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -70,7 +70,7 @@ bore-cli = "0.6.0"
 iroh = { version = "1.4.1", default-features = false, features = ["tls-ring", "portmapper"] }
 hickory-resolver = { version = "0.26.3", default-features = false, features = ["tokio", "system-config"] }
 discord-rich-presence = "1.1.0"
-open = "5.4.5"
+open = { version = "5.4.5", features = ["shellexecute-on-windows"] }
 rfd = "0.17.2"
 tray-icon = "0.26.1"
 rodio = { version = "0.23.0", default-features = false, features = ["playback", "mp3", "wav", "vorbis"] }
@@ -82,7 +82,7 @@ winit = { version = "0.30.13", default-features = false }
 eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu", "links", "persistence"] }
 egui = "0.37.0"
 egui-wgpu = "0.37.0"
-egui_extras = { version = "0.37.0", features = ["all_loaders", "image"] }
+egui_extras = { version = "0.37.0", features = ["file", "http", "image", "svg"] }
 egui_commonmark = "0.26.0"
 urlencoding = "2.1"
 suppaftp = { version = "12.2.1", default-features = false, features = ["tokio-rustls-ring"] }

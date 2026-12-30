@@ -297,7 +297,7 @@ pub fn delete_sandboxed_secret(namespace_key: &str) -> ThkResult<()> {
     let file_name = format!("{}.sec", hex::encode(namespace_key.as_bytes()));
     let target = SafePath::resolve_child(&cred_dir, &file_name)?;
     if target.is_file() {
-        fs::remove_file(&target)?;
+        crate::remove_file_with_retry_sync(&target)?;
     }
     Ok(())
 }
@@ -332,9 +332,17 @@ impl AppPaths {
                 return Self::from_root(PathBuf::from(override_root));
             }
         }
-        let base = dirs::config_dir().or_else(dirs::data_dir).ok_or_else(|| {
-            ThkError::InvalidInput("Cannot resolve OS application data directory".into())
-        })?;
+        let base = dirs::config_dir()
+            .or_else(dirs::data_dir)
+            .or_else(dirs::data_local_dir)
+            .or_else(|| {
+                std::env::var_os("APPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .ok_or_else(|| {
+                ThkError::InvalidInput("Cannot resolve OS application data directory".into())
+            })?;
         Self::from_root(base.join(APP_DATA_FOLDER))
     }
 

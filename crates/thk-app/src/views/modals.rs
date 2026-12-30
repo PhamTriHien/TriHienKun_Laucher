@@ -540,9 +540,7 @@ fn render_new_profile_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                         )
                         .clicked()
                         {
-                            if let Some(folder) = crate::dialogs::pick_folder_sync() {
-                                app.home.new_draft.custom_dir = Some(folder);
-                            }
+                            app.pick_folder_for(crate::state::PickerTarget::NewProfileCustomDir);
                         }
                         if app.home.new_draft.custom_dir.is_some()
                             && secondary_icon_button(
@@ -684,7 +682,13 @@ fn render_new_server_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                         .clicked()
                     {
                         app.servers.new_draft.create_error = None;
-                        if app.servers.new_draft.source_profile_id.is_none() {
+                        let stale_sel = app
+                            .servers
+                            .new_draft
+                            .source_profile_id
+                            .as_deref()
+                            .is_none_or(|id| !app.home.profiles.iter().any(|p| p.id == id));
+                        if stale_sel {
                             app.servers.new_draft.source_profile_id = app
                                 .home
                                 .selected_profile_id
@@ -837,6 +841,12 @@ fn render_new_server_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                 {
                                     app.servers.new_draft.cloud_provider = prov;
                                     app.servers.new_draft.cloud_selected = None;
+                                    app.servers.new_draft.cloud_loading_versions = false;
+                                    app.servers.new_draft.cloud_versions_seq = app
+                                        .servers
+                                        .new_draft
+                                        .cloud_versions_seq
+                                        .wrapping_add(1);
                                     ask_cloud_search = Some((0, false));
                                 }
                             }
@@ -1153,7 +1163,13 @@ fn render_new_server_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                 .color(ACCENT_AMBER),
                             );
                         } else {
-                            if app.servers.new_draft.source_profile_id.is_none() {
+                            let stale_sel = app
+                                .servers
+                                .new_draft
+                                .source_profile_id
+                                .as_deref()
+                                .is_none_or(|id| !profiles_snap.iter().any(|p| p.0 == id));
+                            if stale_sel {
                                 app.servers.new_draft.source_profile_id =
                                     Some(profiles_snap[0].0.clone());
                             }
@@ -1336,9 +1352,7 @@ fn render_new_server_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                     )
                     .clicked()
                     {
-                        if let Some(folder) = crate::dialogs::pick_folder_sync() {
-                            app.servers.new_draft.custom_dir = Some(folder);
-                        }
+                        app.pick_folder_for(crate::state::PickerTarget::NewServerCustomDir);
                     }
                     if app.servers.new_draft.custom_dir.is_some()
                         && secondary_icon_button(
@@ -1760,7 +1774,9 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                             {
                                                 ask_toggle_scanner = true;
                                             }
-                                            ui.spinner();
+                                            if ui.ctx().input(|i| i.focused) {
+                                                ui.spinner();
+                                            }
                                         } else if secondary_icon_button(
                                             ui,
                                             VectorIcon::LanRadar,
@@ -1870,7 +1886,9 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                         }
                                         VirtualPortHostStatus::Starting { local_port } => {
                                             ui.horizontal_wrapped(|ui| {
-                                                ui.spinner();
+                                                if ui.ctx().input(|i| i.focused) {
+                                                    ui.spinner();
+                                                }
                                                 ui.label(if app.settings.language == Language::Vi {
                                                     format!("Đang tạo Mã Phòng cho cổng {local_port}...")
                                                 } else {
@@ -2042,7 +2060,9 @@ fn render_lan_share_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                         }
                                         VirtualPortClientStatus::Connecting { .. } => {
                                             ui.horizontal_wrapped(|ui| {
-                                                ui.spinner();
+                                                if ui.ctx().input(|i| i.focused) {
+                                                    ui.spinner();
+                                                }
                                                 ui.label(app.i18n.tr(
                                                     "Đang kết nối tới phòng của bạn bè...",
                                                     "Connecting to friend's room...",
@@ -2713,11 +2733,17 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                 .strong(),
                             );
                             ui.horizontal_wrapped(|ui| {
+                                let max_client_ram = thk_core::detect_host_total_ram_mb()
+                                    .map(thk_core::safe_max_client_ram_mb)
+                                    .unwrap_or(16384)
+                                    .clamp(2048, 32768);
+                                app.settings.default_ram_mb =
+                                    app.settings.default_ram_mb.clamp(1024, max_client_ram);
                                 ui.label(app.i18n.tr("RAM mặc định:", "Default RAM:"));
                                 let ram_resp = ui.add(
                                     egui::Slider::new(
                                         &mut app.settings.default_ram_mb,
-                                        1024..=16384,
+                                        1024..=max_client_ram,
                                     )
                                     .step_by(512.0)
                                     .suffix(" MB"),
@@ -3522,6 +3548,16 @@ fn render_close_confirm_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
     let modal_w = 420.0_f32.min((safe_rect.width() - 24.0).max(140.0));
     let max_modal_h = (safe_rect.height() - 36.0).max(120.0);
     let room_active = app.has_active_online_room();
+    let game_running = !app.instance_supervisor.running_keys().is_empty();
+    let server_running = app.servers.server_states.values().any(|s| {
+        matches!(
+            s,
+            thk_server::ServerRuntimeState::Starting
+                | thk_server::ServerRuntimeState::Online
+                | thk_server::ServerRuntimeState::Stopping
+        )
+    });
+    let blocking_active = room_active || game_running || server_running;
     egui::Modal::new(egui::Id::unique("thk_close_confirm_modal")).show_rpg(ctx, |ui| {
         ui.set_width(modal_w);
         ScrollArea::vertical()
@@ -3537,19 +3573,28 @@ fn render_close_confirm_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                 );
                 ui.add_space(4.0);
                 ui.label(app.i18n.t("settings.close_ask_desc"));
-                if room_active {
+                if blocking_active {
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(app.i18n.tr(
+                    let warn_text = if room_active {
+                        app.i18n.tr(
                             "Cảnh báo: Đang có Phòng Online hoạt động. Thoát hoàn toàn sẽ ngắt kết nối cổng phòng và đá người chơi ra khỏi phiên hiện tại — hãy thu xuống khay hệ thống để giữ phòng chạy nền.",
                             "Warning: An Online Room is currently active. Quitting completely will terminate the room tunnel and disconnect players — minimize to tray to keep it running.",
-                        ))
-                        .color(ACCENT_AMBER)
-                        .strong(),
-                    );
+                        )
+                    } else if server_running {
+                        app.i18n.tr(
+                            "Cảnh báo: Đang có Máy chủ cục bộ hoạt động. Thoát hoàn toàn sẽ dừng máy chủ — hãy thu xuống khay hệ thống để tiếp tục chạy nền.",
+                            "Warning: A local server is currently running. Quitting will stop the server — minimize to tray to keep it running.",
+                        )
+                    } else {
+                        app.i18n.tr(
+                            "Cảnh báo: Minecraft đang chạy. Thoát hoàn toàn sẽ kết thúc phiên game hiện tại — hãy thu xuống khay hệ thống để giữ game hoạt động.",
+                            "Warning: Minecraft is currently running. Quitting will close the active session — minimize to tray to keep it running.",
+                        )
+                    };
+                    ui.label(RichText::new(warn_text).color(ACCENT_AMBER).strong());
                 }
                 ui.add_space(8.0);
-                if app.has_system_tray && !room_active {
+                if app.has_system_tray && !blocking_active {
                     crate::views::wrapped_checkbox(
                         ui,
                         &mut app.remember_close_choice,
@@ -3567,7 +3612,7 @@ fn render_close_confirm_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                         )
                         .clicked()
                     {
-                        if app.remember_close_choice && !room_active {
+                        if app.remember_close_choice && !blocking_active {
                             app.settings.close_behavior = CloseBehavior::MinimizeToTray;
                             app.persist_settings();
                         }
@@ -3576,6 +3621,7 @@ fn render_close_confirm_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                         app.pause_music_for_background();
                         app.pending_memory_trim = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                        ctx.request_repaint();
                     }
 
                     if danger_icon_button(
@@ -3583,9 +3629,9 @@ fn render_close_confirm_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                         VectorIcon::PowerExit,
                         app.i18n.t("settings.close_quit"),
                     )
-                        .clicked()
+                    .clicked()
                     {
-                        if app.remember_close_choice && !room_active {
+                        if app.remember_close_choice && !blocking_active {
                             app.settings.close_behavior = CloseBehavior::Quit;
                             app.persist_settings();
                         }
@@ -3664,9 +3710,10 @@ fn render_server_regen_room_confirm_modal(app: &mut LauncherAppState, ctx: &egui
     });
 
     if confirm {
-        app.servers.confirm_regen_room_server_id = None;
-        app.click_sfx();
-        app.regenerate_selected_server_room_code();
+        if let Some(target_id) = app.servers.confirm_regen_room_server_id.take() {
+            app.click_sfx();
+            app.regenerate_server_room_code(&target_id);
+        }
     } else if cancel {
         app.servers.confirm_regen_room_server_id = None;
     }

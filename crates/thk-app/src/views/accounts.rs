@@ -507,6 +507,11 @@ fn render_account_list(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                         {
                             let _ = crate::dialogs::open_external_url(&sess.verification_uri);
                         }
+                        if danger_icon_button(ui, VectorIcon::Close, app.i18n.tr("Hủy", "Cancel"))
+                            .clicked()
+                        {
+                            app.cancel_ms_device_flow();
+                        }
                     });
                 });
             }

@@ -609,7 +609,9 @@ pub fn safe_max_client_ram_mb(host_total_mb: u32) -> u32 {
     let reserve_cap = host_total_mb.saturating_sub(3072);
     let ratio_cap = ((u64::from(host_total_mb) * 70) / 100).min(u64::from(u32::MAX)) as u32;
     let rounded = (reserve_cap.min(ratio_cap) / 256) * 256;
-    rounded.clamp(MIN_SAFE_HOST_CAP_RAM_MB, MAX_MANAGED_JVM_RAM_MB)
+    rounded
+        .max(2048)
+        .clamp(MIN_SAFE_HOST_CAP_RAM_MB, MAX_MANAGED_JVM_RAM_MB)
 }
 
 pub fn safe_max_server_ram_mb(host_total_mb: u32) -> u32 {
@@ -619,7 +621,9 @@ pub fn safe_max_server_ram_mb(host_total_mb: u32) -> u32 {
     let reserve_cap = host_total_mb.saturating_sub(2560);
     let ratio_cap = ((u64::from(host_total_mb) * 75) / 100).min(u64::from(u32::MAX)) as u32;
     let rounded = (reserve_cap.min(ratio_cap) / 256) * 256;
-    rounded.clamp(MIN_SAFE_HOST_CAP_RAM_MB, MAX_MANAGED_JVM_RAM_MB)
+    rounded
+        .max(2048)
+        .clamp(MIN_SAFE_HOST_CAP_RAM_MB, MAX_MANAGED_JVM_RAM_MB)
 }
 
 pub fn clamp_client_ram_mb(requested_mb: u32, host_total_mb: Option<u32>) -> u32 {

@@ -603,7 +603,7 @@ async fn fetch_azul_packages_for_majors(
     let arch_query = if cfg!(target_arch = "aarch64") {
         "arch=aarch64"
     } else {
-        "arch=x86&hw_bitness=64"
+        "arch=x64"
     };
     let ext = if cfg!(target_os = "windows") {
         "zip"

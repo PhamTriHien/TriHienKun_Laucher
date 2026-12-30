@@ -671,7 +671,27 @@ impl SkinPreviewViewport {
             || (self.target_distance - self.distance).abs() > 0.01;
 
         let focused = ui.ctx().input(|i| i.focused);
-        let continuous = focused && !self.low_power && (self.animate_walk || self.auto_rotate);
+        let now_t = ui.ctx().input(|i| i.time);
+        let has_input = ui
+            .ctx()
+            .input(|i| !i.events.is_empty() || i.pointer.any_down());
+        let act_id = egui::Id::unique("thk_vp3d_last_activity");
+        let last_act = if has_input || response.dragged() || response.hovered() {
+            ui.ctx().data_mut(|d| d.insert_temp(act_id, now_t));
+            now_t
+        } else {
+            ui.ctx()
+                .data(|d| d.get_temp::<f64>(act_id))
+                .unwrap_or_else(|| {
+                    ui.ctx().data_mut(|d| d.insert_temp(act_id, now_t));
+                    now_t
+                })
+        };
+        let recently_active = (now_t - last_act) < 8.0;
+        let continuous = focused
+            && recently_active
+            && !self.low_power
+            && (self.animate_walk || self.auto_rotate);
         if camera_settling || response.dragged() {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
         } else if continuous {

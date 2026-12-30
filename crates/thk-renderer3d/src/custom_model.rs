@@ -320,7 +320,18 @@ fn pick_primary_geo_entry(entries: &[String]) -> Option<String> {
 }
 
 fn decode_capped_model_png(bytes: &[u8]) -> Option<RgbaImage> {
-    let mut img = image::load_from_memory(bytes).ok()?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let mut img = reader.decode().ok()?;
+    if img.width() == 0 || img.height() == 0 {
+        return None;
+    }
     if img.width() > 1024 || img.height() > 1024 {
         img = img.resize(1024, 1024, image::imageops::FilterType::Triangle);
     }
@@ -370,7 +381,10 @@ fn load_sibling_pngs(path: &Path) -> HashMap<String, RgbaImage> {
     let Ok(entries) = fs::read_dir(parent) else {
         return map;
     };
-    for ent in entries.flatten().take(16) {
+    for ent in entries.flatten().take(512) {
+        if map.len() >= 16 {
+            break;
+        }
         let p = ent.path();
         let is_png = p
             .extension()
@@ -418,14 +432,14 @@ pub fn parse_bbmodel_json(
         .and_then(|r| r.get("width"))
         .and_then(Value::as_f64)
         .map(|v| v as f32)
-        .filter(|v| *v >= 1.0)
+        .filter(|v| v.is_finite() && *v >= 1.0)
         .unwrap_or(64.0);
     let res_h = root
         .get("resolution")
         .and_then(|r| r.get("height"))
         .and_then(Value::as_f64)
         .map(|v| v as f32)
-        .filter(|v| *v >= 1.0)
+        .filter(|v| v.is_finite() && *v >= 1.0)
         .unwrap_or(64.0);
 
     let (texture, tex_uv_w, tex_uv_h) = extract_bbmodel_texture(&root, external_pngs, res_w, res_h);
@@ -721,7 +735,12 @@ pub fn parse_bedrock_geo_json(
             let Some(size) = parse_vec3(cube.get("size")) else {
                 continue;
             };
-            let inflate = cube.get("inflate").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+            let inflate = cube
+                .get("inflate")
+                .and_then(Value::as_f64)
+                .map(|v| v as f32)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
             let mirror = cube
                 .get("mirror")
                 .and_then(Value::as_bool)
@@ -907,6 +926,7 @@ fn pick_best_external_texture(external_pngs: &HashMap<String, RgbaImage>) -> Opt
 }
 
 fn decode_data_uri_image(src: &str) -> Option<RgbaImage> {
+    const MAX_DATA_URI_B64_BYTES: usize = 24 * 1024 * 1024;
     let trimmed = src.trim();
     if trimmed.is_empty() {
         return None;
@@ -915,11 +935,14 @@ fn decode_data_uri_image(src: &str) -> Option<RgbaImage> {
         .split_once("base64,")
         .map(|(_, b64)| b64)
         .unwrap_or(trimmed);
+    if payload.len() > MAX_DATA_URI_B64_BYTES {
+        return None;
+    }
     let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(cleaned.as_bytes())
         .ok()?;
-    image::load_from_memory(&bytes).ok().map(|i| i.to_rgba8())
+    decode_capped_model_png(&bytes)
 }
 
 fn generate_neutral_fallback_texture() -> RgbaImage {
@@ -1245,15 +1268,22 @@ fn push_quad_uvs(
     } else {
         Vec3::Y
     };
+    let mut pts = [Vec3::ZERO; 4];
     for i in 0..4 {
         let p = transform.transform_point3(corners[i]);
+        if !p.is_finite() || !uvs[i].is_finite() {
+            return;
+        }
+        pts[i] = p;
+    }
+    for i in 0..4 {
         vertices.push(SkinVertex {
-            position: [p.x, p.y, p.z],
+            position: [pts[i].x, pts[i].y, pts[i].z],
             normal: [normal.x, normal.y, normal.z],
             uv: [uvs[i].x, uvs[i].y],
         });
     }
-    indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    indices.extend_from_slice(&[base, base + 3, base + 2, base, base + 2, base + 1]);
 }
 
 fn normalize_model_vertices_for_viewport(vertices: &mut [SkinVertex]) {
@@ -1268,28 +1298,44 @@ fn normalize_model_vertices_for_viewport(vertices: &mut [SkinVertex]) {
         v.normal[2] = -v.normal[2];
     }
 
-    let mut min_v = Vec3::splat(f32::INFINITY);
-    let mut max_v = Vec3::splat(f32::NEG_INFINITY);
+    let mut min_v = [f64::INFINITY; 3];
+    let mut max_v = [f64::NEG_INFINITY; 3];
     for v in vertices.iter() {
-        let p = Vec3::from_array(v.position);
-        min_v = min_v.min(p);
-        max_v = max_v.max(p);
+        if !v.position[0].is_finite() || !v.position[1].is_finite() || !v.position[2].is_finite() {
+            continue;
+        }
+        for k in 0..3 {
+            let p = f64::from(v.position[k]);
+            min_v[k] = min_v[k].min(p);
+            max_v[k] = max_v[k].max(p);
+        }
+    }
+    if !min_v[0].is_finite() || !max_v[0].is_finite() {
+        return;
     }
 
-    let center_x = (min_v.x + max_v.x) * 0.5;
-    let center_z = (min_v.z + max_v.z) * 0.5;
-    let height = (max_v.y - min_v.y).max(0.01);
-    let max_horiz = (max_v.x - min_v.x).max(max_v.z - min_v.z).max(0.01);
+    let center_x = (min_v[0] + max_v[0]) * 0.5;
+    let center_z = (min_v[2] + max_v[2]) * 0.5;
+    let height = (max_v[1] - min_v[1]).max(0.01);
+    let max_horiz = (max_v[0] - min_v[0]).max(max_v[2] - min_v[2]).max(0.01);
     let scale = if !(12.0..=38.0).contains(&height) || max_horiz > 44.0 {
         (30.0 / height).min(36.0 / max_horiz)
     } else {
         1.0
     };
+    if !scale.is_finite() || scale <= 0.0 {
+        return;
+    }
 
     for v in vertices.iter_mut() {
-        v.position[0] = (v.position[0] - center_x) * scale;
-        v.position[1] = (v.position[1] - min_v.y) * scale;
-        v.position[2] = (v.position[2] - center_z) * scale;
+        let x = (f64::from(v.position[0]) - center_x) * scale;
+        let y = (f64::from(v.position[1]) - min_v[1]) * scale;
+        let z = (f64::from(v.position[2]) - center_z) * scale;
+        if x.is_finite() && y.is_finite() && z.is_finite() {
+            v.position = [x as f32, y as f32, z as f32];
+        } else {
+            v.position = [0.0, 0.0, 0.0];
+        }
     }
 }
 

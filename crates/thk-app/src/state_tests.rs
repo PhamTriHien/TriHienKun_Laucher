@@ -1225,7 +1225,8 @@ fn server_permanent_room_code_persists_rotates_and_remembers_join_code() {
     assert!(!auto_2);
     assert_eq!(app2.lan_modal.virtual_join_code_input, code_1);
 
-    app2.regenerate_selected_server_room_code();
+    let srv_id = app2.servers.selected_server_id.clone().unwrap();
+    app2.regenerate_server_room_code(&srv_id);
     let (code_rotated, auto_after) = app2
         .selected_server_permanent_room_code()
         .expect("rotated permanent room code");

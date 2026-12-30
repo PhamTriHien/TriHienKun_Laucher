@@ -93,7 +93,8 @@ pub fn parse_cpu_list_count(raw: &str) -> Option<u32> {
             if end < start {
                 return None;
             }
-            total = total.checked_add(end - start + 1)?;
+            let span = (end - start).checked_add(1)?;
+            total = total.checked_add(span)?;
         } else {
             let _: u32 = token.parse().ok()?;
             total = total.checked_add(1)?;

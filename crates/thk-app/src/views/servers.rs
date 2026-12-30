@@ -2314,10 +2314,7 @@ fn render_tab_properties(
                             )
                             .clicked()
                             {
-                                if let Some(f) = crate::dialogs::pick_file_sync() {
-                                    app.servers.edit_draft.java_path_str =
-                                        f.to_string_lossy().to_string();
-                                }
+                                app.pick_file_for(crate::state::PickerTarget::ServerEditJava);
                             }
                             if !app.servers.edit_draft.java_path_str.is_empty()
                                 && secondary_icon_button(
@@ -2498,10 +2495,9 @@ fn render_tab_properties(
                                             )
                                             .clicked()
                                             {
-                                                if let Some(f) = crate::dialogs::pick_file_sync() {
-                                                    app.servers.edit_draft.java_path_str =
-                                                        f.to_string_lossy().to_string();
-                                                }
+                                                app.pick_file_for(
+                                                    crate::state::PickerTarget::ServerEditJava,
+                                                );
                                             }
                                             if !app.servers.edit_draft.java_path_str.is_empty()
                                                 && secondary_icon_button(
@@ -3285,6 +3281,7 @@ fn render_player_rules_card(app: &mut LauncherAppState, ui: &mut egui::Ui) {
 struct DisplayPlayerRow {
     name: String,
     uuid: String,
+    has_known_name: bool,
     is_online: bool,
     op_level: Option<u8>,
     is_whitelisted: bool,
@@ -3356,6 +3353,7 @@ fn render_known_players_card(app: &mut LauncherAppState, ui: &mut egui::Ui, srv:
         rows.push(DisplayPlayerRow {
             name: on_name.clone(),
             uuid: known.map(|k| k.uuid.clone()).unwrap_or_default(),
+            has_known_name: true,
             is_online: true,
             op_level,
             is_whitelisted,
@@ -3387,6 +3385,7 @@ fn render_known_players_card(app: &mut LauncherAppState, ui: &mut egui::Ui, srv:
         rows.push(DisplayPlayerRow {
             name: k.name.clone(),
             uuid: k.uuid.clone(),
+            has_known_name: k.has_known_name,
             is_online: false,
             op_level,
             is_whitelisted,
@@ -3536,7 +3535,7 @@ fn render_known_players_card(app: &mut LauncherAppState, ui: &mut egui::Ui, srv:
                             }
                         });
 
-                        let is_named_player = !row.name.starts_with("UUID ");
+                        let is_named_player = row.has_known_name;
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             if server_online && row.is_online && is_named_player {
@@ -4368,7 +4367,9 @@ fn render_tab_network(
                     }
                     VirtualPortHostStatus::Starting { local_port } => {
                         ui.horizontal_wrapped(|ui| {
-                            ui.spinner();
+                            if ui.ctx().input(|i| i.focused) {
+                                ui.spinner();
+                            }
                             ui.label(if app.settings.language == Language::Vi {
                                 format!("Đang mở Phòng Online cho cổng {local_port}...")
                             } else {
@@ -4471,7 +4472,9 @@ fn render_tab_network(
 
         ui.add_space(10.0);
 
-        let ftp_busy = app.servers.ftp_testing || app.servers.ftp_deploying;
+        let ftp_testing_this = app.servers.ftp_testing.as_deref() == Some(srv.id.as_str());
+        let ftp_deploying_this = app.servers.ftp_deploying.as_deref() == Some(srv.id.as_str());
+        let ftp_busy = app.servers.ftp_testing.is_some() || app.servers.ftp_deploying.is_some();
         let ftp_task_prog = app
             .active_tasks
             .get(&format!("ftp-deploy:{}", srv.id))
@@ -4485,7 +4488,7 @@ fn render_tab_network(
         gaming_card_3d(
             ui,
             "srv_ftp_hosting_deploy_card",
-            app.servers.ftp_deploying,
+            ftp_deploying_this,
             ACCENT_VIOLET,
             Margin::same(14),
             |ui| {
@@ -4582,10 +4585,12 @@ fn render_tab_network(
                             );
                         }
                     });
-                } else if app.servers.ftp_testing {
+                } else if ftp_testing_this {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.spinner();
+                        if ui.ctx().input(|i| i.focused) {
+                            ui.spinner();
+                        }
                         ui.label(app.i18n.tr(
                             "Đang kiểm tra đăng nhập FTP/FTPS...",
                             "Verifying FTP/FTPS connection...",
@@ -4603,7 +4608,7 @@ fn render_tab_network(
                 }
 
                 ui.add_space(8.0);
-                if app.servers.ftp_deploying {
+                if ftp_deploying_this {
                     ui.horizontal_wrapped(|ui| {
                         if danger_icon_button(
                             ui,
@@ -4616,7 +4621,7 @@ fn render_tab_network(
                         }
                     });
                 } else {
-                    ui.add_enabled_ui(!app.servers.ftp_testing, |ui| {
+                    ui.add_enabled_ui(!ftp_busy, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             if primary_icon_button(
                                 ui,

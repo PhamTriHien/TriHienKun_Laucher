@@ -296,6 +296,9 @@ pub fn render_home_view(
                     {
                         app.click_sfx();
                         app.show_new_profile_modal = true;
+                        let gv = app.home.new_draft.game_version.clone();
+                        let loader = app.home.new_draft.loader;
+                        app.ensure_loader_versions(&gv, loader);
                     }
                 });
                 return;
@@ -886,6 +889,8 @@ fn render_tab_general_with_scroll(
                         .map(thk_core::safe_max_client_ram_mb)
                         .unwrap_or(32768)
                         .clamp(2048, 32768);
+                    app.home.edit_draft.ram_mb =
+                        app.home.edit_draft.ram_mb.clamp(1024, max_client_ram);
                     let ram_label = ui.label(RichText::new(app.i18n.t("profile.ram")).strong());
                     ui.add(
                         egui::Slider::new(&mut app.home.edit_draft.ram_mb, 1024..=32768)
@@ -893,9 +898,8 @@ fn render_tab_general_with_scroll(
                             .suffix(" MB"),
                     )
                     .labelled_by(ram_label.id);
-                    if app.home.edit_draft.ram_mb > max_client_ram {
-                        app.home.edit_draft.ram_mb = max_client_ram;
-                    }
+                    app.home.edit_draft.ram_mb =
+                        app.home.edit_draft.ram_mb.clamp(1024, max_client_ram);
 
                     let prefer_optimal =
                         app.settings.java_runtime_mode == JavaRuntimeMode::OptimalGraalVm;
@@ -920,9 +924,7 @@ fn render_tab_general_with_scroll(
                         )
                         .clicked()
                         {
-                            if let Some(f) = crate::dialogs::pick_file_sync() {
-                                app.home.edit_draft.java_path_str = f.to_string_lossy().to_string();
-                            }
+                            app.pick_file_for(crate::state::PickerTarget::HomeProfileJava);
                         }
                         if secondary_icon_button(
                             ui,
@@ -1211,8 +1213,15 @@ fn render_tab_content(
             }
         }
 
-        if app.home.checking_updates {
-            ui.spinner();
+        if app
+            .home
+            .checking_updates_target
+            .as_ref()
+            .is_some_and(|(pid, _)| pid == &profile.id)
+        {
+            if ui.ctx().input(|i| i.focused) {
+                ui.spinner();
+            }
             ui.label(
                 RichText::new(app.i18n.tr("Đang kiểm tra...", "Checking..."))
                     .size(12.0)
@@ -2620,7 +2629,10 @@ fn render_tab_logs(
                     super::LogLineSeverity::Command => readable_accent_ink(ACCENT_EMERALD, dark),
                     super::LogLineSeverity::Normal => ui.visuals().text_color(),
                 };
-                ui.label(RichText::new(line).monospace().size(11.5).color(col));
+                ui.add(
+                    egui::Label::new(RichText::new(line).monospace().size(11.5).color(col))
+                        .truncate(),
+                );
             }
         });
     });
