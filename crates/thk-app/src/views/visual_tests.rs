@@ -5811,6 +5811,7 @@ fn mandatory_update_panel_renders_launcher_and_modpack_states_without_dismiss() 
             installed_loader: Some("fabric".into()),
             installed_loader_version: Some("0.20.1".into()),
             installed_archives: BTreeMap::new(),
+            installed_archive_files: BTreeMap::new(),
             managed_files: BTreeMap::new(),
             last_synced_at: 100,
             auto_sync_before_launch: true,

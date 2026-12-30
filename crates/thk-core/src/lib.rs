@@ -11,9 +11,17 @@ pub mod models;
 pub mod paths;
 
 pub use db::Database;
-pub use downloader::{ConditionalJsonResponse, DownloadManager, DownloadTask};
+pub use downloader::{
+    is_transient_fs_lock_error, remove_file_with_retry, remove_file_with_retry_sync,
+    rename_with_retry, rename_with_retry_sync, ConditionalJsonResponse, DownloadManager,
+    DownloadTask,
+};
 pub use error::{ThkError, ThkResult};
 pub use i18n::I18n;
+pub use models::{
+    clamp_client_ram_mb, clamp_server_ram_mb, detect_host_total_ram_mb, safe_max_client_ram_mb,
+    safe_max_server_ram_mb,
+};
 pub use paths::{
     android_bridge_dir, android_bridge_open_url, android_bridge_request_clipboard,
     android_bridge_send_cmd, android_bridge_set_clipboard, android_bridge_set_game_surface_front,

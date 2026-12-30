@@ -101,7 +101,7 @@ pub struct DownloadManager {
     max_concurrency: Arc<AtomicUsize>,
 }
 
-const RETRY_BACKOFFS_MS: [u64; 3] = [150, 350, 750];
+const RETRY_BACKOFFS_MS: [u64; 4] = [250, 750, 1750, 3500];
 const METADATA_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -109,11 +109,117 @@ fn is_transient_status(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
 }
 
-fn is_transient_reqwest_error(err: &reqwest::Error) -> bool {
+fn is_loopback_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let after_scheme = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .unwrap_or(&lower);
+    after_scheme.starts_with("127.0.0.1:")
+        || after_scheme.starts_with("127.0.0.1/")
+        || after_scheme.starts_with("localhost:")
+        || after_scheme.starts_with("localhost/")
+        || after_scheme.starts_with("[::1]:")
+        || after_scheme.starts_with("[::1]/")
+}
+
+fn is_transient_reqwest_error_for_url(err: &reqwest::Error, url: &str) -> bool {
     if let Some(status) = err.status() {
         return is_transient_status(status);
     }
-    err.is_timeout() || err.is_body()
+    if err.is_timeout() || err.is_body() || err.is_decode() {
+        return true;
+    }
+    (err.is_connect() || err.is_request()) && !is_loopback_url(url)
+}
+
+fn non_success_response_error(resp: reqwest::Response, url: &str) -> ThkError {
+    let status = resp.status();
+    match resp.error_for_status() {
+        Err(err) => ThkError::Network(err),
+        Ok(_) => ThkError::InvalidInput(format!("Unexpected HTTP status {status} for {url}")),
+    }
+}
+
+pub fn is_transient_fs_lock_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+    ) || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+pub async fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    const MAX_ATTEMPTS: usize = 12;
+    const RETRY_DELAY: Duration = Duration::from_millis(150);
+    let mut attempt = 0;
+    loop {
+        match fs::rename(src, dst).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                attempt += 1;
+                if attempt >= MAX_ATTEMPTS || !is_transient_fs_lock_error(&err) {
+                    return Err(err);
+                }
+                tokio::time::sleep(RETRY_DELAY).await;
+            }
+        }
+    }
+}
+
+pub async fn remove_file_with_retry(path: &Path) -> std::io::Result<()> {
+    const MAX_ATTEMPTS: usize = 12;
+    const RETRY_DELAY: Duration = Duration::from_millis(150);
+    let mut attempt = 0;
+    loop {
+        match fs::remove_file(path).await {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                attempt += 1;
+                if attempt >= MAX_ATTEMPTS || !is_transient_fs_lock_error(&err) {
+                    return Err(err);
+                }
+                tokio::time::sleep(RETRY_DELAY).await;
+            }
+        }
+    }
+}
+
+pub fn rename_with_retry_sync(src: &Path, dst: &Path) -> std::io::Result<()> {
+    const MAX_ATTEMPTS: usize = 12;
+    const RETRY_DELAY: Duration = Duration::from_millis(150);
+    let mut attempt = 0;
+    loop {
+        match std::fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                attempt += 1;
+                if attempt >= MAX_ATTEMPTS || !is_transient_fs_lock_error(&err) {
+                    return Err(err);
+                }
+                std::thread::sleep(RETRY_DELAY);
+            }
+        }
+    }
+}
+
+pub fn remove_file_with_retry_sync(path: &Path) -> std::io::Result<()> {
+    const MAX_ATTEMPTS: usize = 12;
+    const RETRY_DELAY: Duration = Duration::from_millis(150);
+    let mut attempt = 0;
+    loop {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                attempt += 1;
+                if attempt >= MAX_ATTEMPTS || !is_transient_fs_lock_error(&err) {
+                    return Err(err);
+                }
+                std::thread::sleep(RETRY_DELAY);
+            }
+        }
+    }
 }
 
 fn is_github_rate_limited(
@@ -142,7 +248,7 @@ fn parse_content_range_total(header_val: &str, expected_start: u64) -> Option<u6
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let val = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
     let secs: u64 = val.trim().parse().ok()?;
-    Some(Duration::from_secs(secs.clamp(1, 5)))
+    Some(Duration::from_secs(secs.clamp(1, 30)))
 }
 
 pub fn ensure_rustls_crypto_provider() {
@@ -212,7 +318,7 @@ impl DownloadManager {
         url: &str,
         headers: &[(&str, &str)],
     ) -> ThkResult<reqwest::Response> {
-        let mut last_status_err: Option<reqwest::Error> = None;
+        let mut last_status_err: Option<ThkError> = None;
         for backoff_ms in RETRY_BACKOFFS_MS
             .iter()
             .copied()
@@ -230,23 +336,25 @@ impl DownloadManager {
                         return Ok(resp);
                     }
                     let retry_after = parse_retry_after(resp.headers());
-                    let err = resp.error_for_status().unwrap_err();
+                    let err = non_success_response_error(resp, url);
                     if let Some(ms) = backoff_ms.filter(|_| is_transient_status(status)) {
                         last_status_err = Some(err);
                         let delay = retry_after.unwrap_or_else(|| Duration::from_millis(ms));
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    return Err(err.into());
+                    return Err(err);
                 }
                 Err(err) => {
-                    if let Some(ms) = backoff_ms.filter(|_| is_transient_reqwest_error(&err)) {
+                    if let Some(ms) =
+                        backoff_ms.filter(|_| is_transient_reqwest_error_for_url(&err, url))
+                    {
                         tokio::time::sleep(Duration::from_millis(ms)).await;
                         continue;
                     }
                     if err.status().is_none() {
                         if let Some(prev) = last_status_err {
-                            return Err(prev.into());
+                            return Err(prev);
                         }
                     }
                     return Err(err.into());
@@ -283,7 +391,7 @@ impl DownloadManager {
         headers: &[(&str, &str)],
         if_none_match: Option<&str>,
     ) -> ThkResult<ConditionalJsonResponse<T>> {
-        let mut last_status_err: Option<reqwest::Error> = None;
+        let mut last_status_err: Option<ThkError> = None;
         for backoff_ms in RETRY_BACKOFFS_MS
             .iter()
             .copied()
@@ -319,23 +427,25 @@ impl DownloadManager {
                         return Ok(ConditionalJsonResponse::Modified { data, etag });
                     }
                     let retry_after = parse_retry_after(resp.headers());
-                    let err = resp.error_for_status().unwrap_err();
+                    let err = non_success_response_error(resp, url);
                     if let Some(ms) = backoff_ms.filter(|_| is_transient_status(status)) {
                         last_status_err = Some(err);
                         let delay = retry_after.unwrap_or_else(|| Duration::from_millis(ms));
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    return Err(err.into());
+                    return Err(err);
                 }
                 Err(err) => {
-                    if let Some(ms) = backoff_ms.filter(|_| is_transient_reqwest_error(&err)) {
+                    if let Some(ms) =
+                        backoff_ms.filter(|_| is_transient_reqwest_error_for_url(&err, url))
+                    {
                         tokio::time::sleep(Duration::from_millis(ms)).await;
                         continue;
                     }
                     if err.status().is_none() {
                         if let Some(prev) = last_status_err {
-                            return Err(prev.into());
+                            return Err(prev);
                         }
                     }
                     return Err(err.into());
@@ -362,41 +472,28 @@ impl DownloadManager {
                 return true;
             }
         }
-        if let Some(ref sha1_hex) = task.expected_sha1 {
+        if task.expected_sha1.is_some()
+            || task.expected_sha256.is_some()
+            || task.expected_sha512.is_some()
+        {
             let dest_clone = task.dest.clone();
-            let expected_clone = sha1_hex.clone();
-            if let Ok(Ok(())) = tokio::task::spawn_blocking(move || {
-                crate::hash::verify_file_sha1(&dest_clone, &expected_clone)
+            let sha1_opt = task.expected_sha1.clone();
+            let sha256_opt = task.expected_sha256.clone();
+            let sha512_opt = task.expected_sha512.clone();
+            let verified = tokio::task::spawn_blocking(move || -> ThkResult<()> {
+                if let Some(ref sha1_hex) = sha1_opt {
+                    crate::hash::verify_file_sha1(&dest_clone, sha1_hex)?;
+                }
+                if let Some(ref sha256_hex) = sha256_opt {
+                    crate::hash::verify_file_sha256(&dest_clone, sha256_hex)?;
+                }
+                if let Some(ref sha512_hex) = sha512_opt {
+                    crate::hash::verify_file_sha512(&dest_clone, sha512_hex)?;
+                }
+                Ok(())
             })
-            .await
-            {
-                return false;
-            }
-            return true;
-        }
-        if let Some(ref sha256_hex) = task.expected_sha256 {
-            let dest_clone = task.dest.clone();
-            let expected_clone = sha256_hex.clone();
-            if let Ok(Ok(())) = tokio::task::spawn_blocking(move || {
-                crate::hash::verify_file_sha256(&dest_clone, &expected_clone)
-            })
-            .await
-            {
-                return false;
-            }
-            return true;
-        }
-        if let Some(ref sha512_hex) = task.expected_sha512 {
-            let dest_clone = task.dest.clone();
-            let expected_clone = sha512_hex.clone();
-            if let Ok(Ok(())) = tokio::task::spawn_blocking(move || {
-                crate::hash::verify_file_sha512(&dest_clone, &expected_clone)
-            })
-            .await
-            {
-                return false;
-            }
-            return true;
+            .await;
+            return !matches!(verified, Ok(Ok(())));
         }
         false
     }
@@ -475,7 +572,7 @@ impl DownloadManager {
                 }
                 Err((err, retry_hint)) => {
                     let retryable = retry_hint.is_some()
-                        || matches!(&err, ThkError::Network(net_err) if is_transient_reqwest_error(net_err));
+                        || matches!(&err, ThkError::Network(net_err) if is_transient_reqwest_error_for_url(net_err, url));
                     if let ThkError::Network(ref net_err) = err {
                         if net_err.status().is_some() {
                             last_status_err = Some(ThkError::InvalidInput(net_err.to_string()));
@@ -562,9 +659,11 @@ impl DownloadManager {
         }
         if !status.is_success() {
             let retry_after = parse_retry_after(raw_resp.headers());
-            let err = raw_resp.error_for_status().unwrap_err();
-            return Err((ThkError::from(err), retry_after));
+            let err = non_success_response_error(raw_resp, url);
+            return Err((err, retry_after));
         }
+
+        let declared_content_len = raw_resp.content_length();
 
         let resumed_total = if attempt_resume && status == reqwest::StatusCode::PARTIAL_CONTENT {
             raw_resp
@@ -679,6 +778,21 @@ impl DownloadManager {
 
         if let Some(expected) = task.expected_size {
             if downloaded != expected {
+                let server_total_matches_expected = if resumed {
+                    resumed_total == Some(expected)
+                        || declared_content_len.is_none_or(|rem| existing_len + rem == expected)
+                } else {
+                    declared_content_len.is_none_or(|cl| cl == expected)
+                };
+                if downloaded > 0 && downloaded < expected && server_total_matches_expected {
+                    return Err((
+                        ThkError::InvalidInput(format!(
+                            "Truncated stream for '{}': received {downloaded} of {expected} bytes",
+                            task.label
+                        )),
+                        Some(Duration::from_millis(500)),
+                    ));
+                }
                 let _ = fs::remove_file(tmp_path).await;
                 return Err((
                     ThkError::InvalidInput(format!(
@@ -786,7 +900,7 @@ impl DownloadManager {
             let _ = fs::remove_file(tmp_path).await;
             return Err((ThkError::Cancelled, None));
         }
-        if let Err(err) = fs::rename(tmp_path, &task.dest).await {
+        if let Err(err) = rename_with_retry(tmp_path, &task.dest).await {
             let _ = fs::remove_file(tmp_path).await;
             return Err((err.into(), None));
         }
@@ -1272,6 +1386,46 @@ mod tests {
             .unwrap();
         assert!(matches!(second, ConditionalJsonResponse::NotModified));
 
+        server.await.unwrap();
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn needs_download_verifies_sha256_even_when_sha1_matches_and_3xx_never_panics() {
+        let root = std::env::temp_dir().join(format!("thk-dualhash-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).await.unwrap();
+        let dest = root.join("dual.bin");
+        let payload = b"dual-hash-payload";
+        fs::write(&dest, payload).await.unwrap();
+
+        let valid_sha1 = hex::encode(Sha1::digest(payload));
+        let valid_sha256 = hex::encode(Sha256::digest(payload));
+
+        let mut task = DownloadTask::new("http://127.0.0.1:9/unused", dest.clone());
+        task.expected_sha1 = Some(valid_sha1.clone());
+        task.expected_sha256 = Some(valid_sha256);
+        assert!(!DownloadManager::needs_download(&task).await);
+
+        task.expected_sha256 =
+            Some("0000000000000000000000000000000000000000000000000000000000000000".into());
+        assert!(DownloadManager::needs_download(&task).await);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/unhandled-3xx", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = socket.read(&mut req).await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 300 Multiple Choices\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let mgr = DownloadManager::new().unwrap();
+        let err = mgr.get_bytes(&url).await.unwrap_err();
+        assert!(err.to_string().contains("300"));
         server.await.unwrap();
         fs::remove_dir_all(root).await.unwrap();
     }

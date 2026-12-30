@@ -205,3 +205,89 @@ fn tarxz_roundtrip_and_traversal_and_precancel() {
 
     fs::remove_dir_all(&root).unwrap();
 }
+
+fn write_raw_tar_hardlink_entry(tar_bytes: &mut Vec<u8>, raw_path: &[u8], link_target: &[u8]) {
+    let mut header = [0_u8; 512];
+    let copy_len = raw_path.len().min(100);
+    header[..copy_len].copy_from_slice(&raw_path[..copy_len]);
+    header[100..108].copy_from_slice(b"0000755\0");
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    header[124..136].copy_from_slice(b"00000000000\0");
+    header[136..148].copy_from_slice(b"00000000000\0");
+    header[148..156].fill(b' ');
+    header[156] = b'1';
+    let link_len = link_target.len().min(100);
+    header[157..157 + link_len].copy_from_slice(&link_target[..link_len]);
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let checksum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+    let chk_str = format!("{checksum:06o}\0 ");
+    header[148..156].copy_from_slice(chk_str.as_bytes());
+    tar_bytes.extend_from_slice(&header);
+}
+
+#[test]
+fn tar_hardlinks_extract_cleanly_and_block_traversal() {
+    let root = std::env::temp_dir().join(format!("thk-tarhl-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&root).unwrap();
+
+    let valid_xz = root.join("hardlink.tar.xz");
+    {
+        let mut tar_bytes = Vec::new();
+        write_raw_tar_entry(&mut tar_bytes, b"bin/java", b"openjdk-hardlink-bin", 0o755);
+        write_raw_tar_hardlink_entry(&mut tar_bytes, b"jre/bin/java", b"bin/java");
+        tar_bytes.resize(tar_bytes.len() + 1024, 0);
+        let out = File::create(&valid_xz).unwrap();
+        let mut xz = lzma_rust2::XzWriter::new(out, lzma_rust2::XzOptions::default()).unwrap();
+        xz.write_all(&tar_bytes).unwrap();
+        xz.finish().unwrap();
+    }
+
+    let dest = root.join("out");
+    let extracted = extract_tarxz_safe(&valid_xz, &dest).unwrap();
+    assert_eq!(extracted.len(), 2);
+    assert_eq!(
+        fs::read(dest.join("jre").join("bin").join("java")).unwrap(),
+        b"openjdk-hardlink-bin"
+    );
+
+    let bad_xz = root.join("bad-hardlink.tar.xz");
+    {
+        let mut tar_bytes = Vec::new();
+        write_raw_tar_entry(&mut tar_bytes, b"bin/java", b"ok", 0o755);
+        write_raw_tar_hardlink_entry(&mut tar_bytes, b"jre/bin/java", b"../../outside.bin");
+        tar_bytes.resize(tar_bytes.len() + 1024, 0);
+        let out = File::create(&bad_xz).unwrap();
+        let mut xz = lzma_rust2::XzWriter::new(out, lzma_rust2::XzOptions::default()).unwrap();
+        xz.write_all(&tar_bytes).unwrap();
+        xz.finish().unwrap();
+    }
+    assert!(matches!(
+        extract_tarxz_safe(&bad_xz, &root.join("bad_out")),
+        Err(ThkError::PathTraversal(_))
+    ));
+
+    let zip_arch = TestArchive::new(&[
+        ("config/a.toml", b"updated"),
+        ("options.txt", b"pack-default"),
+    ]);
+    let zip_dest = root.join("zip_filtered");
+    fs::create_dir_all(&zip_dest).unwrap();
+    fs::write(zip_dest.join("options.txt"), b"user-custom").unwrap();
+    let files = extract_zip_cancellable_filtered(&zip_arch.path, &zip_dest, None, |rel| {
+        rel != "options.txt"
+    })
+    .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        fs::read(zip_dest.join("options.txt")).unwrap(),
+        b"user-custom"
+    );
+    assert_eq!(
+        fs::read(zip_dest.join("config").join("a.toml")).unwrap(),
+        b"updated"
+    );
+
+    fs::remove_dir_all(&root).unwrap();
+}

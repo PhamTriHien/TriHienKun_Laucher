@@ -219,6 +219,7 @@ impl FtpTunnelProxy {
                     res = listener.accept() => res,
                 };
                 let Ok((tcp_ctrl, _)) = accepted else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 };
                 let ep = endpoint.clone();

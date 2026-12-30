@@ -26,6 +26,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify Tag & Manifest Version Parity
+        shell: bash
+        run: |
+          CARGO_VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          ANDROID_VER=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' android/AndroidManifest.xml | head -n 1)
+          echo "Cargo.toml version: $CARGO_VER, AndroidManifest.xml versionName: $ANDROID_VER"
+          if [ -z "$CARGO_VER" ] || [ "$CARGO_VER" != "$ANDROID_VER" ]; then
+            echo "::error::Version mismatch between Cargo.toml ($CARGO_VER) and android/AndroidManifest.xml ($ANDROID_VER)"
+            exit 1
+          fi
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF#refs/tags/v}"
+            if [ "$CARGO_VER" != "$TAG_VER" ]; then
+              echo "::error::Git tag version ($TAG_VER) does not match Cargo.toml ($CARGO_VER)"
+              exit 1
+            fi
+          fi
+
       - name: Install Linux GUI & Audio System Dependencies
         if: runner.os == 'Linux'
         run: |
@@ -40,6 +58,7 @@ jobs:
             libxcb-shape0-dev \
             libxcb-xfixes0-dev \
             libxkbcommon-dev \
+            libwayland-dev \
             libssl-dev
 
       - uses: dtolnay/rust-toolchain@stable
@@ -74,7 +93,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             bin_name: trihienkun-laucher.exe
             asset_name: trihienkun-laucher-windows-x64.exe
-          - os: ubuntu-24.04
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             bin_name: trihienkun-laucher
             asset_name: trihienkun-laucher-linux-x64
@@ -101,6 +120,7 @@ jobs:
             libxcb-shape0-dev \
             libxcb-xfixes0-dev \
             libxkbcommon-dev \
+            libwayland-dev \
             libssl-dev
 
       - uses: dtolnay/rust-toolchain@stable
@@ -112,7 +132,72 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build Release Binary
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
         run: cargo build --release --target ${{ matrix.target }} -p thk-app
+
+      - name: Verify Windows Static CRT & LongPath Manifest
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = (Resolve-Path -LiteralPath "target/${{ matrix.target }}/release/${{ matrix.bin_name }}").Path
+          [byte[]]$bytes = [System.IO.File]::ReadAllBytes($exe)
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          if ([BitConverter]::ToUInt32($bytes, $peOffset) -ne 0x00004550) {
+              throw "Invalid PE signature in $exe"
+          }
+          $numSections = [BitConverter]::ToUInt16($bytes, $peOffset + 6)
+          $optHeaderSize = [BitConverter]::ToUInt16($bytes, $peOffset + 20)
+          $optOffset = $peOffset + 24
+          if ([BitConverter]::ToUInt16($bytes, $optOffset) -ne 0x020B) {
+              throw "Expected PE32+ (64-bit) image in $exe"
+          }
+          $importRva = [BitConverter]::ToInt32($bytes, $optOffset + 112 + 8)
+          $secBase = $optOffset + $optHeaderSize
+          $sections = for ($i = 0; $i -lt $numSections; $i++) {
+              $o = $secBase + ($i * 40)
+              [PSCustomObject]@{
+                  VSize  = [BitConverter]::ToUInt32($bytes, $o + 8)
+                  VA     = [BitConverter]::ToUInt32($bytes, $o + 12)
+                  RSize  = [BitConverter]::ToUInt32($bytes, $o + 16)
+                  RPtr   = [BitConverter]::ToUInt32($bytes, $o + 20)
+              }
+          }
+          function Convert-RvaToOffset([uint32]$rva) {
+              foreach ($s in $sections) {
+                  $span = [Math]::Max($s.VSize, $s.RSize)
+                  if ($rva -ge $s.VA -and $rva -lt ($s.VA + $span)) {
+                      return [int]($s.RPtr + ($rva - $s.VA))
+                  }
+              }
+              throw "Could not map RVA 0x$($rva.ToString('X')) to file offset"
+          }
+          $imports = [System.Collections.Generic.List[string]]::new()
+          if ($importRva -gt 0) {
+              $descOff = Convert-RvaToOffset ([uint32]$importRva)
+              while ($true) {
+                  $nameRva = [BitConverter]::ToUInt32($bytes, $descOff + 12)
+                  $ftRva = [BitConverter]::ToUInt32($bytes, $descOff + 16)
+                  if ($nameRva -eq 0 -and $ftRva -eq 0) { break }
+                  $nameOff = Convert-RvaToOffset $nameRva
+                  $end = $nameOff
+                  while ($end -lt $bytes.Length -and $bytes[$end] -ne 0) { $end++ }
+                  $dll = [System.Text.Encoding]::ASCII.GetString($bytes, $nameOff, $end - $nameOff)
+                  $imports.Add($dll)
+                  $descOff += 20
+              }
+          }
+          Write-Host "Imported DLLs: $($imports -join ', ')"
+          $forbidden = $imports | Where-Object { $_ -match '^(?i)(vcruntime|msvcp|ucrtbase|api-ms-win-crt-)' }
+          if ($forbidden) {
+              throw "Dynamic VC++/UCRT DLL imports detected (must be statically linked): $($forbidden -join ', ')"
+          }
+          $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+          if ($ascii -notmatch '<longPathAware\b[^>]*>true</longPathAware>') {
+              throw "Embedded Windows manifest is missing <longPathAware ...>true</longPathAware>"
+          }
+          Write-Host "Verified zero dynamic VC++ runtime imports and active longPathAware manifest."
 
       - name: Stage Release Asset & Compute SHA-256
         shell: bash
@@ -144,12 +229,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
           key: macos-universal
 
+      - name: Run macOS Workspace Clippy (-D warnings)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
       - name: Build Release Binaries (arm64 + x64)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
         run: |
           cargo build --release --target aarch64-apple-darwin -p thk-app
           cargo build --release --target x86_64-apple-darwin -p thk-app

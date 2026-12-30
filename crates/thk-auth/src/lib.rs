@@ -17,9 +17,10 @@ pub use mineskin::{format_skinsrestorer_command, upload_skin_to_mineskin, MineSk
 pub use offline::{compute_offline_uuid, create_offline_account};
 pub use token_store::{StoredAuthTokens, TokenStore};
 pub use yggdrasil::{
-    ensure_authlib_injector, normalize_cape_png_bytes_for_minecraft,
-    normalize_skin_png_bytes_for_minecraft, start_local_yggdrasil,
-    start_local_yggdrasil_with_paths, LocalYggdrasilHandle, AUTHLIB_INJECTOR_URL,
+    ensure_authlib_injector, ensure_authlib_injector_cancellable,
+    normalize_cape_png_bytes_for_minecraft, normalize_skin_png_bytes_for_minecraft,
+    start_local_yggdrasil, start_local_yggdrasil_with_paths, LocalYggdrasilHandle,
+    AUTHLIB_INJECTOR_URL,
 };
 
 #[cfg(test)]
@@ -342,5 +343,36 @@ mod tests {
         let img = image::load_from_memory(&bytes).unwrap().to_rgba8();
         assert_eq!(img.dimensions(), (64, 64));
         handle.stop();
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn token_store_handles_utf8_legacy_password_and_oversized_tokens() {
+        let acct_id = format!("test-token-{}", uuid::Uuid::new_v4());
+        let oversized_mc = "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.".to_string() + &"a".repeat(2600);
+        let refresh = "M.C507_BL2.-refresh-".to_string() + &"r".repeat(1600);
+        let tokens = StoredAuthTokens {
+            mc_access_token: oversized_mc.clone(),
+            ms_refresh_token: Some(refresh.clone()),
+        };
+
+        TokenStore::save_tokens(&acct_id, &tokens).unwrap();
+        let loaded = TokenStore::load_tokens(&acct_id).unwrap().unwrap();
+        assert_eq!(loaded.mc_access_token, oversized_mc);
+        assert_eq!(loaded.ms_refresh_token.as_deref(), Some(refresh.as_str()));
+
+        let legacy_acct = format!("test-legacy-{}", uuid::Uuid::new_v4());
+        if let Ok(entry) =
+            keyring::Entry::new(thk_core::APP_ID, &format!("account:{legacy_acct}:mc"))
+        {
+            if entry.set_password("legacy-utf16-jwt").is_ok() {
+                let migrated = TokenStore::load_tokens(&legacy_acct).unwrap().unwrap();
+                assert_eq!(migrated.mc_access_token, "legacy-utf16-jwt");
+            }
+        }
+
+        TokenStore::delete_tokens(&acct_id).unwrap();
+        TokenStore::delete_tokens(&legacy_acct).unwrap();
+        assert!(TokenStore::load_tokens(&acct_id).unwrap().is_none());
     }
 }

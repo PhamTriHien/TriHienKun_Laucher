@@ -35,10 +35,30 @@ pub fn scan_java_installations(runtimes_dir: &Path) -> Vec<JavaInstallation> {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
+    if let Some(path_os) = std::env::var_os("PATH") {
+        let bin_name = if cfg!(windows) { "java.exe" } else { "java" };
+        for dir in std::env::split_paths(&path_os) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                candidates.push((candidate, false));
+            }
+        }
+    }
+
     for sys_root in platform_java_search_roots() {
         if sys_root.is_dir() {
+            let bin_name = if cfg!(windows) { "java.exe" } else { "java" };
+            let direct = sys_root.join(bin_name);
+            if direct.is_file() {
+                candidates.push((direct, false));
+                continue;
+            }
             if let Ok(entries) = std::fs::read_dir(&sys_root) {
                 for entry in entries.flatten() {
+                    if entry.file_name().to_string_lossy().starts_with('.') {
+                        continue;
+                    }
                     if let Some(bin) = find_java_executable_in_dir(&entry.path(), 4) {
                         candidates.push((bin, false));
                     }
@@ -331,7 +351,19 @@ pub fn android_jvm_system_property_args(work_dir: &Path) -> Vec<String> {
     }
 }
 
+pub(crate) fn is_32bit_jvm_output(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("64-bit") || lower.contains("aarch64") || lower.contains("amd64-64") {
+        return false;
+    }
+    lower.contains("32-bit") || lower.contains("client vm")
+}
+
 pub fn probe_java_binary(java_bin: &Path, is_managed: bool) -> ThkResult<JavaInstallation> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
     if !java_bin.is_file() {
         return Err(ThkError::Java(format!(
             "Java executable does not exist: {}",
@@ -341,7 +373,10 @@ pub fn probe_java_binary(java_bin: &Path, is_managed: bool) -> ThkResult<JavaIns
 
     let mut cmd = Command::new(java_bin);
     configure_std_java_command_env(&mut cmd, java_bin, None);
-    cmd.arg("-version");
+    cmd.arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -349,22 +384,72 @@ pub fn probe_java_binary(java_bin: &Path, is_managed: bool) -> ThkResult<JavaIns
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let output = cmd.output().map_err(|e| {
+    let mut child = cmd.spawn().map_err(|e| {
         ThkError::Java(format!(
             "Failed running java -version ({}): {e}",
             java_bin.display()
         ))
     })?;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = out_pipe {
+            let _ = r.take(64 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = err_pipe {
+            let _ = r.take(64 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ThkError::Java(format!(
+                        "Timed out waiting for java -version ({})",
+                        java_bin.display()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ThkError::Java(format!(
+                    "Failed waiting for java -version ({}): {e}",
+                    java_bin.display()
+                )));
+            }
+        }
+    };
+
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
     let combined = format!(
         "{}\n{}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
+        String::from_utf8_lossy(&stderr_bytes),
+        String::from_utf8_lossy(&stdout_bytes)
     );
+    if cfg!(target_pointer_width = "64") && is_32bit_jvm_output(&combined) {
+        return Err(ThkError::Java(format!(
+            "32-bit Java runtime is unsupported on 64-bit host: {}",
+            java_bin.display()
+        )));
+    }
     let (major_version, full_version, vendor) =
         parse_java_version_output(&combined).ok_or_else(|| {
             ThkError::Java(format!(
-                "Unrecognized java -version output (status {}): {}",
-                output.status,
+                "Unrecognized java -version output (status {status}): {}",
                 combined.trim()
             ))
         })?;
@@ -442,21 +527,33 @@ fn platform_java_search_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     #[cfg(target_os = "windows")]
     {
-        for env_key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        let env_keys: &[&str] = if cfg!(target_pointer_width = "64") {
+            &["ProgramFiles", "LOCALAPPDATA"]
+        } else {
+            &["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+        };
+        for &env_key in env_keys {
             if let Ok(base) = std::env::var(env_key) {
                 let p = PathBuf::from(base);
                 for sub in [
                     "Java",
                     "Eclipse Adoptium",
+                    "Amazon Corretto",
                     "Zulu",
                     "BellSoft",
+                    "LibericaJDK",
+                    "Semeru",
                     "Microsoft",
                     "GraalVM",
                     "Programs\\Eclipse Adoptium",
+                    "Programs\\Amazon Corretto",
                 ] {
                     roots.push(p.join(sub));
                 }
             }
+        }
+        if let Ok(common) = std::env::var("CommonProgramFiles") {
+            roots.push(PathBuf::from(common).join("Oracle\\Java\\javapath"));
         }
     }
     #[cfg(target_os = "linux")]
@@ -469,6 +566,11 @@ fn platform_java_search_roots() -> Vec<PathBuf> {
         roots.push(PathBuf::from("/Library/Java/JavaVirtualMachines"));
         roots.push(PathBuf::from("/opt/homebrew/opt"));
         roots.push(PathBuf::from("/usr/local/opt"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home.join(".jdks"));
+        #[cfg(unix)]
+        roots.push(home.join(".sdkman/candidates/java"));
     }
     roots
 }

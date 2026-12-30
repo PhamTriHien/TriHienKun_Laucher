@@ -187,6 +187,7 @@ impl EmbeddedModFtpServer {
                     res = listener.accept() => res,
                 };
                 let Ok((stream, _peer)) = accepted else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 };
                 let Ok(permit) = sessions_sem.clone().try_acquire_owned() else {

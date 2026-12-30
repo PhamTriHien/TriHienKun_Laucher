@@ -1114,6 +1114,9 @@ pub fn render_detached_viewports(
     ctx: &egui::Context,
     render_state: Option<&egui_wgpu::RenderState>,
 ) {
+    if !app.settings.setup_completed || app.has_mandatory_update_panel() {
+        return;
+    }
     let dark_mode = app.settings.theme == thk_core::models::ThemeMode::Dark;
     let base_bg = if dark_mode {
         BG_VOID_DARK

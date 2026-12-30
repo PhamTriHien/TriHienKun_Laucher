@@ -33,7 +33,19 @@ try {
     if ((Test-Path -LiteralPath $config.staged) -or (Test-Path -LiteralPath $config.backup)) {
         throw 'Update staging or backup path already exists; refusing to overwrite recovery data.'
     }
-    [System.IO.File]::Copy($config.source, $config.staged, $false)
+    $copyAttempt = 0
+    while ($true) {
+        try {
+            [System.IO.File]::Copy($config.source, $config.staged, $false)
+            break
+        } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+            $copyAttempt++
+            if ($copyAttempt -ge 15) {
+                throw
+            }
+            Start-Sleep -Milliseconds 250
+        }
+    }
     $staged = $true
     $sha256 = [System.Security.Cryptography.SHA256]::Create()
     try {
@@ -58,10 +70,10 @@ try {
             break
         } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
             $replaceAttempt++
-            if ($replaceAttempt -ge 8) {
+            if ($replaceAttempt -ge 25) {
                 throw
             }
-            Start-Sleep -Milliseconds 200
+            Start-Sleep -Milliseconds 250
         }
     }
     $staged = $false
@@ -69,6 +81,11 @@ try {
     $workDir = [System.IO.Path]::GetDirectoryName($config.destination)
     $process = Start-Process -FilePath $config.destination -WorkingDirectory $workDir -PassThru
     $replaced = $false
+    try {
+        if (Test-Path -LiteralPath $config.backup) {
+            [System.IO.File]::SetAttributes($config.backup, [System.IO.FileAttributes]::Hidden)
+        }
+    } catch {}
     Write-UpdateLog "Update applied; started process $($process.Id). Backup: $($config.backup)"
     $process.Dispose()
     try {

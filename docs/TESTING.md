@@ -129,7 +129,7 @@ Archive và các tệp client được đối chiếu kích thước, SHA-1, SHA
 
 Paper JAR được ghi nhận có **51.437.498 byte**, SHA-256 `5ee4f542f628a14c644410b08c94ea42e772ef4d29fe92973636b6813d4eaffc`. Thông báo Start: `Invalid input: Accept the Minecraft EULA before starting this server.`. Folia 1.21.4 không có build `STABLE` trong phản hồi nguồn đã kiểm; không tự coi đây là lỗi launcher.
 
-Ảnh PKCE mở đã đọc/xác minh ở môi trường audit: `C:\Users\PhamTriHien\AppData\Local\Temp\opencode\thk-pkce-fixed-release-600-expanded.png`. Đây là bằng chứng cục bộ, không phải artifact được đóng gói trong repository. Không dùng ảnh collapsed cũ làm bằng chứng trạng thái mở.
+Ảnh PKCE mở đã đọc/xác minh ở môi trường audit: `%LOCALAPPDATA%\Temp\opencode\thk-pkce-fixed-release-600-expanded.png`. Đây là bằng chứng cục bộ, không phải artifact được đóng gói trong repository. Không dùng ảnh collapsed cũ làm bằng chứng trạng thái mở.
 
 Audit PKCE qua Windows UI Automation chạy trên bản Release trước đợt hoàn thiện cuối cùng; không gán kết quả kiểm UIA cụ thể đó cho bản mới nếu chưa chạy lại kịch bản UIA tương ứng. Bản Release **`v1.0.1`** ngày **09/11/2026** (`target/release/trihienkun-laucher.exe` & `Desktop\TriHienKun Laucher.exe`, `50.118.144 byte` / `47.80 MB`, `SHA-256 b36de5260605bce7b863bf2da853ea263bdd1cdedded7f053c0d528ac9260edf`) vượt qua toàn bộ **183 passed, 0 failed, 1 ignored** và đang chạy tương tác trên Windows `Session 1` (`PID 10544`).
 

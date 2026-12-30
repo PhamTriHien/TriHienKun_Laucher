@@ -15,112 +15,175 @@ pub struct TokenStore;
 
 #[cfg(not(target_os = "android"))]
 impl TokenStore {
-    fn legacy_entry_for(account_id: &str) -> ThkResult<Entry> {
-        Entry::new(APP_ID, &format!("account:{account_id}"))
+    fn legacy_key(account_id: &str) -> String {
+        format!("account:{account_id}")
+    }
+
+    fn mc_key(account_id: &str) -> String {
+        format!("account:{account_id}:mc")
+    }
+
+    fn ms_key(account_id: &str) -> String {
+        format!("account:{account_id}:ms")
+    }
+
+    fn entry_for_key(key: &str) -> ThkResult<Entry> {
+        Entry::new(APP_ID, key)
             .map_err(|e| ThkError::Auth(format!("Keyring initialization failed: {e}")))
     }
 
-    fn mc_entry_for(account_id: &str) -> ThkResult<Entry> {
-        Entry::new(APP_ID, &format!("account:{account_id}:mc"))
-            .map_err(|e| ThkError::Auth(format!("Keyring initialization failed: {e}")))
+    fn can_fallback_to_sandboxed_store(err: &keyring::Error) -> bool {
+        cfg!(target_os = "linux") || matches!(err, keyring::Error::TooLong(_, _))
     }
 
-    fn ms_entry_for(account_id: &str) -> ThkResult<Entry> {
-        Entry::new(APP_ID, &format!("account:{account_id}:ms"))
-            .map_err(|e| ThkError::Auth(format!("Keyring initialization failed: {e}")))
-    }
-
-    pub fn save_tokens(account_id: &str, tokens: &StoredAuthTokens) -> ThkResult<()> {
-        let mc_entry = Self::mc_entry_for(account_id)?;
-        mc_entry
-            .set_password(&tokens.mc_access_token)
-            .map_err(|e| {
-                ThkError::Auth(format!(
-                    "Failed saving Minecraft access token to OS Keyring: {e}"
-                ))
-            })?;
-
-        let ms_entry = Self::ms_entry_for(account_id)?;
-        match &tokens.ms_refresh_token {
-            Some(refresh) if !refresh.is_empty() => {
-                ms_entry.set_password(refresh).map_err(|e| {
-                    ThkError::Auth(format!(
-                        "Failed saving Microsoft refresh token to OS Keyring: {e}"
-                    ))
-                })?;
+    fn save_single_secret(key: &str, value: &str, label: &str) -> ThkResult<()> {
+        match Self::entry_for_key(key) {
+            Ok(entry) => match entry.set_secret(value.as_bytes()) {
+                Ok(()) => {
+                    let _ = thk_core::delete_sandboxed_secret(key);
+                    Ok(())
+                }
+                Err(err) if Self::can_fallback_to_sandboxed_store(&err) => {
+                    tracing::warn!(
+                        %err,
+                        key,
+                        "OS Keyring unavailable or credential oversized; storing token in user-private credential file"
+                    );
+                    let _ = entry.delete_credential();
+                    thk_core::store_sandboxed_secret(key, value)
+                }
+                Err(err) => Err(ThkError::Auth(format!(
+                    "Failed saving {label} to OS Keyring: {err}"
+                ))),
+            },
+            Err(err) if cfg!(target_os = "linux") => {
+                tracing::warn!(
+                    %err,
+                    key,
+                    "Linux Secret Service unavailable; storing token in 0600 credential file"
+                );
+                thk_core::store_sandboxed_secret(key, value)
             }
-            _ => match ms_entry.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => {}
-                Err(e) => {
+            Err(err) => Err(err),
+        }
+    }
+
+    fn load_single_secret(key: &str, label: &str) -> ThkResult<Option<String>> {
+        match Self::entry_for_key(key) {
+            Ok(entry) => match entry.get_secret() {
+                Ok(bytes) if !bytes.is_empty() && !bytes.contains(&0) => {
+                    match String::from_utf8(bytes) {
+                        Ok(secret) => return Ok(Some(secret)),
+                        Err(_) => {
+                            if let Ok(legacy_pw) = entry.get_password() {
+                                return Ok(Some(legacy_pw));
+                            }
+                        }
+                    }
+                }
+                Ok(_) => match entry.get_password() {
+                    Ok(legacy_pw) if !legacy_pw.is_empty() => return Ok(Some(legacy_pw)),
+                    Ok(_) | Err(keyring::Error::NoEntry) => {}
+                    Err(err) => {
+                        if let Ok(Some(fb)) = thk_core::load_sandboxed_secret(key) {
+                            return Ok(Some(fb));
+                        }
+                        return Err(ThkError::Auth(format!(
+                            "Failed reading {label} from OS Keyring: {err}"
+                        )));
+                    }
+                },
+                Err(keyring::Error::NoEntry) => {}
+                Err(err) => {
+                    if let Ok(legacy_pw) = entry.get_password() {
+                        if !legacy_pw.is_empty() {
+                            return Ok(Some(legacy_pw));
+                        }
+                    }
+                    if cfg!(target_os = "linux") {
+                        return thk_core::load_sandboxed_secret(key);
+                    }
+                    if let Ok(Some(fb)) = thk_core::load_sandboxed_secret(key) {
+                        return Ok(Some(fb));
+                    }
                     return Err(ThkError::Auth(format!(
-                        "Failed clearing stale refresh token from OS Keyring: {e}"
+                        "Failed reading {label} from OS Keyring: {err}"
                     )));
                 }
             },
+            Err(err) => {
+                if cfg!(target_os = "linux") {
+                    return thk_core::load_sandboxed_secret(key);
+                }
+                return Err(err);
+            }
+        }
+        thk_core::load_sandboxed_secret(key)
+    }
+
+    fn delete_single_secret(key: &str) -> ThkResult<()> {
+        let _ = thk_core::delete_sandboxed_secret(key);
+        match Self::entry_for_key(key) {
+            Ok(entry) => match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(_) if cfg!(target_os = "linux") => Ok(()),
+                Err(e) => Err(ThkError::Auth(format!(
+                    "Failed deleting credentials from OS Keyring: {e}"
+                ))),
+            },
+            Err(_) if cfg!(target_os = "linux") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn save_tokens(account_id: &str, tokens: &StoredAuthTokens) -> ThkResult<()> {
+        let mc_key = Self::mc_key(account_id);
+        Self::save_single_secret(&mc_key, &tokens.mc_access_token, "Minecraft access token")?;
+
+        let ms_key = Self::ms_key(account_id);
+        match &tokens.ms_refresh_token {
+            Some(refresh) if !refresh.is_empty() => {
+                Self::save_single_secret(&ms_key, refresh, "Microsoft refresh token")?;
+            }
+            _ => {
+                Self::delete_single_secret(&ms_key)?;
+            }
         }
 
-        if let Ok(legacy) = Self::legacy_entry_for(account_id) {
-            let _ = legacy.delete_credential();
-        }
+        let _ = Self::delete_single_secret(&Self::legacy_key(account_id));
         Ok(())
     }
 
     pub fn load_tokens(account_id: &str) -> ThkResult<Option<StoredAuthTokens>> {
-        let mc_entry = Self::mc_entry_for(account_id)?;
-        match mc_entry.get_password() {
-            Ok(mc_access_token) => {
-                let ms_entry = Self::ms_entry_for(account_id)?;
-                let ms_refresh_token = match ms_entry.get_password() {
-                    Ok(val) if !val.is_empty() => Some(val),
-                    Ok(_) | Err(keyring::Error::NoEntry) => None,
-                    Err(e) => {
-                        return Err(ThkError::Auth(format!(
-                            "Failed reading refresh token from OS Keyring: {e}"
-                        )));
-                    }
-                };
+        let mc_key = Self::mc_key(account_id);
+        if let Some(mc_access_token) = Self::load_single_secret(&mc_key, "Minecraft token")? {
+            if !mc_access_token.is_empty() {
+                let ms_key = Self::ms_key(account_id);
+                let ms_refresh_token = Self::load_single_secret(&ms_key, "refresh token")?
+                    .filter(|val| !val.is_empty());
                 return Ok(Some(StoredAuthTokens {
                     mc_access_token,
                     ms_refresh_token,
                 }));
             }
-            Err(keyring::Error::NoEntry) => {}
-            Err(e) => {
-                return Err(ThkError::Auth(format!(
-                    "Failed reading Minecraft token from OS Keyring: {e}"
-                )));
-            }
         }
 
-        let legacy = Self::legacy_entry_for(account_id)?;
-        match legacy.get_password() {
-            Ok(raw) => {
-                let parsed: StoredAuthTokens = serde_json::from_str(&raw)?;
-                let _ = Self::save_tokens(account_id, &parsed);
-                Ok(Some(parsed))
-            }
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(ThkError::Auth(format!(
-                "Failed reading credentials from OS Keyring: {e}"
-            ))),
+        let legacy_key = Self::legacy_key(account_id);
+        if let Some(raw) = Self::load_single_secret(&legacy_key, "legacy credentials")? {
+            let parsed: StoredAuthTokens = serde_json::from_str(&raw)?;
+            let _ = Self::save_tokens(account_id, &parsed);
+            return Ok(Some(parsed));
         }
+        Ok(None)
     }
 
     pub fn delete_tokens(account_id: &str) -> ThkResult<()> {
-        for entry_res in [
-            Self::mc_entry_for(account_id),
-            Self::ms_entry_for(account_id),
-            Self::legacy_entry_for(account_id),
+        for key in [
+            Self::mc_key(account_id),
+            Self::ms_key(account_id),
+            Self::legacy_key(account_id),
         ] {
-            let entry = entry_res?;
-            match entry.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => {}
-                Err(e) => {
-                    return Err(ThkError::Auth(format!(
-                        "Failed deleting credentials from OS Keyring: {e}"
-                    )));
-                }
-            }
+            Self::delete_single_secret(&key)?;
         }
         Ok(())
     }

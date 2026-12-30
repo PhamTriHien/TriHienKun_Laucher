@@ -126,6 +126,53 @@ pub(crate) struct MojangRawDownload {
     pub(crate) size: u64,
 }
 
+const MOJANG_JRE_COMPLETE_MARKER: &str = ".thk-jre-complete";
+
+struct MojangStageGuard {
+    staging_dir: Option<PathBuf>,
+}
+
+impl Drop for MojangStageGuard {
+    fn drop(&mut self) {
+        if let Some(ref dir) = self.staging_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn has_complete_mojang_jre_marker(dir: &Path) -> bool {
+    if dir.join(MOJANG_JRE_COMPLETE_MARKER).is_file() {
+        return true;
+    }
+    let has_release = dir.join("release").is_file()
+        || dir.join("Contents").join("Home").join("release").is_file()
+        || dir
+            .join("jre.bundle")
+            .join("Contents")
+            .join("Home")
+            .join("release")
+            .is_file();
+    if !has_release {
+        return false;
+    }
+    [
+        dir.join("lib").join("modules"),
+        dir.join("lib").join("rt.jar"),
+        dir.join("jre").join("lib").join("rt.jar"),
+        dir.join("Contents")
+            .join("Home")
+            .join("lib")
+            .join("modules"),
+        dir.join("jre.bundle")
+            .join("Contents")
+            .join("Home")
+            .join("lib")
+            .join("modules"),
+    ]
+    .iter()
+    .any(|p| p.is_file())
+}
+
 pub async fn ensure_mojang_java<F>(
     downloader: &DownloadManager,
     runtimes_dir: &Path,
@@ -140,20 +187,93 @@ where
         return ensure_android_openjdk_java(downloader, runtimes_dir, spec, cancel, on_progress)
             .await;
     }
+    if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        return Err(ThkError::Cancelled);
+    }
+
     let target_dir = SafePath::resolve_child(runtimes_dir, &spec.component)?;
-    if let Some(existing_bin) = find_java_executable_in_dir(&target_dir, 4) {
-        if let Ok(info) = probe_java_binary(&existing_bin, true) {
-            if info.major_version >= spec.major_version {
-                return Ok(info);
+    if has_complete_mojang_jre_marker(&target_dir) {
+        if let Some(existing_bin) = find_java_executable_in_dir(&target_dir, 4) {
+            if let Ok(info) = probe_java_binary(&existing_bin, true) {
+                if info.major_version >= spec.major_version {
+                    return Ok(info);
+                }
             }
         }
     }
 
+    let progress_cb = std::sync::Arc::new(on_progress);
+    let mojang_cb = {
+        let cb = std::sync::Arc::clone(&progress_cb);
+        move |p| cb(p)
+    };
+    match install_mojang_java_staged(
+        downloader,
+        runtimes_dir,
+        &target_dir,
+        spec,
+        cancel.clone(),
+        mojang_cb,
+    )
+    .await
+    {
+        Ok(inst) => Ok(inst),
+        Err(ThkError::Cancelled) => Err(ThkError::Cancelled),
+        Err(mojang_err) => {
+            if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                return Err(ThkError::Cancelled);
+            }
+            tracing::warn!(
+                %mojang_err,
+                component = %spec.component,
+                required_major = spec.major_version,
+                "Mojang JRE installation failed; trying system and native JRE fallbacks"
+            );
+
+            let runtimes_owned = runtimes_dir.to_path_buf();
+            let req_major = spec.major_version;
+            if let Ok(Some(installed)) = tokio::task::spawn_blocking(move || {
+                let mut list = scan_java_installations(&runtimes_owned);
+                list.sort_by_key(|j| (j.major_version != req_major, j.major_version));
+                list.into_iter().find(|j| j.major_version >= req_major)
+            })
+            .await
+            {
+                return Ok(installed);
+            }
+
+            let fb_cb = {
+                let cb = std::sync::Arc::clone(&progress_cb);
+                move |p| cb(p)
+            };
+            ensure_fallback_distro_java(downloader, runtimes_dir, spec.major_version, cancel, fb_cb)
+                .await
+                .map_err(|fb_err| {
+                    ThkError::Java(format!(
+                        "Mojang runtime '{}' failed ({mojang_err}) and fallback JRE install failed: {fb_err}",
+                        spec.component
+                    ))
+                })
+        }
+    }
+}
+
+async fn install_mojang_java_staged<F>(
+    downloader: &DownloadManager,
+    runtimes_dir: &Path,
+    target_dir: &Path,
+    spec: &RequiredJavaSpec,
+    cancel: Option<CancellationToken>,
+    on_progress: F,
+) -> ThkResult<JavaInstallation>
+where
+    F: Fn(DownloadProgress) + Send + Sync + 'static,
+{
     let all_platforms: HashMap<String, HashMap<String, Vec<MojangRuntimeComponentEntry>>> =
         downloader.get_json(MOJANG_JRE_MANIFEST_URL).await?;
 
     let platform_key = mojang_platform_key();
-    let comp_entries_opt = all_platforms
+    let comp_entries = all_platforms
         .get(platform_key)
         .and_then(|m| m.get(&spec.component))
         .filter(|v| !v.is_empty())
@@ -162,41 +282,34 @@ where
                 .and_then(|fb| all_platforms.get(fb))
                 .and_then(|m| m.get(&spec.component))
                 .filter(|v| !v.is_empty())
-        });
-
-    let Some(comp_entries) = comp_entries_opt else {
-        if let Some(installed) = scan_java_installations(runtimes_dir)
-            .into_iter()
-            .find(|j| j.major_version >= spec.major_version)
-        {
-            return Ok(installed);
-        }
-        return ensure_fallback_distro_java(
-            downloader,
-            runtimes_dir,
-            spec.major_version,
-            cancel,
-            on_progress,
-        )
-        .await
-        .map_err(|e| {
+        })
+        .ok_or_else(|| {
             ThkError::Java(format!(
-                "Mojang runtime '{}' is unavailable on platform '{platform_key}' and fallback failed: {e}",
+                "Mojang runtime '{}' is unavailable on platform '{platform_key}'",
                 spec.component
             ))
-        });
-    };
+        })?;
 
     let files_manifest: MojangFilesManifest =
         downloader.get_json(&comp_entries[0].manifest.url).await?;
 
-    tokio::fs::create_dir_all(&target_dir).await?;
+    tokio::fs::create_dir_all(runtimes_dir).await?;
+    let comp_slug = SafePath::slugify_dir_name(&spec.component);
+    let staging_dir = SafePath::resolve_child(
+        runtimes_dir,
+        format!(".thk-mojang-{comp_slug}-{}", uuid::Uuid::new_v4()),
+    )?;
+    tokio::fs::create_dir_all(&staging_dir).await?;
+    let mut stage_guard = MojangStageGuard {
+        staging_dir: Some(staging_dir.clone()),
+    };
+
     let mut tasks = Vec::new();
     let mut exec_paths = Vec::new();
     let mut pending_links: Vec<(PathBuf, PathBuf)> = Vec::new();
 
     for (rel_path, entry) in files_manifest.files {
-        let dest = SafePath::resolve_child(&target_dir, &rel_path)?;
+        let dest = SafePath::resolve_child(&staging_dir, &rel_path)?;
         match entry.entry_type.as_str() {
             "directory" => {
                 tokio::fs::create_dir_all(&dest).await?;
@@ -216,7 +329,7 @@ where
             "link" => {
                 if let Some(link_target) = entry.target {
                     let target_path = PathBuf::from(&link_target);
-                    if is_safe_internal_symlink(&target_dir, &dest, &target_path) {
+                    if is_safe_internal_symlink(&staging_dir, &dest, &target_path) {
                         pending_links.push((target_path, dest));
                     }
                 }
@@ -230,7 +343,7 @@ where
             &format!("Installing Mojang Java {}", spec.major_version),
             tasks,
             12,
-            cancel,
+            cancel.clone(),
             on_progress,
         )
         .await?;
@@ -256,13 +369,58 @@ where
     #[cfg(not(unix))]
     let _ = (exec_paths, pending_links);
 
-    let java_bin = find_java_executable_in_dir(&target_dir, 4).ok_or_else(|| {
+    if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        return Err(ThkError::Cancelled);
+    }
+
+    let staged_bin = find_java_executable_in_dir(&staging_dir, 4).ok_or_else(|| {
         ThkError::Java(format!(
             "Java binary not found after downloading Mojang component '{}'",
             spec.component
         ))
     })?;
+    let staged_probe = probe_java_binary(&staged_bin, true)?;
+    if staged_probe.major_version < spec.major_version {
+        return Err(ThkError::Java(format!(
+            "Mojang component '{}' provides Java {}, but Java {} is required",
+            spec.component, staged_probe.major_version, spec.major_version
+        )));
+    }
 
+    tokio::fs::write(
+        staging_dir.join(MOJANG_JRE_COMPLETE_MARKER),
+        format!("{}\n", staged_probe.full_version),
+    )
+    .await?;
+
+    let backup_dir = if target_dir.exists() {
+        let bkp = SafePath::resolve_child(
+            runtimes_dir,
+            format!(".thk-mojang-bkp-{}", uuid::Uuid::new_v4()),
+        )?;
+        crate::distros::rename_dir_with_retry(target_dir, &bkp).await?;
+        Some(bkp)
+    } else {
+        None
+    };
+
+    if let Err(err) = crate::distros::rename_dir_with_retry(&staging_dir, target_dir).await {
+        if let Some(ref bkp) = backup_dir {
+            let _ = crate::distros::rename_dir_with_retry(bkp, target_dir).await;
+        }
+        return Err(ThkError::Io(err));
+    }
+    stage_guard.staging_dir = None;
+    if let Some(bkp) = backup_dir {
+        let _ = tokio::fs::remove_dir_all(&bkp).await;
+    }
+
+    let java_bin = find_java_executable_in_dir(target_dir, 4).ok_or_else(|| {
+        ThkError::Java(format!(
+            "Java binary not found inside installed Mojang component '{}'",
+            spec.component
+        ))
+    })?;
     let installation = probe_java_binary(&java_bin, true)?;
     if installation.major_version < spec.major_version {
         return Err(ThkError::Java(format!(

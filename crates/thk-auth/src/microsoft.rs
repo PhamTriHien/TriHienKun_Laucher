@@ -121,6 +121,40 @@ fn open_auth_browser_url(url: &str) -> ThkResult<()> {
     }
 }
 
+fn format_non_json_http_error(
+    context: &str,
+    status: reqwest::StatusCode,
+    bytes: &[u8],
+) -> ThkError {
+    let text = String::from_utf8_lossy(bytes);
+    let snippet: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if snippet.is_empty() {
+        ThkError::Auth(format!("{context} ({status})"))
+    } else {
+        let excerpt: String = snippet.chars().take(160).collect();
+        ThkError::Auth(format!("{context} ({status}): {excerpt}"))
+    }
+}
+
+async fn decode_auth_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    context: &str,
+) -> ThkResult<(reqwest::StatusCode, T)> {
+    let status = resp.status();
+    let bytes = resp.bytes().await?;
+    let parsed = serde_json::from_slice::<T>(&bytes)
+        .map_err(|_| format_non_json_http_error(context, status, &bytes))?;
+    Ok((status, parsed))
+}
+
+fn is_transient_poll_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn is_transient_poll_error(err: &reqwest::Error) -> bool {
+    err.is_timeout() || err.is_connect() || err.is_request() || err.is_body()
+}
+
 pub async fn start_device_code_login(open_browser: bool) -> ThkResult<DeviceCodeSession> {
     let client = build_http_client()?;
     let params = [
@@ -136,11 +170,17 @@ pub async fn start_device_code_login(open_browser: bool) -> ThkResult<DeviceCode
         .send()
         .await?;
 
-    let body: LiveDeviceCodeResp = resp.json().await?;
+    let (status, body): (_, LiveDeviceCodeResp) =
+        decode_auth_json(resp, "Microsoft Device Code initialization failed").await?;
     if let Some(err) = body.error {
         let desc = body.error_description.unwrap_or(err);
         return Err(ThkError::Auth(format!(
             "Microsoft Device Code initialization failed: {desc}"
+        )));
+    }
+    if !status.is_success() {
+        return Err(ThkError::Auth(format!(
+            "Microsoft Device Code initialization failed ({status})"
         )));
     }
 
@@ -191,14 +231,38 @@ pub async fn poll_device_code_login(
             ("device_code", session.device_code.as_str()),
         ];
 
-        let resp = client
+        let resp = match client
             .post(LIVE_TOKEN_URL)
             .form(&params)
             .header("Accept", "application/json")
             .send()
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(err) if is_transient_poll_error(&err) => {
+                tracing::warn!(%err, "Transient network error while polling Device Code; retrying");
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
 
-        let token_body: OAuthTokenResp = resp.json().await?;
+        if is_transient_poll_status(resp.status()) {
+            tracing::warn!(
+                status = %resp.status(),
+                "Transient Microsoft token endpoint HTTP status while polling Device Code; retrying"
+            );
+            continue;
+        }
+
+        let (status, token_body): (_, OAuthTokenResp) =
+            match decode_auth_json(resp, "Microsoft Device Code polling failed").await {
+                Ok(pair) => pair,
+                Err(err) if tokio::time::Instant::now() < deadline => {
+                    tracing::warn!(%err, "Malformed Device Code poll response; retrying");
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
         if let Some(access_token) = token_body.access_token {
             let authed = exchange_ms_tokens_to_minecraft(
                 &client,
@@ -209,6 +273,11 @@ pub async fn poll_device_code_login(
             .await?;
             persist_tokens_in_keyring(&authed)?;
             return Ok(authed);
+        }
+        if !status.is_success() && token_body.error.is_none() {
+            return Err(ThkError::Auth(format!(
+                "Đăng nhập Microsoft thất bại ({status})"
+            )));
         }
 
         match token_body.error.as_deref() {
@@ -332,7 +401,8 @@ pub async fn complete_desktop_auth_challenge(
         .send()
         .await?;
 
-    let token_body: OAuthTokenResp = resp.json().await?;
+    let (_, token_body): (_, OAuthTokenResp) =
+        decode_auth_json(resp, "Trao đổi mã xác thực Microsoft thất bại").await?;
     let access_token = token_body.access_token.ok_or_else(|| {
         let desc = token_body
             .error_description
@@ -427,7 +497,8 @@ pub async fn login_with_loopback_pkce(
         .send()
         .await?;
 
-    let token_body: OAuthTokenResp = resp.json().await?;
+    let (_, token_body): (_, OAuthTokenResp) =
+        decode_auth_json(resp, "OAuth2 PKCE token exchange failed").await?;
     let access_token = token_body.access_token.ok_or_else(|| {
         let desc = token_body
             .error_description
@@ -724,7 +795,8 @@ pub async fn refresh_microsoft_session(
         .send()
         .await?;
 
-    let body: OAuthTokenResp = resp.json().await?;
+    let (_, body): (_, OAuthTokenResp) =
+        decode_auth_json(resp, "Làm mới phiên Microsoft thất bại").await?;
     let ms_access = body.access_token.ok_or_else(|| {
         let desc = body
             .error_description
@@ -895,10 +967,11 @@ async fn authorize_xsts(client: &Client, xbl_token: &str) -> ThkResult<String> {
         .await?;
 
     let status = resp.status();
-    let parsed: XblResp = resp.json().await?;
+    let bytes = resp.bytes().await?;
+    let parsed: Option<XblResp> = serde_json::from_slice(&bytes).ok();
 
     if status.as_u16() == 401 {
-        let msg = match parsed.xerr {
+        let msg = match parsed.as_ref().and_then(|p| p.xerr) {
             Some(2_148_916_233) => "Tài khoản Microsoft này chưa tạo hồ sơ Xbox Live. Vui lòng đăng nhập tại xbox.com trước.".to_string(),
             Some(2_148_916_235) => "Dịch vụ Xbox Live không khả dụng tại quốc gia của tài khoản này.".to_string(),
             Some(2_148_916_238) => "Tài khoản trẻ em (dưới 18 tuổi) cần được phụ huynh thêm vào nhóm Gia đình Microsoft.".to_string(),
@@ -909,11 +982,15 @@ async fn authorize_xsts(client: &Client, xbl_token: &str) -> ThkResult<String> {
     }
 
     if !status.is_success() {
-        return Err(ThkError::Auth(format!(
-            "XSTS trả về mã trạng thái lỗi: {status}"
-        )));
+        return Err(format_non_json_http_error(
+            "XSTS trả về mã trạng thái lỗi",
+            status,
+            &bytes,
+        ));
     }
 
+    let parsed = parsed
+        .ok_or_else(|| format_non_json_http_error("Phản hồi XSTS không hợp lệ", status, &bytes))?;
     parsed
         .token
         .ok_or_else(|| ThkError::Auth("Phản hồi XSTS thiếu Token".into()))
@@ -935,14 +1012,13 @@ async fn login_minecraft_with_xbox(
         .send()
         .await?;
 
-    if !resp.status().is_success() {
+    let (status, parsed): (_, McLoginResp) =
+        decode_auth_json(resp, "Đăng nhập Minecraft Services thất bại").await?;
+    if !status.is_success() {
         return Err(ThkError::Auth(format!(
-            "Đăng nhập Minecraft Services thất bại ({})",
-            resp.status()
+            "Đăng nhập Minecraft Services thất bại ({status})"
         )));
     }
-
-    let parsed: McLoginResp = resp.json().await?;
     let token = parsed
         .access_token
         .ok_or_else(|| ThkError::Auth("Minecraft Services không trả về access_token".into()))?;
@@ -961,19 +1037,28 @@ async fn fetch_minecraft_profile(
         .await?;
 
     let status = resp.status();
-    let parsed: McProfileResp = resp.json().await?;
+    let bytes = resp.bytes().await?;
+    let parsed: Option<McProfileResp> = serde_json::from_slice(&bytes).ok();
 
-    if status.as_u16() == 404 || parsed.error.as_deref() == Some("NOT_FOUND") {
+    if status.as_u16() == 404
+        || parsed.as_ref().and_then(|p| p.error.as_deref()) == Some("NOT_FOUND")
+    {
         return Err(ThkError::Auth(
             "Tài khoản Microsoft này chưa sở hữu bản quyền Minecraft: Java Edition.".into(),
         ));
     }
 
     if !status.is_success() {
-        return Err(ThkError::Auth(format!(
-            "Không thể tải hồ sơ Minecraft ({status})"
-        )));
+        return Err(format_non_json_http_error(
+            "Không thể tải hồ sơ Minecraft",
+            status,
+            &bytes,
+        ));
     }
+
+    let parsed = parsed.ok_or_else(|| {
+        format_non_json_http_error("Phản hồi hồ sơ Minecraft không hợp lệ", status, &bytes)
+    })?;
 
     let raw_id = parsed
         .id

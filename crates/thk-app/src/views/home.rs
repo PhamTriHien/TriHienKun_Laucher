@@ -279,9 +279,22 @@ pub fn render_home_view(
                     ui.heading(RichText::new(app.i18n.t("app.name")).size(22.0).strong());
                     ui.label(RichText::new(app.i18n.t("home.no_profiles")).weak());
                     ui.add_space(14.0);
-                    if primary_icon_button(ui, VectorIcon::Plus, app.i18n.t("home.new_profile"))
+                    if primary_icon_button(
+                        ui,
+                        VectorIcon::GitBranch,
+                        app.i18n
+                            .tr("Cài Modpack Chính Thức", "Install Official Modpack"),
+                    )
+                    .clicked()
+                    {
+                        app.click_sfx();
+                        app.open_git_pack_modal(crate::state::ModpackInstallTarget::ClientProfile);
+                    }
+                    ui.add_space(6.0);
+                    if secondary_icon_button(ui, VectorIcon::Plus, app.i18n.t("home.new_profile"))
                         .clicked()
                     {
+                        app.click_sfx();
                         app.show_new_profile_modal = true;
                     }
                 });
@@ -869,6 +882,10 @@ fn render_tab_general_with_scroll(
                     )
                     .labelled_by(name_label.id);
 
+                    let max_client_ram = thk_core::detect_host_total_ram_mb()
+                        .map(thk_core::safe_max_client_ram_mb)
+                        .unwrap_or(32768)
+                        .clamp(2048, 32768);
                     let ram_label = ui.label(RichText::new(app.i18n.t("profile.ram")).strong());
                     ui.add(
                         egui::Slider::new(&mut app.home.edit_draft.ram_mb, 1024..=32768)
@@ -876,6 +893,9 @@ fn render_tab_general_with_scroll(
                             .suffix(" MB"),
                     )
                     .labelled_by(ram_label.id);
+                    if app.home.edit_draft.ram_mb > max_client_ram {
+                        app.home.edit_draft.ram_mb = max_client_ram;
+                    }
 
                     let prefer_optimal =
                         app.settings.java_runtime_mode == JavaRuntimeMode::OptimalGraalVm;

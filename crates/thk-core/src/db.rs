@@ -21,10 +21,30 @@ impl Database {
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;",
+        )?;
+        match conn.query_row("PRAGMA journal_mode = WAL;", [], |r| r.get::<_, String>(0)) {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => {}
+            Ok(other_mode) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    journal_mode = %other_mode,
+                    "SQLite WAL mode unsupported on target filesystem; falling back to DELETE journal mode"
+                );
+                let _ = conn.execute_batch("PRAGMA journal_mode = DELETE;");
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    path = %path.display(),
+                    "Failed enabling SQLite WAL mode; falling back to DELETE journal mode"
+                );
+                let _ = conn.execute_batch("PRAGMA journal_mode = DELETE;");
+            }
+        }
+        conn.execute_batch(
+            "PRAGMA synchronous = NORMAL;
              PRAGMA cache_size = -512;
              PRAGMA wal_autocheckpoint = 200;",
         )?;

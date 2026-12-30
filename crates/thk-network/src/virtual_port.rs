@@ -925,6 +925,7 @@ async fn start_virtual_port_host_inner_with_budget(
 
     tokio::spawn(async move {
         let _cancel_guard = cancel_task.clone().drop_guard();
+        let guest_streams_sem = Arc::new(tokio::sync::Semaphore::new(64));
         loop {
             let incoming_opt = tokio::select! {
                 _ = cancel_task.cancelled() => break,
@@ -938,6 +939,7 @@ async fn start_virtual_port_host_inner_with_budget(
             let st_ref = Arc::clone(&status_task);
             let tx_ref = tx_task.clone();
             let candidates_conn = Arc::clone(&target_candidates);
+            let streams_sem_conn = Arc::clone(&guest_streams_sem);
 
             tokio::spawn(async move {
                 let conn = tokio::select! {
@@ -958,6 +960,11 @@ async fn start_virtual_port_host_inner_with_budget(
                     let Ok((mut send, mut recv)) = bi else {
                         break;
                     };
+                    let Ok(stream_permit) = streams_sem_conn.clone().try_acquire_owned() else {
+                        let _ = send.reset(1u32.into());
+                        let _ = recv.stop(1u32.into());
+                        continue;
+                    };
 
                     let stream_cancel = conn_cancel.clone();
                     let counter_s = Arc::clone(&counter);
@@ -966,6 +973,7 @@ async fn start_virtual_port_host_inner_with_budget(
                     let candidates_s = Arc::clone(&candidates_conn);
 
                     tokio::spawn(async move {
+                        let _stream_permit = stream_permit;
                         let mut magic = [0u8; 1];
                         let ok_magic = tokio::select! {
                             _ = stream_cancel.cancelled() => false,
@@ -1603,29 +1611,40 @@ async fn start_virtual_port_client_inner_with_hook(
                     break;
                 }
 
-                match hub_mon
-                    .ensure_connected_or_dial(Some(closed_id), &cancel_mon)
-                    .await
-                {
-                    Ok(_) => continue,
-                    Err(_) => {
-                        if !cancel_mon.is_cancelled() {
-                            let msg = if hub_mon.host_closed.load(Ordering::SeqCst) {
-                                "Chủ phòng đã đóng phòng.".to_string()
-                            } else {
-                                "Mất kết nối tới chủ phòng (hãy nhấn Kết nối lại).".to_string()
-                            };
-                            *err_mon.lock().await = Some(msg.clone());
-                            emit_client_status(
-                                &tx_mon,
-                                &st_mon,
-                                VirtualPortClientStatus::Error(msg),
-                            );
-                            cancel_mon.cancel();
+                let mut reconnected = false;
+                for backoff_ms in [0u64, 600, 1500] {
+                    if backoff_ms > 0 {
+                        tokio::select! {
+                            _ = cancel_mon.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                         }
+                    }
+                    if cancel_mon.is_cancelled() || hub_mon.host_closed.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if hub_mon
+                        .ensure_connected_or_dial(Some(closed_id), &cancel_mon)
+                        .await
+                        .is_ok()
+                    {
+                        reconnected = true;
                         break;
                     }
                 }
+                if reconnected {
+                    continue;
+                }
+                if !cancel_mon.is_cancelled() {
+                    let msg = if hub_mon.host_closed.load(Ordering::SeqCst) {
+                        "Chủ phòng đã đóng phòng.".to_string()
+                    } else {
+                        "Mất kết nối tới chủ phòng (hãy nhấn Kết nối lại).".to_string()
+                    };
+                    *err_mon.lock().await = Some(msg.clone());
+                    emit_client_status(&tx_mon, &st_mon, VirtualPortClientStatus::Error(msg));
+                    cancel_mon.cancel();
+                }
+                break;
             }
         });
     }

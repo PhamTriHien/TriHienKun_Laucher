@@ -10,10 +10,10 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use thk_auth::{
-    ensure_authlib_injector, ensure_valid_minecraft_token, start_local_yggdrasil_with_paths,
-    LocalYggdrasilHandle,
+    ensure_authlib_injector_cancellable, ensure_valid_minecraft_token,
+    start_local_yggdrasil_with_paths, LocalYggdrasilHandle,
 };
 use thk_core::models::{
     Account, AccountType, DownloadProgress, GameProfile, JavaRuntimeMode, LoaderType,
@@ -22,7 +22,7 @@ use thk_core::models::{
 use thk_core::{AppPaths, Database, DownloadManager, ThkError, ThkResult};
 use thk_java::{ensure_mojang_java, ensure_optimal_java, probe_java_binary, RequiredJavaSpec};
 use thk_mods::ensure_fabric_performance_mods;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -256,6 +256,24 @@ impl InstanceSupervisor {
             return Err(ThkError::Cancelled);
         }
         tokio::fs::create_dir_all(&req.profile.instance_path).await?;
+        sweep_stale_instance_launch_artifacts(&req.profile.instance_path);
+
+        let host_ram_mb = thk_core::detect_host_total_ram_mb();
+        let clamped_ram_mb = thk_core::clamp_client_ram_mb(req.profile.ram_mb, host_ram_mb);
+        if clamped_ram_mb < req.profile.ram_mb {
+            emit_supervisor_log(
+                &logs_buf,
+                &self.events_tx,
+                &key,
+                format!(
+                    "[THK] Tự động điều chỉnh RAM cấp phát {} MB -> {} MB theo tổng RAM thiết bị ({} MB) để giữ bộ nhớ dự phòng cho OS & GPU.",
+                    req.profile.ram_mb,
+                    clamped_ram_mb,
+                    host_ram_mb.unwrap_or(clamped_ram_mb)
+                ),
+            );
+            req.profile.ram_mb = clamped_ram_mb;
+        }
 
         let emit_progress = {
             let tx = self.events_tx.clone();
@@ -510,7 +528,9 @@ impl InstanceSupervisor {
         }
 
         if needs_local_yggdrasil {
-            match ensure_authlib_injector(&self.downloader, &self.paths).await {
+            match ensure_authlib_injector_cancellable(&self.downloader, &self.paths, Some(&cancel))
+                .await
+            {
                 Ok(agent_jar) => {
                     match start_local_yggdrasil_with_paths(&req.account, Some(&self.paths)).await {
                         Ok(handle) => {
@@ -536,6 +556,7 @@ impl InstanceSupervisor {
                         }
                     }
                 }
+                Err(ThkError::Cancelled) => return Err(ThkError::Cancelled),
                 Err(e) => {
                     emit_supervisor_log(
                         &logs_buf,
@@ -668,7 +689,7 @@ impl InstanceSupervisor {
             }
         }
 
-        let full_args = build_full_jvm_and_game_args(
+        let full_args = build_full_jvm_and_game_args_for_vendor(
             &req.profile,
             &req.account,
             &mc_access_token,
@@ -681,13 +702,26 @@ impl InstanceSupervisor {
             &authlib_jvm_args,
             req.quick_play_server.as_deref(),
             java_install.major_version,
+            Some(&java_install.vendor),
         );
 
+        let (launch_args, mut argfile_guard) = prepare_command_args_with_argfile(
+            &full_args,
+            java_install.major_version,
+            &req.profile.instance_path,
+        )?;
+
         let mut cmd = Command::new(&java_install.path);
-        cmd.args(&full_args)
+        thk_java::configure_tokio_java_command_env(
+            &mut cmd,
+            &java_install.path,
+            Some(&req.profile.instance_path),
+        );
+        cmd.args(&launch_args)
             .current_dir(&req.profile.instance_path)
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
 
         #[cfg(windows)]
         {
@@ -735,26 +769,27 @@ impl InstanceSupervisor {
             pid,
         });
 
-        if let Some(stdout) = child.stdout.take() {
+        let stdout_handle = child.stdout.take().map(|stdout| {
             spawn_log_reader(
                 stdout,
                 Arc::clone(&logs_buf),
                 self.events_tx.clone(),
                 key.clone(),
-            );
-        }
-        if let Some(stderr) = child.stderr.take() {
+            )
+        });
+        let stderr_handle = child.stderr.take().map(|stderr| {
             spawn_log_reader(
                 stderr,
                 Arc::clone(&logs_buf),
                 self.events_tx.clone(),
                 key.clone(),
-            );
-        }
+            )
+        });
 
         let exit_code = tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
                 -1
             }
             status_res = child.wait() => {
@@ -765,6 +800,14 @@ impl InstanceSupervisor {
             }
         };
 
+        if let Some(handle) = stdout_handle {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        }
+        if let Some(handle) = stderr_handle {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        }
+
+        argfile_guard.cleanup_now().await;
         natives_guard.cleanup_now().await;
 
         let elapsed_secs = started_at.elapsed().as_secs();
@@ -826,6 +869,236 @@ impl Drop for IsolatedNativesGuard {
     }
 }
 
+struct LaunchArgfilesGuard {
+    files: Vec<PathBuf>,
+}
+
+impl LaunchArgfilesGuard {
+    fn new(files: Vec<PathBuf>) -> Self {
+        Self { files }
+    }
+
+    async fn cleanup_now(&mut self) {
+        for f in self.files.drain(..) {
+            let _ = tokio::fs::remove_file(f).await;
+        }
+    }
+}
+
+impl Drop for LaunchArgfilesGuard {
+    fn drop(&mut self) {
+        for f in self.files.drain(..) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
+fn sweep_stale_instance_launch_artifacts(instance_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(instance_dir) else {
+        return;
+    };
+    let stale_cutoff = SystemTime::now().checked_sub(Duration::from_secs(300));
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let name = fname.to_string_lossy();
+        let path = entry.path();
+        if name.starts_with(".thk-natives-") && path.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        } else if name.starts_with(".thk-launch-") && name.ends_with(".args") && path.is_file() {
+            let is_stale = stale_cutoff.is_none_or(|cutoff| {
+                entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .is_some_and(|mtime| mtime < cutoff)
+            });
+            if is_stale {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+pub fn format_java_argfile_token(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn format_java_argfile_content(args: &[String]) -> String {
+    let mut lines = String::new();
+    for arg in args {
+        lines.push_str(&format_java_argfile_token(arg));
+        lines.push('\n');
+    }
+    lines
+}
+
+fn relativize_path_to_base(target: &Path, base: &Path) -> Option<PathBuf> {
+    let mut t_comps = target.components().peekable();
+    let mut b_comps = base.components().peekable();
+    match (t_comps.peek(), b_comps.peek()) {
+        (Some(std::path::Component::Prefix(tp)), Some(std::path::Component::Prefix(bp))) => {
+            if !tp
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&bp.as_os_str().to_string_lossy())
+            {
+                return None;
+            }
+        }
+        (Some(std::path::Component::RootDir), Some(std::path::Component::RootDir)) => {}
+        _ => return None,
+    }
+
+    let mut shared = 0usize;
+    let t_vec: Vec<_> = target.components().collect();
+    let b_vec: Vec<_> = base.components().collect();
+    while shared < t_vec.len() && shared < b_vec.len() {
+        let same = if cfg!(windows) {
+            t_vec[shared]
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b_vec[shared].as_os_str().to_string_lossy())
+        } else {
+            t_vec[shared] == b_vec[shared]
+        };
+        if !same {
+            break;
+        }
+        shared += 1;
+    }
+    if shared == 0 {
+        return None;
+    }
+    let mut rel = PathBuf::new();
+    for comp in &b_vec[shared..] {
+        if matches!(comp, std::path::Component::Normal(_)) {
+            rel.push("..");
+        }
+    }
+    for comp in &t_vec[shared..] {
+        rel.push(comp.as_os_str());
+    }
+    if rel.as_os_str().is_empty() {
+        rel.push(".");
+    }
+    Some(rel)
+}
+
+fn relativize_classpath_entries_if_ascii(classpath: &str, instance_dir: &Path) -> String {
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let mut out = Vec::new();
+    for entry in classpath.split(sep) {
+        if entry.is_ascii() {
+            out.push(entry.to_string());
+            continue;
+        }
+        if let Some(rel) = relativize_path_to_base(Path::new(entry), instance_dir) {
+            let rel_s = rel.display().to_string();
+            if rel_s.is_ascii() {
+                out.push(rel_s);
+                continue;
+            }
+        }
+        out.push(entry.to_string());
+    }
+    out.join(&sep.to_string())
+}
+
+fn resolve_ascii_argfile_dir(instance_dir: &Path) -> PathBuf {
+    if instance_dir.to_string_lossy().is_ascii() {
+        return instance_dir.to_path_buf();
+    }
+    let temp = std::env::temp_dir();
+    if temp.to_string_lossy().is_ascii() {
+        return temp;
+    }
+    #[cfg(windows)]
+    {
+        let pub_temp = PathBuf::from(r"C:\Users\Public");
+        if pub_temp.is_dir() {
+            return pub_temp;
+        }
+    }
+    instance_dir.to_path_buf()
+}
+
+fn prepare_command_args_with_argfile(
+    full_args: &[String],
+    java_major: u32,
+    instance_dir: &Path,
+) -> ThkResult<(Vec<String>, LaunchArgfilesGuard)> {
+    const CMDLINE_ARGFILE_THRESHOLD: usize = 24_000;
+    let estimated_chars: usize = full_args.iter().map(|s| s.len() + 3).sum();
+    if java_major < 9 || estimated_chars <= CMDLINE_ARGFILE_THRESHOLD {
+        return Ok((full_args.to_vec(), LaunchArgfilesGuard::new(Vec::new())));
+    }
+
+    let mut normalized = full_args.to_vec();
+    for idx in 0..normalized.len().saturating_sub(1) {
+        if (normalized[idx] == "-cp" || normalized[idx] == "-classpath")
+            && !normalized[idx + 1].is_ascii()
+        {
+            normalized[idx + 1] =
+                relativize_classpath_entries_if_ascii(&normalized[idx + 1], instance_dir);
+        }
+    }
+
+    let argfile_dir = resolve_ascii_argfile_dir(instance_dir);
+    if !argfile_dir.to_string_lossy().is_ascii() {
+        return Ok((normalized, LaunchArgfilesGuard::new(Vec::new())));
+    }
+
+    let mut final_cmd_args = Vec::new();
+    let mut created_files = Vec::new();
+    let mut ascii_batch: Vec<String> = Vec::new();
+
+    let flush_batch = |batch: &mut Vec<String>,
+                       cmd_out: &mut Vec<String>,
+                       files_out: &mut Vec<PathBuf>|
+     -> ThkResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let batch_len: usize = batch.iter().map(|s| s.len() + 3).sum();
+        if batch.len() < 4 && batch_len < 512 {
+            cmd_out.append(batch);
+            return Ok(());
+        }
+        let argfile_path = argfile_dir.join(format!(".thk-launch-{}.args", uuid::Uuid::new_v4()));
+        let content = format_java_argfile_content(batch);
+        std::fs::write(&argfile_path, content.as_bytes())?;
+        cmd_out.push(format!("@{}", argfile_path.display()));
+        files_out.push(argfile_path);
+        batch.clear();
+        Ok(())
+    };
+
+    for arg in normalized {
+        if arg.is_ascii() {
+            ascii_batch.push(arg);
+        } else {
+            flush_batch(&mut ascii_batch, &mut final_cmd_args, &mut created_files)?;
+            final_cmd_args.push(arg);
+        }
+    }
+    flush_batch(&mut ascii_batch, &mut final_cmd_args, &mut created_files)?;
+
+    Ok((final_cmd_args, LaunchArgfilesGuard::new(created_files)))
+}
+
 fn copy_missing_tree_sync(src: &Path, dst: &Path) {
     let Ok(entries) = std::fs::read_dir(src) else {
         return;
@@ -849,10 +1122,12 @@ fn spawn_log_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     logs_buf: Arc<Mutex<VecDeque<String>>>,
     tx: mpsc::UnboundedSender<LauncherEvent>,
     key: InstanceKey,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut buf_reader = BufReader::new(reader);
+        let mut line_buf = Vec::with_capacity(512);
+        while let Some(line) = crate::loaders::read_lossy_line(&mut buf_reader, &mut line_buf).await
+        {
             {
                 let mut guard = logs_buf.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.len() >= MAX_LOG_LINES_PER_INSTANCE {
@@ -865,7 +1140,7 @@ fn spawn_log_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
                 line,
             });
         }
-    });
+    })
 }
 
 fn emit_supervisor_log(
@@ -887,16 +1162,74 @@ fn emit_supervisor_log(
     });
 }
 
+pub fn split_jvm_args_quoted(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote_char: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote_char {
+            Some(q) => {
+                if ch == '\\' && q == '"' && chars.peek() == Some(&'"') {
+                    current.push('"');
+                    let _ = chars.next();
+                } else if ch == q {
+                    quote_char = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote_char = Some(ch);
+                    in_token = true;
+                } else if ch.is_whitespace() {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else {
+                    current.push(ch);
+                    in_token = true;
+                }
+            }
+        }
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn is_openj9_vendor(vendor: Option<&str>) -> bool {
+    vendor.is_some_and(|v| {
+        let low = v.to_ascii_lowercase();
+        low.contains("openj9") || low.contains("semeru")
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn default_client_jvm_flags(
     java_major: u32,
     ram_mb: u32,
     user_jvm_args: &str,
 ) -> Vec<String> {
-    if java_major < 17 {
+    default_client_jvm_flags_for_vendor(java_major, ram_mb, user_jvm_args, None)
+}
+
+pub(crate) fn default_client_jvm_flags_for_vendor(
+    java_major: u32,
+    ram_mb: u32,
+    user_jvm_args: &str,
+    java_vendor: Option<&str>,
+) -> Vec<String> {
+    if java_major < 17 || is_openj9_vendor(java_vendor) {
         return Vec::new();
     }
 
-    let user_tokens: Vec<&str> = user_jvm_args.split_whitespace().collect();
+    let user_tokens = split_jvm_args_quoted(user_jvm_args);
     let has_flag = |flag_name: &str| {
         let pos = format!("-XX:+{flag_name}");
         let neg = format!("-XX:-{flag_name}");
@@ -905,38 +1238,42 @@ pub(crate) fn default_client_jvm_flags(
             .iter()
             .any(|t| *t == pos || *t == neg || t.starts_with(&kv))
     };
-    let has_custom_gc = user_tokens
+    let experimental_disabled = user_tokens
         .iter()
-        .any(|t| (t.starts_with("-XX:+Use") && t.ends_with("GC")) || *t == "-XX:-UseG1GC");
+        .any(|t| t == "-XX:-UnlockExperimentalVMOptions");
+    let has_custom_gc = user_tokens.iter().any(|t| {
+        (t.starts_with("-XX:+Use") && t.ends_with("GC") && t != "-XX:+UseG1GC")
+            || t == "-XX:-UseG1GC"
+    });
 
     let mut flags = Vec::new();
     if !has_custom_gc {
-        flags.push("-XX:+UseG1GC".to_string());
+        if !user_tokens.iter().any(|t| t == "-XX:+UseG1GC") {
+            flags.push("-XX:+UseG1GC".to_string());
+        }
         if !has_flag("ParallelRefProcEnabled") {
             flags.push("-XX:+ParallelRefProcEnabled".to_string());
         }
         if !has_flag("MaxGCPauseMillis") {
             flags.push("-XX:MaxGCPauseMillis=100".to_string());
         }
-        if !has_flag("UnlockExperimentalVMOptions") {
-            flags.push("-XX:+UnlockExperimentalVMOptions".to_string());
-        }
-        if !has_flag("G1NewSizePercent") {
-            flags.push("-XX:G1NewSizePercent=20".to_string());
-        }
-        if !has_flag("G1MaxNewSizePercent") {
-            flags.push("-XX:G1MaxNewSizePercent=40".to_string());
+        if !experimental_disabled {
+            if !has_flag("UnlockExperimentalVMOptions") {
+                flags.push("-XX:+UnlockExperimentalVMOptions".to_string());
+            }
+            if !has_flag("G1NewSizePercent") && !has_flag("G1MaxNewSizePercent") {
+                flags.push("-XX:G1NewSizePercent=20".to_string());
+                flags.push("-XX:G1MaxNewSizePercent=40".to_string());
+            }
+            if !has_flag("G1ReservePercent") {
+                flags.push("-XX:G1ReservePercent=15".to_string());
+            }
         }
         if ram_mb >= 4096 && !has_flag("G1HeapRegionSize") {
             flags.push("-XX:G1HeapRegionSize=16M".to_string());
         }
-        if !has_flag("G1ReservePercent") {
-            flags.push("-XX:G1ReservePercent=15".to_string());
-        }
-        if !has_flag("MinHeapFreeRatio") {
+        if !has_flag("MinHeapFreeRatio") && !has_flag("MaxHeapFreeRatio") {
             flags.push("-XX:MinHeapFreeRatio=15".to_string());
-        }
-        if !has_flag("MaxHeapFreeRatio") {
             flags.push("-XX:MaxHeapFreeRatio=35".to_string());
         }
         if !has_flag("G1PeriodicGCInterval") {
@@ -1008,17 +1345,27 @@ pub(crate) fn compute_initial_heap_mb(ram_mb: u32, java_major: u32, multicore_bo
     }
 }
 
+#[cfg(test)]
 pub(crate) fn multicore_boot_booster_jvm_flags(
     java_major: u32,
     cores: usize,
     user_jvm_args: &str,
+) -> Vec<String> {
+    multicore_boot_booster_jvm_flags_for_vendor(java_major, cores, user_jvm_args, None)
+}
+
+pub(crate) fn multicore_boot_booster_jvm_flags_for_vendor(
+    java_major: u32,
+    cores: usize,
+    user_jvm_args: &str,
+    java_vendor: Option<&str>,
 ) -> Vec<String> {
     if cfg!(target_os = "android") || java_major == 0 || cores < 2 {
         return Vec::new();
     }
 
     let plan = compute_multicore_boot_plan(cores);
-    let user_tokens: Vec<&str> = user_jvm_args.split_whitespace().collect();
+    let user_tokens = split_jvm_args_quoted(user_jvm_args);
     let has_flag = |flag_name: &str| {
         let pos = format!("-XX:+{flag_name}");
         let neg = format!("-XX:-{flag_name}");
@@ -1031,9 +1378,10 @@ pub(crate) fn multicore_boot_booster_jvm_flags(
         let prefix = format!("-D{prop_name}=");
         user_tokens.iter().any(|t| t.starts_with(&prefix))
     };
-    let has_custom_gc = user_tokens
-        .iter()
-        .any(|t| (t.starts_with("-XX:+Use") && t.ends_with("GC")) || *t == "-XX:-UseG1GC");
+    let has_custom_gc = user_tokens.iter().any(|t| {
+        (t.starts_with("-XX:+Use") && t.ends_with("GC") && t != "-XX:+UseG1GC")
+            || t == "-XX:-UseG1GC"
+    });
 
     let mut flags = Vec::new();
     if !has_prop("max.bg.threads") {
@@ -1046,7 +1394,7 @@ pub(crate) fn multicore_boot_booster_jvm_flags(
         ));
     }
 
-    if java_major >= 17 {
+    if java_major >= 17 && !is_openj9_vendor(java_vendor) {
         if !has_flag("AlwaysActAsServerClassMachine") {
             flags.push("-XX:+AlwaysActAsServerClassMachine".to_string());
         }
@@ -1089,6 +1437,39 @@ pub(crate) fn build_full_jvm_and_game_args(
     quick_play_server: Option<&str>,
     java_major: u32,
 ) -> Vec<String> {
+    build_full_jvm_and_game_args_for_vendor(
+        profile,
+        account,
+        access_token,
+        vanilla,
+        main_class,
+        include_client_jar,
+        loader_jvm_args,
+        loader_game_args,
+        legacy_mc_args_override,
+        authlib_jvm_args,
+        quick_play_server,
+        java_major,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_full_jvm_and_game_args_for_vendor(
+    profile: &GameProfile,
+    account: &Account,
+    access_token: &str,
+    vanilla: &crate::vanilla::PreparedVanillaAssets,
+    main_class: &str,
+    include_client_jar: bool,
+    loader_jvm_args: &[String],
+    loader_game_args: &[String],
+    legacy_mc_args_override: Option<&str>,
+    authlib_jvm_args: &[String],
+    quick_play_server: Option<&str>,
+    java_major: u32,
+    java_vendor: Option<&str>,
+) -> Vec<String> {
     let cp_sep = if cfg!(windows) { ";" } else { ":" };
     let mut cp_entries: Vec<String> = vanilla
         .libraries
@@ -1103,23 +1484,47 @@ pub(crate) fn build_full_jvm_and_game_args(
     let ram_mb = profile.ram_mb.max(1024);
     let xms_mb = compute_initial_heap_mb(ram_mb, java_major, profile.multicore_boot_booster);
     let mut args = vec![format!("-Xmx{ram_mb}M"), format!("-Xms{xms_mb}M")];
-    args.extend(default_client_jvm_flags(
+    let user_tokens = split_jvm_args_quoted(&profile.jvm_args);
+    if java_major > 0 {
+        if !user_tokens
+            .iter()
+            .any(|t| t.starts_with("-Dfile.encoding="))
+        {
+            args.push("-Dfile.encoding=UTF-8".to_string());
+        }
+        if java_major >= 18 {
+            if !user_tokens
+                .iter()
+                .any(|t| t.starts_with("-Dstdout.encoding="))
+            {
+                args.push("-Dstdout.encoding=UTF-8".to_string());
+            }
+            if !user_tokens
+                .iter()
+                .any(|t| t.starts_with("-Dstderr.encoding="))
+            {
+                args.push("-Dstderr.encoding=UTF-8".to_string());
+            }
+        }
+    }
+    args.extend(default_client_jvm_flags_for_vendor(
         java_major,
         ram_mb,
         &profile.jvm_args,
+        java_vendor,
     ));
     if profile.multicore_boot_booster {
-        args.extend(multicore_boot_booster_jvm_flags(
+        args.extend(multicore_boot_booster_jvm_flags_for_vendor(
             java_major,
             detected_cpu_cores(),
             &profile.jvm_args,
+            java_vendor,
         ));
     }
 
-    // Preserve BOTH user-configured JVM arguments AND loader JVM arguments!
-    for token in profile.jvm_args.split_whitespace() {
+    for token in user_tokens {
         if !token.starts_with("-Xmx") && !token.starts_with("-Xms") {
-            args.push(token.to_string());
+            args.push(token);
         }
     }
 
@@ -1584,5 +1989,95 @@ mod tests {
         assert_eq!(compute_initial_heap_mb(5120, 25, false), 1024);
         assert_eq!(compute_initial_heap_mb(2048, 25, true), 1024);
         assert_eq!(compute_initial_heap_mb(1024, 25, true), 512);
+    }
+
+    #[tokio::test]
+    async fn quoted_jvm_args_argfile_relativization_and_lossy_logs_work() {
+        let parsed = split_jvm_args_quoted(
+            r#"-Dfoo="C:\Program Files\TriHienKunMod" -XX:+UseG1GC '-Dbar=a b #c' "-Dquote=say \"hi\"""#,
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                r"-Dfoo=C:\Program Files\TriHienKunMod",
+                "-XX:+UseG1GC",
+                "-Dbar=a b #c",
+                r#"-Dquote=say "hi""#,
+            ]
+        );
+
+        let g1_explicit =
+            default_client_jvm_flags(25, 8192, "-XX:+UseG1GC -XX:MinHeapFreeRatio=20");
+        assert!(!g1_explicit.iter().any(|f| f == "-XX:+UseG1GC"));
+        assert!(g1_explicit.iter().any(|f| f == "-XX:G1HeapRegionSize=16M"));
+        assert!(!g1_explicit.iter().any(|f| f.contains("HeapFreeRatio")));
+
+        let no_exp = default_client_jvm_flags(21, 8192, "-XX:-UnlockExperimentalVMOptions");
+        assert!(!no_exp
+            .iter()
+            .any(|f| f.contains("UnlockExperimentalVMOptions")));
+        assert!(!no_exp.iter().any(|f| f.contains("G1NewSizePercent")));
+        assert!(!no_exp.iter().any(|f| f.contains("G1ReservePercent")));
+
+        assert!(
+            default_client_jvm_flags_for_vendor(21, 8192, "", Some("Eclipse OpenJ9")).is_empty()
+        );
+
+        let token_escaped = format_java_argfile_token(r#"C:\Path With Spaces\a#b"c"#);
+        assert_eq!(token_escaped, r#""C:\\Path With Spaces\\a#b\"c""#);
+
+        let vi_root = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\Phạm Trí Hiền\AppData\Roaming\.TriHienKunLaucher")
+        } else {
+            PathBuf::from("/home/Phạm Trí Hiền/.TriHienKunLaucher")
+        };
+        let inst_dir = vi_root.join("instances").join("prominence");
+        let lib_dir = vi_root.join("launcher").join("libraries");
+        let cp_sep = if cfg!(windows) { ";" } else { ":" };
+        let huge_cp: String = (0..320)
+            .map(|i| {
+                lib_dir
+                    .join(format!(
+                        "net/example/modlib-{i}/1.0.{i}/modlib-{i}-1.0.{i}.jar"
+                    ))
+                    .display()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(cp_sep);
+        let raw_args = vec![
+            "-Xmx4096M".to_string(),
+            "-Xms2048M".to_string(),
+            "-XX:+UseG1GC".to_string(),
+            "-cp".to_string(),
+            huge_cp,
+            "net.fabricmc.loader.impl.launch.knot.KnotClient".to_string(),
+            "--gameDir".to_string(),
+            inst_dir.display().to_string(),
+            "--username".to_string(),
+            "TriHienKun".to_string(),
+        ];
+        let (cmd_args, mut guard) =
+            prepare_command_args_with_argfile(&raw_args, 25, &inst_dir).unwrap();
+        assert!(cmd_args.iter().any(|a| a.starts_with('@')));
+        assert!(cmd_args.contains(&inst_dir.display().to_string()));
+        let total_cmd_chars: usize = cmd_args.iter().map(|s| s.len() + 3).sum();
+        assert!(total_cmd_chars < 1024);
+        guard.cleanup_now().await;
+
+        let raw_bytes: &[u8] = b"[main/INFO]: Xin ch\xE0o Windows ANSI\r\nSecond line\n";
+        let mut reader = tokio::io::BufReader::new(raw_bytes);
+        let mut buf = Vec::new();
+        let l1 = crate::loaders::read_lossy_line(&mut reader, &mut buf)
+            .await
+            .unwrap();
+        let l2 = crate::loaders::read_lossy_line(&mut reader, &mut buf)
+            .await
+            .unwrap();
+        assert!(l1.starts_with("[main/INFO]: Xin ch"));
+        assert_eq!(l2, "Second line");
+        assert!(crate::loaders::read_lossy_line(&mut reader, &mut buf)
+            .await
+            .is_none());
     }
 }

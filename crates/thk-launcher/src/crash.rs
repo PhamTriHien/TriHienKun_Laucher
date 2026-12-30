@@ -105,8 +105,10 @@ pub fn analyze_crash_logs_with_instance_dir(
     instance_dir: Option<&Path>,
     started_at_wall: Option<SystemTime>,
 ) -> CrashAnalysisReport {
-    let crash_report_lines =
-        instance_dir.and_then(|dir| read_latest_crash_report_lines(dir, started_at_wall));
+    let crash_report_lines = instance_dir.and_then(|dir| {
+        read_latest_crash_report_lines(dir, started_at_wall)
+            .or_else(|| read_latest_hs_err_lines(dir, started_at_wall))
+    });
     let mut merged_logs: Vec<String>;
     let effective_logs: &[String] = if let Some(ref extra) = crash_report_lines {
         merged_logs = Vec::with_capacity(logs.len() + extra.len());
@@ -127,22 +129,33 @@ pub fn analyze_crash_logs_with_instance_dir(
             || (low.contains("formattedexception") && low.contains("fabricmc"))
     });
 
+    let is_vm_heap_reserve_oom = lower_full.contains("could not reserve enough space")
+        || lower_full.contains("insufficient memory for the java runtime environment");
+    let is_invalid_vm_option = lower_full.contains("unrecognized vm option")
+        || lower_full.contains("unrecognized option:")
+        || lower_full.contains("improperly specified vm option")
+        || lower_full.contains("could not create the java virtual machine");
+
     let category = if is_fabric_incompat {
         CrashCategory::FabricIncompatible
-    } else if lower_full.contains("java.lang.outofmemoryerror") {
+    } else if lower_full.contains("java.lang.outofmemoryerror") || is_vm_heap_reserve_oom {
         CrashCategory::OutOfMemory
     } else if lower_full.contains("unsupportedclassversionerror")
         || lower_full.contains("compiled by a more recent version of the java runtime")
     {
         CrashCategory::JavaVersionMismatch
     } else if lower_full.contains("missing or unsupported mandatory dependencies")
-        || lower_full.contains("loadingmodlist")
+        || lower_full.contains("fml.modloading.missingdependency")
+        || (lower_full.contains("loadingmodlist") && lower_full.contains("missing"))
     {
         CrashCategory::ForgeMissingDep
     } else if lower_full.contains("hs_err_pid") || lower_full.contains("exception_access_violation")
     {
         CrashCategory::JvmNativeCrash
-    } else if lower_full.contains("exception in thread") || lower_full.contains("caused by:") {
+    } else if lower_full.contains("exception in thread")
+        || lower_full.contains("caused by:")
+        || is_invalid_vm_option
+    {
         CrashCategory::JavaException
     } else {
         CrashCategory::UnknownExitCode
@@ -166,6 +179,10 @@ pub fn analyze_crash_logs_with_instance_dir(
         CrashCategory::ForgeMissingDep => {
             "Forge/NeoForge báo thiếu Mod thư viện bắt buộc để khởi động.".into()
         }
+        CrashCategory::OutOfMemory if is_vm_heap_reserve_oom => {
+            "Hệ điều hành không đủ bộ nhớ trống để cấp phát RAM cho JVM. Hãy giảm mức RAM của Profile hoặc đóng bớt ứng dụng nền."
+                .into()
+        }
         CrashCategory::OutOfMemory => {
             "Game bị tràn bộ nhớ RAM (OutOfMemoryError). Hãy tăng mức cấp phát RAM cho Profile."
                 .into()
@@ -175,6 +192,9 @@ pub fn analyze_crash_logs_with_instance_dir(
         }
         CrashCategory::JvmNativeCrash => {
             "Tiến trình JVM gặp lỗi Native/Driver đồ họa (EXCEPTION_ACCESS_VIOLATION).".into()
+        }
+        CrashCategory::JavaException if is_invalid_vm_option => {
+            "Tham số JVM (JVM Arguments) không hợp lệ khiến Java không thể khởi động.".into()
         }
         CrashCategory::JavaException => {
             format!("Minecraft gặp ngoại lệ Java nghiêm trọng (mã thoát {exit_code}).")
@@ -233,8 +253,48 @@ fn read_latest_crash_report_lines(
     }
 
     let (_, path) = newest?;
-    let content = std::fs::read_to_string(path).ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    let content = String::from_utf8_lossy(&bytes);
     Some(content.lines().take(500).map(ToString::to_string).collect())
+}
+
+fn read_latest_hs_err_lines(
+    instance_dir: &Path,
+    started_at_wall: Option<SystemTime>,
+) -> Option<Vec<String>> {
+    let entries = std::fs::read_dir(instance_dir).ok()?;
+    let min_mtime = started_at_wall.and_then(|t| t.checked_sub(Duration::from_secs(3)));
+
+    let mut newest: Option<(SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let fname_str = fname.to_string_lossy();
+        if !fname_str.starts_with("hs_err_pid") || !fname_str.ends_with(".log") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
+        if let Some(threshold) = min_mtime {
+            if mtime < threshold {
+                continue;
+            }
+        }
+        if newest.as_ref().is_none_or(|(prev_t, _)| mtime > *prev_t) {
+            newest = Some((mtime, entry.path()));
+        }
+    }
+
+    let (_, path) = newest?;
+    let bytes = std::fs::read(path).ok()?;
+    let content = String::from_utf8_lossy(&bytes);
+    Some(content.lines().take(80).map(ToString::to_string).collect())
 }
 
 fn parse_fabric_and_forge_advice(logs: &[String]) -> (Vec<String>, Vec<MissingModAdvice>) {
@@ -478,7 +538,16 @@ fn extract_root_cause(logs: &[String]) -> Option<String> {
     let mut last_caused = None;
     for l in logs {
         let t = l.trim();
-        if t.starts_with("Caused by:") || t.starts_with("Exception in thread") {
+        let low = t.to_ascii_lowercase();
+        if t.starts_with("Caused by:")
+            || t.starts_with("Exception in thread")
+            || low.starts_with("unrecognized vm option")
+            || low.starts_with("unrecognized option:")
+            || low.starts_with("improperly specified vm option")
+            || low.contains("could not reserve enough space")
+            || low.starts_with("# problematic frame:")
+            || low.starts_with("# c  [")
+        {
             last_caused = Some(t.to_string());
         }
     }

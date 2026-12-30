@@ -115,6 +115,53 @@ async fn list_forge_versions(
     downloader: &DownloadManager,
     mc_version: &str,
 ) -> ThkResult<Vec<LoaderVersionEntry>> {
+    let recommended = downloader
+        .get_json::<ForgePromotions>(
+            "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json",
+        )
+        .await
+        .ok()
+        .and_then(|p| p.promos.get(&format!("{mc_version}-recommended")).cloned());
+
+    let prefix = format!("{mc_version}-");
+    if let Ok(xml_bytes) = downloader
+        .get_bytes(&format!(
+            "{FORGE_MAVEN_BASE}/net/minecraftforge/forge/maven-metadata.xml"
+        ))
+        .await
+    {
+        let xml_str = String::from_utf8_lossy(&xml_bytes);
+        if let Ok(parsed) = xml_from_str::<MavenMetadataXml>(&xml_str) {
+            let items: Vec<LoaderVersionEntry> = parsed
+                .versioning
+                .and_then(|v| v.versions)
+                .map(|v| v.items)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|full| {
+                    let rest = full.strip_prefix(&prefix)?;
+                    if rest.is_empty() || !rest.as_bytes()[0].is_ascii_digit() {
+                        return None;
+                    }
+                    let ver = rest
+                        .strip_suffix(&format!("-{mc_version}"))
+                        .unwrap_or(rest)
+                        .to_string();
+                    let is_rec = recommended.as_deref().is_none_or(|r| r == ver);
+                    Some(LoaderVersionEntry {
+                        version: ver,
+                        stable: is_rec,
+                    })
+                })
+                .collect();
+            if !items.is_empty() {
+                let mut rev = items;
+                rev.reverse();
+                return Ok(rev);
+            }
+        }
+    }
+
     let bmcl_url = format!("{BMCLAPI_BASE}/forge/minecraft/{mc_version}");
     if let Ok(mut list) = downloader.get_json::<Vec<BmclForgeItem>>(&bmcl_url).await {
         if !list.is_empty() {
@@ -851,7 +898,7 @@ fn verify_processor_outputs(
                     let Ok(dest) = SafePath::resolve_child(libraries_dir, &rel) else {
                         return false;
                     };
-                    if !dest.is_file() {
+                    if !std::fs::metadata(&dest).is_ok_and(|m| m.is_file() && m.len() > 0) {
                         return false;
                     }
                 }
@@ -873,7 +920,9 @@ fn verify_processor_outputs(
                 .join(format!("{mc_version}-{neo_form}"));
             let srg = mc_client_dir.join(format!("client-{mc_version}-{neo_form}-srg.jar"));
             let extra = mc_client_dir.join(format!("client-{mc_version}-{neo_form}-extra.jar"));
-            if !srg.is_file() || !extra.is_file() {
+            if !std::fs::metadata(&srg).is_ok_and(|m| m.is_file() && m.len() > 0)
+                || !std::fs::metadata(&extra).is_ok_and(|m| m.is_file() && m.len() > 0)
+            {
                 return false;
             }
         }
@@ -898,7 +947,9 @@ fn verify_processor_outputs(
                 .join("net/minecraft/client")
                 .join(format!("{mc_version}-{mcp_ver}"))
                 .join(format!("client-{mc_version}-{mcp_ver}-srg.jar"));
-            if !client_patched.is_file() || !srg.is_file() {
+            if !std::fs::metadata(&client_patched).is_ok_and(|m| m.is_file() && m.len() > 0)
+                || !std::fs::metadata(&srg).is_ok_and(|m| m.is_file() && m.len() > 0)
+            {
                 return false;
             }
         }
@@ -958,6 +1009,7 @@ where
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    cmd.kill_on_drop(true);
 
     let mut child = cmd
         .spawn()
@@ -968,8 +1020,9 @@ where
 
     let stdout_fut = async move {
         if let Some(stdout) = stdout_opt {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(stdout);
+            let mut buf = Vec::with_capacity(512);
+            while let Some(line) = read_lossy_line(&mut reader, &mut buf).await {
                 on_progress(DownloadProgress {
                     phase: "Loader Processors".into(),
                     message: line,
@@ -987,8 +1040,9 @@ where
     let stderr_fut = async move {
         let mut tail = VecDeque::with_capacity(16);
         if let Some(stderr) = stderr_opt {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(stderr);
+            let mut buf = Vec::with_capacity(512);
+            while let Some(line) = read_lossy_line(&mut reader, &mut buf).await {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
                     if tail.len() >= 16 {
@@ -1010,16 +1064,36 @@ where
         Ok::<(std::process::ExitStatus, VecDeque<String>), ThkError>((status, err_tail))
     };
 
+    let installer_timeout = std::time::Duration::from_secs(300);
     let (status, err_tail) = if let Some(tok) = cancel {
         tokio::select! {
             _ = tok.cancelled() => {
                 let _ = child.kill().await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
                 return Err(ThkError::Cancelled);
             }
-            res = io_and_wait => res?,
+            timed = tokio::time::timeout(installer_timeout, io_and_wait) => {
+                match timed {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        let _ = child.kill().await;
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
+                        return Err(ThkError::Loader("Loader installer timed out after 300s".into()));
+                    }
+                }
+            }
         }
     } else {
-        io_and_wait.await?
+        match tokio::time::timeout(installer_timeout, io_and_wait).await {
+            Ok(res) => res?,
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
+                return Err(ThkError::Loader(
+                    "Loader installer timed out after 300s".into(),
+                ));
+            }
+        }
     };
 
     if !status.success() {
@@ -1056,7 +1130,7 @@ fn collect_loader_library_tasks(
             {
                 let dest = SafePath::resolve_child(libraries_dir, rel_path)?;
                 paths.push(dest.clone());
-                if !dest.is_file() {
+                if !std::fs::metadata(&dest).is_ok_and(|m| m.is_file() && m.len() > 0) {
                     let mut task = DownloadTask::new(url.to_string(), dest);
                     task.expected_sha1 = Some(sha1.to_string());
                     task.label = upgraded_coord.to_string();
@@ -1076,7 +1150,7 @@ fn collect_loader_library_tasks(
         let dest = SafePath::resolve_child(libraries_dir, &rel_path)?;
         paths.push(dest.clone());
 
-        if dest.is_file() {
+        if std::fs::metadata(&dest).is_ok_and(|m| m.is_file() && m.len() > 0) {
             continue;
         }
 
@@ -1208,4 +1282,40 @@ fn extract_string_args(raw: &[Value]) -> Vec<String> {
     raw.iter()
         .filter_map(|v| v.as_str().map(ToString::to_string))
         .collect()
+}
+
+pub(crate) async fn read_lossy_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> Option<String> {
+    const MAX_LINE_BYTES: usize = 64 * 1024;
+    buf.clear();
+    loop {
+        let available = reader.fill_buf().await.ok()?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return None;
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = (pos + 1).min(MAX_LINE_BYTES.saturating_sub(buf.len()));
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(pos + 1);
+            break;
+        }
+        let avail_len = available.len();
+        let remaining_cap = MAX_LINE_BYTES.saturating_sub(buf.len());
+        if avail_len >= remaining_cap {
+            buf.extend_from_slice(&available[..remaining_cap]);
+            reader.consume(avail_len);
+            break;
+        }
+        buf.extend_from_slice(available);
+        reader.consume(avail_len);
+    }
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+    Some(String::from_utf8_lossy(buf).into_owned())
 }

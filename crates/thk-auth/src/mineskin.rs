@@ -47,13 +47,15 @@ pub async fn upload_skin_to_mineskin(
             .await
             .map_err(|e| ThkError::Process(format!("Skin normalization task failed: {e}")))??;
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(MINESKIN_TIMEOUT_SECS))
-        .user_agent(format!(
-            "TriHienKun-Laucher/{} (https://github.com/PhamTriHien/TriHienKun_Laucher)",
-            env!("CARGO_PKG_VERSION")
-        ))
-        .build()?;
+    let client = thk_core::downloader::configure_reqwest_client_builder(
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(MINESKIN_TIMEOUT_SECS))
+            .user_agent(format!(
+                "TriHienKun-Laucher/{} (https://github.com/PhamTriHien/TriHienKun_Laucher)",
+                env!("CARGO_PKG_VERSION")
+            )),
+    )
+    .build()?;
 
     let variant_arg = mineskin_variant_arg(variant);
     let file_part = Part::bytes(normalized_png)

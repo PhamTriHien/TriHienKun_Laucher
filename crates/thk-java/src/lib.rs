@@ -264,6 +264,28 @@ mod tests {
                     let body = format!(
                         r#"[
                             {{
+                                "tag_name": "jdk-21.0.3-ea",
+                                "prerelease": true,
+                                "assets": [
+                                    {{
+                                        "name": "{asset_21_srv}",
+                                        "browser_download_url": "http://{addr}/dl/ea-{asset_21_srv}",
+                                        "digest": "sha256:{expected_sha}",
+                                        "size": 198765432
+                                    }}
+                                ]
+                            }},
+                            {{
+                                "tag_name": "jdk-21.0.3-unhashed",
+                                "assets": [
+                                    {{
+                                        "name": "{asset_21_srv}",
+                                        "browser_download_url": "http://{addr}/dl/unhashed-{asset_21_srv}",
+                                        "size": 198765432
+                                    }}
+                                ]
+                            }},
+                            {{
                                 "tag_name": "jdk-21.0.2",
                                 "assets": [
                                     {{
@@ -403,6 +425,13 @@ mod tests {
         assert!(ld8.contains("aarch64"));
         assert!(ld8.contains("jli"));
         assert!(ld8.contains("server"));
+
+        assert!(scanner::is_32bit_jvm_output(
+            "java version \"1.8.0_401\"\nJava(TM) SE Runtime Environment\nJava HotSpot(TM) Client VM (build 25.401-b10, mixed mode)"
+        ));
+        assert!(!scanner::is_32bit_jvm_output(
+            "openjdk version \"25\" 2025-09-16\nOpenJDK Runtime Environment\nOpenJDK 64-Bit Server VM (build 25+36, mixed mode)"
+        ));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

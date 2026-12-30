@@ -287,11 +287,62 @@ where
     }
 
     let payload = decode_mod_sync_key(key_str)?;
+    let progress_cb = Arc::new(on_progress);
     let transport = connect_ftp_transport(&payload, opts.offline_local_only, &cancel).await?;
-    let res =
-        sync_mods_over_transport(mods_dir, &payload, &transport, opts, &cancel, on_progress).await;
+    let is_lan = matches!(transport, ConnectedTransport::DirectLan { .. });
+    let cb_primary = Arc::clone(&progress_cb);
+    let res = sync_mods_over_transport(
+        mods_dir,
+        &payload,
+        &transport,
+        opts.clone(),
+        &cancel,
+        move |p| cb_primary(p),
+    )
+    .await;
     transport.stop();
-    res
+
+    match res {
+        Ok(report) => Ok(report),
+        Err(ThkError::Cancelled) => Err(ThkError::Cancelled),
+        Err(err)
+            if is_lan
+                && !opts.offline_local_only
+                && payload.p2p_addr.is_some()
+                && !cancel.is_cancelled() =>
+        {
+            tracing::warn!(
+                %err,
+                "Direct LAN FTP mod sync failed; falling back to Internet P2P tunnel"
+            );
+            let Some(ref p2p_addr) = payload.p2p_addr else {
+                return Err(err);
+            };
+            let started = Instant::now();
+            let proxy = FtpTunnelProxy::start(p2p_addr.clone(), false, cancel.clone()).await?;
+            let rtt_ms = u32::try_from(started.elapsed().as_millis())
+                .unwrap_or(u32::MAX)
+                .max(1);
+            let p2p_transport = ConnectedTransport::InternetP2p {
+                control_addr: proxy.local_control_addr,
+                proxy,
+                rtt_ms,
+            };
+            let cb_fallback = Arc::clone(&progress_cb);
+            let fallback_res = sync_mods_over_transport(
+                mods_dir,
+                &payload,
+                &p2p_transport,
+                opts,
+                &cancel,
+                move |p| cb_fallback(p),
+            )
+            .await;
+            p2p_transport.stop();
+            fallback_res
+        }
+        Err(err) => Err(err),
+    }
 }
 
 async fn sync_mods_over_transport<F>(
@@ -367,6 +418,7 @@ where
         });
     }
 
+    sweep_stale_ftpsync_staging_dirs(mods_dir);
     let short_id: String = payload
         .sync_id
         .chars()
@@ -856,15 +908,43 @@ where
     Ok(part_path)
 }
 
+fn sweep_stale_ftpsync_staging_dirs(mods_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(mods_dir) else {
+        return;
+    };
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(Duration::from_secs(24 * 3600))
+    else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(".thk-ftpsync-") {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .is_some_and(|mtime| mtime < cutoff);
+        if is_stale {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
 fn move_staged_file(src: &Path, dst: &Path) -> ThkResult<()> {
     if dst.exists() {
-        std::fs::remove_file(dst)?;
+        thk_core::remove_file_with_retry_sync(dst)?;
     }
-    match std::fs::rename(src, dst) {
+    match thk_core::rename_with_retry_sync(src, dst) {
         Ok(()) => Ok(()),
         Err(_) => {
             std::fs::copy(src, dst)?;
-            let _ = std::fs::remove_file(src);
+            let _ = thk_core::remove_file_with_retry_sync(src);
             Ok(())
         }
     }
@@ -886,9 +966,9 @@ fn commit_sync_plan_blocking(
         let to_path = SafePath::resolve_child(mods_dir, to_valid)?;
         if from_path.is_file() {
             if to_path.exists() {
-                std::fs::remove_file(&to_path)?;
+                thk_core::remove_file_with_retry_sync(&to_path)?;
             }
-            std::fs::rename(&from_path, &to_path)?;
+            thk_core::rename_with_retry_sync(&from_path, &to_path)?;
         }
     }
 
@@ -899,7 +979,7 @@ fn commit_sync_plan_blocking(
             if let Ok(valid_twin) = SafePath::validate_single_name(&twin_name) {
                 if let Ok(twin_path) = SafePath::resolve_child(mods_dir, valid_twin) {
                     if twin_path.is_file() {
-                        std::fs::remove_file(&twin_path)?;
+                        thk_core::remove_file_with_retry_sync(&twin_path)?;
                     }
                 }
             }
@@ -912,7 +992,7 @@ fn commit_sync_plan_blocking(
         let del_path = SafePath::resolve_child(mods_dir, valid_del)?;
         if let Ok(meta) = std::fs::symlink_metadata(&del_path) {
             if !meta.file_type().is_symlink() && meta.is_file() {
-                std::fs::remove_file(&del_path)?;
+                thk_core::remove_file_with_retry_sync(&del_path)?;
             }
         }
     }

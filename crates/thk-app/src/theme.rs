@@ -66,40 +66,62 @@ pub fn readable_accent_ink(color: Color32, dark_mode: bool) -> Color32 {
     }
 }
 
+fn windows_fonts_dir() -> std::path::PathBuf {
+    let win_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    win_root.join("Fonts")
+}
+
 pub fn install_unicode_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
-    let candidates: &[&str] = if cfg!(target_os = "windows") {
-        &[
-            r"C:\Windows\Fonts\seguisb.ttf",
-            r"C:\Windows\Fonts\segoeui.ttf",
-            r"C:\Windows\Fonts\arial.ttf",
+    let candidates: Vec<std::path::PathBuf> = if cfg!(target_os = "windows") {
+        let fonts_dir = windows_fonts_dir();
+        vec![
+            fonts_dir.join("seguisb.ttf"),
+            fonts_dir.join("segoeui.ttf"),
+            fonts_dir.join("arial.ttf"),
         ]
     } else if cfg!(target_os = "macos") {
-        &[
+        [
             "/System/Library/Fonts/SFNS.ttf",
             "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
             "/System/Library/Fonts/Supplemental/Arial.ttf",
         ]
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .collect()
     } else if cfg!(target_os = "android") {
-        &[
+        [
             "/system/fonts/Roboto-Medium.ttf",
             "/system/fonts/Roboto-Regular.ttf",
             "/system/fonts/RobotoStatic-Regular.ttf",
         ]
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .collect()
     } else {
-        &[
+        [
             "/usr/share/fonts/truetype/noto/NotoSans-Medium.ttf",
             "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
             "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+            "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
         ]
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .collect()
     };
 
     let mut installed_any = false;
-    for path_str in candidates {
-        let p = Path::new(path_str);
+    for p in &candidates {
         if let Ok(bytes) = std::fs::read(p) {
             fonts.font_data.insert(
                 "thk_gaming_ui".to_owned(),
@@ -120,27 +142,36 @@ pub fn install_unicode_fonts(ctx: &egui::Context) {
         }
     }
 
-    let mono_candidates: &[&str] = if cfg!(target_os = "windows") {
-        &[
-            r"C:\Windows\Fonts\CascadiaMono.ttf",
-            r"C:\Windows\Fonts\consola.ttf",
+    let mono_candidates: Vec<std::path::PathBuf> = if cfg!(target_os = "windows") {
+        let fonts_dir = windows_fonts_dir();
+        vec![
+            fonts_dir.join("CascadiaMono.ttf"),
+            fonts_dir.join("consola.ttf"),
         ]
     } else if cfg!(target_os = "macos") {
-        &[
+        [
             "/System/Library/Fonts/SFNSMono.ttf",
             "/System/Library/Fonts/Menlo.ttc",
         ]
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .collect()
     } else if cfg!(target_os = "android") {
-        &["/system/fonts/DroidSansMono.ttf"]
+        vec![std::path::PathBuf::from("/system/fonts/DroidSansMono.ttf")]
     } else {
-        &[
+        [
             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
             "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+            "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+            "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf",
         ]
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .collect()
     };
 
-    for path_str in mono_candidates {
-        if let Ok(bytes) = std::fs::read(Path::new(path_str)) {
+    for p in &mono_candidates {
+        if let Ok(bytes) = std::fs::read(p) {
             fonts.font_data.insert(
                 "thk_gaming_mono".to_owned(),
                 Arc::new(FontData::from_owned(bytes)),

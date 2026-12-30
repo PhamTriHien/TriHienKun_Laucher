@@ -190,6 +190,24 @@ impl Drop for TempInstallCleanupGuard {
     }
 }
 
+pub(crate) async fn rename_dir_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    const MAX_ATTEMPTS: usize = 15;
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+    let mut attempt = 0;
+    loop {
+        match tokio::fs::rename(src, dst).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                attempt += 1;
+                if attempt >= MAX_ATTEMPTS || !thk_core::is_transient_fs_lock_error(&err) {
+                    return Err(err);
+                }
+                tokio::time::sleep(RETRY_DELAY).await;
+            }
+        }
+    }
+}
+
 pub async fn install_distro_package<F>(
     downloader: &DownloadManager,
     runtimes_dir: &Path,
@@ -295,7 +313,15 @@ where
             pkg.distro.display_name()
         ))
     })?;
-    probe_java_binary(&staging_bin, true)?;
+    let staged_info = probe_java_binary(&staging_bin, true)?;
+    if staged_info.major_version < pkg.major_version {
+        return Err(ThkError::Java(format!(
+            "Extracted {} archive provides Java {}, expected Java {}+",
+            pkg.distro.display_name(),
+            staged_info.major_version,
+            pkg.major_version
+        )));
+    }
 
     if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
         return Err(ThkError::Cancelled);
@@ -304,15 +330,15 @@ where
     let backup_dir = if dest_dir.exists() {
         let bkp =
             SafePath::resolve_child(runtimes_dir, format!(".thk-jre-backup-{}", Uuid::new_v4()))?;
-        tokio::fs::rename(&dest_dir, &bkp).await?;
+        rename_dir_with_retry(&dest_dir, &bkp).await?;
         Some(bkp)
     } else {
         None
     };
 
-    if let Err(rename_err) = tokio::fs::rename(&staging_dir, &dest_dir).await {
+    if let Err(rename_err) = rename_dir_with_retry(&staging_dir, &dest_dir).await {
         if let Some(ref bkp) = backup_dir {
-            let _ = tokio::fs::rename(bkp, &dest_dir).await;
+            let _ = rename_dir_with_retry(bkp, &dest_dir).await;
         }
         return Err(ThkError::Io(rename_err));
     }
@@ -346,29 +372,75 @@ where
         .into_iter()
         .filter(|&m| m >= required_major)
         .collect();
+    if candidate_majors.is_empty() {
+        return Err(ThkError::Java(format!(
+            "No compatible native JRE distribution found for Java {required_major}"
+        )));
+    }
+
+    let progress_cb = std::sync::Arc::new(on_progress);
+    let mut last_err: Option<ThkError> = None;
 
     for distro in [JavaDistroKind::Adoptium, JavaDistroKind::Azul] {
-        if let Ok(mut pkgs) = fetch_available_distro_packages(downloader, distro).await {
-            pkgs.sort_by_key(|p| p.major_version);
-            if let Some(chosen) = pkgs
-                .into_iter()
-                .find(|p| candidate_majors.contains(&p.major_version))
-            {
-                return install_distro_package(
-                    downloader,
-                    runtimes_dir,
-                    &chosen,
-                    cancel,
-                    on_progress,
-                )
-                .await;
+        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err(ThkError::Cancelled);
+        }
+        let pkgs_res = match distro {
+            JavaDistroKind::Adoptium => {
+                fetch_adoptium_packages_for_majors(downloader, &candidate_majors).await
+            }
+            JavaDistroKind::Azul => {
+                fetch_azul_packages_for_majors(downloader, &candidate_majors).await
+            }
+            _ => continue,
+        };
+        match pkgs_res {
+            Ok(mut pkgs) => {
+                pkgs.sort_by_key(|p| p.major_version);
+                for chosen in pkgs
+                    .into_iter()
+                    .filter(|p| candidate_majors.contains(&p.major_version))
+                {
+                    let cb = std::sync::Arc::clone(&progress_cb);
+                    match install_distro_package(
+                        downloader,
+                        runtimes_dir,
+                        &chosen,
+                        cancel.clone(),
+                        move |p| cb(p),
+                    )
+                    .await
+                    {
+                        Ok(inst) => return Ok(inst),
+                        Err(ThkError::Cancelled) => return Err(ThkError::Cancelled),
+                        Err(err) => {
+                            tracing::warn!(
+                                %err,
+                                distro = distro.display_name(),
+                                major = chosen.major_version,
+                                "Fallback JRE installation failed; trying next distribution"
+                            );
+                            last_err = Some(err);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    distro = distro.display_name(),
+                    "Fallback JRE catalog lookup failed; trying next distribution"
+                );
+                last_err = Some(err);
             }
         }
     }
 
-    Err(ThkError::Java(format!(
-        "No compatible native JRE distribution found for Java {required_major}"
-    )))
+    Err(last_err.unwrap_or_else(|| {
+        ThkError::Java(format!(
+            "No compatible native JRE distribution found for Java {required_major}"
+        ))
+    }))
 }
 
 #[derive(Deserialize)]
@@ -393,6 +465,13 @@ struct AdoptiumPackage {
 async fn fetch_adoptium_packages(
     downloader: &DownloadManager,
 ) -> ThkResult<Vec<DistroReleasePackage>> {
+    fetch_adoptium_packages_for_majors(downloader, &SUPPORTED_JAVA_MAJORS).await
+}
+
+async fn fetch_adoptium_packages_for_majors(
+    downloader: &DownloadManager,
+    majors: &[u32],
+) -> ThkResult<Vec<DistroReleasePackage>> {
     let os = if cfg!(target_os = "windows") {
         "windows"
     } else if cfg!(target_os = "macos") {
@@ -407,7 +486,7 @@ async fn fetch_adoptium_packages(
     };
 
     let mut out = Vec::new();
-    for major in SUPPORTED_JAVA_MAJORS {
+    for &major in majors {
         let url = format!(
             "https://api.adoptium.net/v3/assets/latest/{major}/hotspot?architecture={arch}&image_type=jre&os={os}&vendor=eclipse"
         );
@@ -444,6 +523,13 @@ struct AzulPkgDetail {
 }
 
 async fn fetch_azul_packages(downloader: &DownloadManager) -> ThkResult<Vec<DistroReleasePackage>> {
+    fetch_azul_packages_for_majors(downloader, &SUPPORTED_JAVA_MAJORS).await
+}
+
+async fn fetch_azul_packages_for_majors(
+    downloader: &DownloadManager,
+    majors: &[u32],
+) -> ThkResult<Vec<DistroReleasePackage>> {
     let os = if cfg!(target_os = "windows") {
         "windows"
     } else if cfg!(target_os = "macos") {
@@ -463,9 +549,9 @@ async fn fetch_azul_packages(downloader: &DownloadManager) -> ThkResult<Vec<Dist
     };
 
     let mut out = Vec::new();
-    for major in SUPPORTED_JAVA_MAJORS {
+    for &major in majors {
         let url = format!(
-            "https://api.azul.com/metadata/v1/zulu/packages/?java_version={major}&os={os}&{arch_query}&archive_type={ext}&java_package_type=jre&javafx_bundled=false&latest=true&release_status=ga&availability_types=CA&page=1&page_size=1"
+            "https://api.azul.com/metadata/v1/zulu/packages/?java_version={major}&os={os}&{arch_query}&archive_type={ext}&java_package_type=jre&javafx_bundled=false&crac_supported=false&latest=true&release_status=ga&availability_types=CA&page=1&page_size=1"
         );
         if let Ok(pkgs) = downloader.get_json::<Vec<AzulPkg>>(&url).await {
             if let Some(first) = pkgs.into_iter().next() {
@@ -503,6 +589,10 @@ async fn fetch_azul_packages(downloader: &DownloadManager) -> ThkResult<Vec<Dist
 #[derive(Deserialize)]
 struct GhRelease {
     tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
     assets: Vec<GhAsset>,
 }
 
@@ -511,6 +601,8 @@ struct GhAsset {
     name: String,
     browser_download_url: String,
     size: u64,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 pub(crate) fn parse_sha256_sidecar_text(raw: &str) -> Option<String> {
@@ -797,9 +889,12 @@ pub(crate) async fn fetch_graalvm_packages_from_api(
     };
 
     let base = releases_base_url.trim_end_matches('/');
-    let mut releases: Vec<GhRelease> = downloader
+    let mut raw_page1: Vec<GhRelease> = downloader
         .get_json(&format!("{base}?per_page=100&page=1"))
         .await?;
+    let page1_full = raw_page1.len() >= 100;
+    raw_page1.retain(|rel| !rel.draft && !rel.prerelease);
+    let mut releases = raw_page1;
 
     let target_majors: Vec<u32> = match filter_major {
         Some(major) => vec![major],
@@ -815,11 +910,12 @@ pub(crate) async fn fetch_graalvm_packages_from_api(
         })
     });
 
-    if !has_all_majors && releases.len() >= 100 {
+    if !has_all_majors && page1_full {
         if let Ok(mut page2) = downloader
             .get_json::<Vec<GhRelease>>(&format!("{base}?per_page=100&page=2"))
             .await
         {
+            page2.retain(|rel| !rel.draft && !rel.prerelease);
             releases.append(&mut page2);
         }
     }
@@ -831,24 +927,40 @@ pub(crate) async fn fetch_graalvm_packages_from_api(
         'rel: for rel in &releases {
             for asset in &rel.assets {
                 if asset.name.starts_with(&prefix) && asset.name.ends_with(&suffix) {
-                    let sha_asset_name = format!("{}.sha256", asset.name);
-                    let mut sha256 = None;
-                    if let Some(sha_asset) = rel.assets.iter().find(|a| a.name == sha_asset_name) {
-                        if let Ok(bytes) =
-                            downloader.get_bytes(&sha_asset.browser_download_url).await
+                    let mut sha256 = asset
+                        .digest
+                        .as_deref()
+                        .and_then(|d| d.strip_prefix("sha256:"))
+                        .and_then(parse_sha256_sidecar_text);
+                    if sha256.is_none() {
+                        let sha_asset_name = format!("{}.sha256", asset.name);
+                        if let Some(sha_asset) =
+                            rel.assets.iter().find(|a| a.name == sha_asset_name)
                         {
-                            if let Ok(txt) = std::str::from_utf8(&bytes) {
-                                sha256 = parse_sha256_sidecar_text(txt);
+                            if let Ok(bytes) =
+                                downloader.get_bytes(&sha_asset.browser_download_url).await
+                            {
+                                if let Ok(txt) = std::str::from_utf8(&bytes) {
+                                    sha256 = parse_sha256_sidecar_text(txt);
+                                }
                             }
                         }
                     }
+                    let Some(verified_sha) = sha256 else {
+                        tracing::warn!(
+                            tag = %rel.tag_name,
+                            asset = %asset.name,
+                            "Skipping GraalVM release asset without verified SHA-256 checksum"
+                        );
+                        continue;
+                    };
                     out.push(DistroReleasePackage {
                         distro: JavaDistroKind::GraalVm,
                         major_version: major,
                         release_name: rel.tag_name.clone(),
                         download_url: asset.browser_download_url.clone(),
                         file_name: asset.name.clone(),
-                        sha256,
+                        sha256: Some(verified_sha),
                         size_bytes: Some(asset.size),
                     });
                     break 'rel;

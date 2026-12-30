@@ -10,6 +10,24 @@ use tokio_util::sync::CancellationToken;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+fn create_file_with_retry(path: &Path) -> io::Result<File> {
+    const MAX_ATTEMPTS: usize = 10;
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+    let mut attempt = 0;
+    loop {
+        match File::create(path) {
+            Ok(file) => return Ok(file),
+            Err(err) => {
+                attempt += 1;
+                if attempt >= MAX_ATTEMPTS || !crate::downloader::is_transient_fs_lock_error(&err) {
+                    return Err(err);
+                }
+                std::thread::sleep(RETRY_DELAY);
+            }
+        }
+    }
+}
+
 pub fn extract_zip_safe(zip_path: &Path, dest_dir: &Path) -> ThkResult<Vec<PathBuf>> {
     extract_zip_filtered(zip_path, dest_dir, |_| true)
 }
@@ -19,6 +37,18 @@ pub fn extract_zip_cancellable(
     dest_dir: &Path,
     cancel: Option<&CancellationToken>,
 ) -> ThkResult<Vec<PathBuf>> {
+    extract_zip_cancellable_filtered(zip_path, dest_dir, cancel, |_| true)
+}
+
+pub fn extract_zip_cancellable_filtered<F>(
+    zip_path: &Path,
+    dest_dir: &Path,
+    cancel: Option<&CancellationToken>,
+    mut filter: F,
+) -> ThkResult<Vec<PathBuf>>
+where
+    F: FnMut(&str) -> bool,
+{
     check_cancelled(cancel)?;
     fs::create_dir_all(dest_dir)?;
     let file = File::open(zip_path)?;
@@ -35,6 +65,10 @@ pub fn extract_zip_cancellable(
                     .unwrap_or_else(|_| PathBuf::from("<invalid-zip-entry>")),
             )
         })?;
+        let rel_str = enclosed.to_string_lossy().replace('\\', "/");
+        if !filter(&rel_str) {
+            continue;
+        }
         let target = SafePath::resolve_child(dest_dir, &enclosed)?;
         if entry.is_dir() {
             fs::create_dir_all(&target)?;
@@ -42,7 +76,7 @@ pub fn extract_zip_cancellable(
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let mut out = File::create(&target)?;
+            let mut out = create_file_with_retry(&target)?;
             copy_cancellable(&mut entry, &mut out, cancel)?;
             out.flush()?;
             apply_unix_permissions(&target, entry.unix_mode());
@@ -88,7 +122,7 @@ where
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let mut out = File::create(&target)?;
+            let mut out = create_file_with_retry(&target)?;
             io::copy(&mut entry, &mut out)?;
             out.flush()?;
             apply_unix_permissions(&target, entry.unix_mode());
@@ -147,7 +181,7 @@ pub fn extract_zip_prefix_cancellable(
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let mut out = File::create(&target)?;
+            let mut out = create_file_with_retry(&target)?;
             copy_cancellable(&mut entry, &mut out, cancel)?;
             out.flush()?;
             extracted.push(target);
@@ -264,6 +298,7 @@ fn extract_tar_reader_cancellable<R: Read>(
     fs::create_dir_all(dest_dir)?;
     let mut archive = Archive::new(reader);
     let mut extracted = Vec::new();
+    let mut pending_hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
     #[cfg(unix)]
     let mut pending_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
 
@@ -273,6 +308,11 @@ fn extract_tar_reader_cancellable<R: Read>(
         let rel_path = entry.path()?.into_owned();
         let entry_type = entry.header().entry_type();
         if entry_type.is_hard_link() {
+            if let Some(link_dest) = entry.link_name()? {
+                let target = SafePath::resolve_child(dest_dir, &rel_path)?;
+                let link_source = SafePath::resolve_child(dest_dir, &link_dest)?;
+                pending_hardlinks.push((link_source, target));
+            }
             continue;
         }
         if entry_type.is_symlink() {
@@ -292,7 +332,7 @@ fn extract_tar_reader_cancellable<R: Read>(
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let mut out = File::create(&target)?;
+            let mut out = create_file_with_retry(&target)?;
             copy_cancellable(&mut entry, &mut out, cancel)?;
             out.flush()?;
             if let Ok(mode) = entry.header().mode() {
@@ -300,6 +340,32 @@ fn extract_tar_reader_cancellable<R: Read>(
             }
             extracted.push(target);
         }
+    }
+
+    for (link_source, target) in pending_hardlinks {
+        check_cancelled(cancel)?;
+        let src_meta = fs::symlink_metadata(&link_source).map_err(|e| {
+            ThkError::InvalidInput(format!(
+                "TAR hardlink target missing ({}): {e}",
+                link_source.display()
+            ))
+        })?;
+        if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+            return Err(ThkError::InvalidInput(format!(
+                "TAR hardlink target is not a regular file: {}",
+                link_source.display()
+            )));
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if target.exists() {
+            let _ = fs::remove_file(&target);
+        }
+        if fs::hard_link(&link_source, &target).is_err() {
+            fs::copy(&link_source, &target)?;
+        }
+        extracted.push(target);
     }
 
     #[cfg(unix)]

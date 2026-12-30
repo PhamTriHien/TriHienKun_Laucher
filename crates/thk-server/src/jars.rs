@@ -5,8 +5,9 @@ use std::path::Path;
 use std::process::Stdio;
 use thk_core::models::{DownloadProgress, LoaderType, ServerEngine};
 use thk_core::{DownloadManager, DownloadTask, SafePath, ThkError, ThkResult};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 const MOJANG_MANIFEST_URL: &str =
@@ -269,10 +270,13 @@ pub async fn list_supported_versions_for_engine(
         ServerEngine::Mohist => {
             let mut resp: ProjectVersionsResp = downloader.get_json(MOHIST_API_BASE).await?;
             resp.versions.reverse();
+            let sem = std::sync::Arc::new(Semaphore::new(6));
             let mut set = JoinSet::new();
             for (idx, ver) in resp.versions.into_iter().enumerate() {
                 let dl = downloader.clone();
+                let sem_c = std::sync::Arc::clone(&sem);
                 set.spawn(async move {
+                    let _permit = sem_c.acquire_owned().await.ok();
                     let builds_url = format!("{MOHIST_API_BASE}/{ver}/builds");
                     let has_builds = dl
                         .get_json::<MohistBuildsResp>(&builds_url)
@@ -442,11 +446,12 @@ where
             let dl_url = format!("{PURPUR_API_BASE}/{clean_mc}/latest/download");
             let jar_name = format!("purpur-{clean_mc}.jar");
             let dest = SafePath::resolve_child(server_dir, &jar_name)?;
-            let mut task = DownloadTask::new(dl_url, dest);
+            let mut task = DownloadTask::new(dl_url, dest.clone());
             task.force_overwrite = true;
             downloader
                 .download_batch("server-jar", vec![task], 1, None, on_progress)
                 .await?;
+            verify_downloaded_jar_zip_magic(&dest, "Purpur")?;
             Ok(jar_name)
         }
         ServerEngine::Fabric => {
@@ -467,11 +472,12 @@ where
             );
             let jar_name = format!("fabric-server-{clean_mc}.jar");
             let dest = SafePath::resolve_child(server_dir, &jar_name)?;
-            let mut task = DownloadTask::new(dl_url, dest);
+            let mut task = DownloadTask::new(dl_url, dest.clone());
             task.force_overwrite = true;
             downloader
                 .download_batch("server-jar", vec![task], 1, None, on_progress)
                 .await?;
+            verify_downloaded_jar_zip_magic(&dest, "Fabric")?;
             Ok(jar_name)
         }
         ServerEngine::Mohist => {
@@ -501,12 +507,13 @@ where
             let (asset, arclight_loader) = select_arclight_release_asset(releases, clean_mc)?;
             let jar_name = format!("arclight-{clean_mc}.jar");
             let dest = SafePath::resolve_child(server_dir, &jar_name)?;
-            let mut task = DownloadTask::new(asset.browser_download_url, dest);
+            let mut task = DownloadTask::new(asset.browser_download_url, dest.clone());
             task.expected_size = asset.size;
             task.force_overwrite = true;
             downloader
                 .download_batch("server-jar", vec![task], 1, None, on_progress)
                 .await?;
+            verify_downloaded_jar_zip_magic(&dest, "Arclight")?;
             if let Ok(marker) = SafePath::resolve_child(server_dir, ".thk-arclight-loader") {
                 let _ = tokio::fs::write(marker, arclight_loader).await;
             }
@@ -549,6 +556,7 @@ where
             install_forge_server(
                 downloader,
                 clean_mc,
+                loader_version,
                 server_dir,
                 java_executable,
                 on_progress,
@@ -559,6 +567,7 @@ where
             install_neoforge_server(
                 downloader,
                 clean_mc,
+                loader_version,
                 server_dir,
                 java_executable,
                 on_progress,
@@ -705,9 +714,25 @@ fn sponge_version_sort_key(ver: &str) -> (Vec<u32>, u8, u32) {
     (nums, pre_rank, pre_num)
 }
 
+fn verify_downloaded_jar_zip_magic(path: &Path, label: &str) -> ThkResult<()> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut magic = [0u8; 4];
+    let ok = file.read_exact(&mut magic).is_ok() && magic == [b'P', b'K', 0x03, 0x04];
+    drop(file);
+    if !ok {
+        let _ = std::fs::remove_file(path);
+        return Err(ThkError::Loader(format!(
+            "Downloaded {label} server JAR is invalid or corrupted (not a valid JAR archive)"
+        )));
+    }
+    Ok(())
+}
+
 async fn install_forge_server<F>(
     downloader: &DownloadManager,
     mc_version: &str,
+    preferred_loader_ver: Option<&str>,
     server_dir: &Path,
     java_executable: &Path,
     on_progress: F,
@@ -715,7 +740,19 @@ async fn install_forge_server<F>(
 where
     F: Fn(DownloadProgress) + Send + Sync + 'static,
 {
-    let forge_ver = resolve_latest_forge_version(downloader, mc_version).await?;
+    let forge_ver = match preferred_loader_ver
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(req) => {
+            let clean = SafePath::validate_single_name(req)?;
+            clean
+                .strip_prefix(&format!("{mc_version}-"))
+                .unwrap_or(clean)
+                .to_string()
+        }
+        None => resolve_latest_forge_version(downloader, mc_version).await?,
+    };
     let full_coord = format!("{mc_version}-{forge_ver}");
     let installer_name = format!("forge-{full_coord}-installer.jar");
     let installer_url = format!("{FORGE_MAVEN_BASE}/{full_coord}/{installer_name}");
@@ -779,6 +816,7 @@ where
 async fn install_neoforge_server<F>(
     downloader: &DownloadManager,
     mc_version: &str,
+    preferred_loader_ver: Option<&str>,
     server_dir: &Path,
     java_executable: &Path,
     on_progress: F,
@@ -786,8 +824,21 @@ async fn install_neoforge_server<F>(
 where
     F: Fn(DownloadProgress) + Send + Sync + 'static,
 {
-    let (artifact_group_path, nf_ver) =
-        resolve_latest_neoforge_version(downloader, mc_version).await?;
+    let (artifact_group_path, nf_ver) = match preferred_loader_ver
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(req) => {
+            let clean = SafePath::validate_single_name(req)?;
+            let grp = if mc_version == "1.20.1" {
+                "net/neoforged/forge"
+            } else {
+                "net/neoforged/neoforge"
+            };
+            (grp, clean.to_string())
+        }
+        None => resolve_latest_neoforge_version(downloader, mc_version).await?,
+    };
     let artifact_name = if mc_version == "1.20.1" {
         "forge"
     } else {
@@ -849,6 +900,7 @@ where
 
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
+    cmd.kill_on_drop(true);
 
     let mut child = cmd.spawn()?;
     let stdout_opt = child.stdout.take();
@@ -857,8 +909,11 @@ where
     let out_fut = async {
         let mut last = String::new();
         if let Some(out) = stdout_opt {
-            let mut lines = BufReader::new(out).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(out);
+            let mut line_buf = Vec::with_capacity(512);
+            while let Some(line) =
+                crate::manager::read_server_lossy_line(&mut reader, &mut line_buf).await
+            {
                 if !line.trim().is_empty() {
                     last = line.trim().to_string();
                     on_progress(DownloadProgress {
@@ -880,8 +935,11 @@ where
     let err_fut = async {
         let mut buf = Vec::new();
         if let Some(err) = stderr_opt {
-            let mut lines = BufReader::new(err).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(err);
+            let mut line_buf = Vec::with_capacity(512);
+            while let Some(line) =
+                crate::manager::read_server_lossy_line(&mut reader, &mut line_buf).await
+            {
                 if !line.trim().is_empty() {
                     if buf.len() >= 12 {
                         buf.remove(0);
@@ -893,8 +951,23 @@ where
         buf.join(" | ")
     };
 
-    let (last_out, stderr_tail) = tokio::join!(out_fut, err_fut);
-    let status = child.wait().await?;
+    let io_and_wait = async {
+        let (last_out, stderr_tail) = tokio::join!(out_fut, err_fut);
+        let status = child.wait().await?;
+        Ok::<_, ThkError>((status, last_out, stderr_tail))
+    };
+
+    let (status, last_out, stderr_tail) =
+        match tokio::time::timeout(std::time::Duration::from_secs(300), io_and_wait).await {
+            Ok(res) => res?,
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
+                return Err(ThkError::Loader(
+                    "Server installer timed out after 300s".into(),
+                ));
+            }
+        };
     if !status.success() {
         return Err(ThkError::Loader(format!(
             "Server installer exited with {status}: {stderr_tail} {last_out}"
@@ -907,6 +980,45 @@ async fn resolve_latest_forge_version(
     downloader: &DownloadManager,
     mc_version: &str,
 ) -> ThkResult<String> {
+    if let Ok(promos) = downloader
+        .get_json::<ForgePromosResp>(FORGE_PROMOS_URL)
+        .await
+    {
+        if let Some(rec) = promos.promos.get(&format!("{mc_version}-recommended")) {
+            return Ok(rec.clone());
+        }
+        if let Some(lat) = promos.promos.get(&format!("{mc_version}-latest")) {
+            return Ok(lat.clone());
+        }
+    }
+
+    if let Ok(xml_bytes) = downloader
+        .get_bytes(&format!("{FORGE_MAVEN_BASE}/maven-metadata.xml"))
+        .await
+    {
+        let xml = String::from_utf8_lossy(&xml_bytes);
+        let re = Regex::new(r"<version>([^<]+)</version>").expect("valid xml tag regex");
+        let prefix = format!("{mc_version}-");
+        if let Some(last_ver) = re
+            .captures_iter(&xml)
+            .filter_map(|c| {
+                let full = c[1].trim();
+                let rest = full.strip_prefix(&prefix)?;
+                if rest.is_empty() || !rest.as_bytes()[0].is_ascii_digit() {
+                    return None;
+                }
+                Some(
+                    rest.strip_suffix(&format!("-{mc_version}"))
+                        .unwrap_or(rest)
+                        .to_string(),
+                )
+            })
+            .last()
+        {
+            return Ok(last_ver);
+        }
+    }
+
     if let Ok(list) = downloader
         .get_json::<Vec<BmclForgeItem>>(&format!("{BMCL_FORGE_BASE}/{mc_version}"))
         .await
@@ -927,13 +1039,6 @@ async fn resolve_latest_forge_version(
         }
     }
 
-    let promos: ForgePromosResp = downloader.get_json(FORGE_PROMOS_URL).await?;
-    if let Some(rec) = promos.promos.get(&format!("{mc_version}-recommended")) {
-        return Ok(rec.clone());
-    }
-    if let Some(lat) = promos.promos.get(&format!("{mc_version}-latest")) {
-        return Ok(lat.clone());
-    }
     Err(ThkError::Loader(format!(
         "No Forge version found for Minecraft {mc_version}"
     )))

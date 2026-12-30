@@ -236,6 +236,13 @@ fn render_launcher_update_section(
                         );
                     }
                 }
+                ui.add_space(6.0);
+                if danger_icon_button(ui, VectorIcon::Close, app.i18n.tr("Hủy tải", "Cancel"))
+                    .clicked()
+                {
+                    app.click_sfx();
+                    app.cancel_app_update_download();
+                }
             } else if app.updater.downloaded_file.is_some() {
                 let ready_msg = if let Some(deadline) = app.updater.auto_apply_deadline {
                     let secs = deadline
@@ -295,6 +302,18 @@ fn render_launcher_update_section(
                     {
                         app.click_sfx();
                         app.stop_active_sessions_for_update();
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    if app.updater.last_error
+                        && secondary_icon_button(
+                            ui,
+                            VectorIcon::Folder,
+                            app.i18n.tr("Mở thư mục bản cập nhật", "Open Update Folder"),
+                        )
+                        .clicked()
+                    {
+                        app.click_sfx();
+                        app.open_updates_folder();
                     }
                 });
             } else {
@@ -401,6 +420,17 @@ fn render_modpack_update_section(
                 bounded_wrap_label(ui, RichText::new(details).size(11.8).weak(), inner_w);
             }
 
+            if let Some(err_txt) = app.git_pack_sync_errors.get(&item.target_key) {
+                if !syncing_this {
+                    ui.add_space(5.0);
+                    bounded_wrap_label(
+                        ui,
+                        RichText::new(err_txt).size(11.8).color(ACCENT_RED),
+                        inner_w,
+                    );
+                }
+            }
+
             ui.add_space(8.0);
             if syncing_this {
                 let task_prog = app.active_tasks.get("git-pack-sync").map(|t| &t.progress);
@@ -433,6 +463,13 @@ fn render_modpack_update_section(
                         ui.add_space(2.0);
                         bounded_wrap_label(ui, RichText::new(detail).size(11.2).weak(), inner_w);
                     }
+                }
+                ui.add_space(6.0);
+                if danger_icon_button(ui, VectorIcon::Close, app.i18n.tr("Hủy đồng bộ", "Cancel"))
+                    .clicked()
+                {
+                    app.click_sfx();
+                    app.cancel_git_pack_sync();
                 }
             } else if launcher_update_pending {
                 bounded_wrap_label(

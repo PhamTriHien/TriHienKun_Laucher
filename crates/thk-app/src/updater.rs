@@ -24,7 +24,7 @@ impl VerifiedUpdate {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateCheckCache {
     pub repo: String,
     pub current_version: String,
@@ -45,7 +45,7 @@ pub struct UpdateReleaseInfo {
     pub sha256sums_url: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum UpdateCheckOutcome {
     Available(UpdateReleaseInfo),
     UpToDate,
@@ -99,14 +99,27 @@ pub async fn check_latest_release_cached(
     let if_none_match = matching_cache.and_then(|c| c.etag.as_deref());
 
     let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
-    match downloader
+    let api_response = match downloader
         .get_json_conditional::<Vec<GithubLatestRelease>>(
             &api_url,
             &GITHUB_API_HEADERS,
             if_none_match,
         )
-        .await?
+        .await
     {
+        Ok(resp) => resp,
+        Err(err) if is_github_api_rate_limit_error(&err) => {
+            return match check_latest_release_via_html_redirect(downloader, repo, current_version)
+                .await
+            {
+                Ok(outcome) => Ok((outcome, matching_cache.cloned())),
+                Err(_) => Err(err),
+            };
+        }
+        Err(err) => return Err(err),
+    };
+
+    match api_response {
         ConditionalJsonResponse::NotModified => {
             if let Some(cached) = matching_cache {
                 return Ok((cached.outcome.clone(), Some(cached.clone())));
@@ -141,6 +154,107 @@ pub async fn check_latest_release_cached(
             ))
         }
     }
+}
+
+fn is_github_api_rate_limit_error(err: &ThkError) -> bool {
+    match err {
+        ThkError::InvalidInput(msg) => msg.contains("GitHub API rate limit"),
+        ThkError::Network(net_err) => net_err
+            .status()
+            .is_some_and(|s| matches!(s.as_u16(), 403 | 429)),
+        _ => false,
+    }
+}
+
+fn parse_tag_from_release_redirect_url(final_url: &str) -> Option<String> {
+    let without_frag = final_url.split(['?', '#']).next().unwrap_or(final_url);
+    let (_, after_marker) = without_frag.split_once("/releases/tag/")?;
+    let raw_tag = after_marker.trim_matches('/');
+    if raw_tag.is_empty() || raw_tag.contains('/') {
+        return None;
+    }
+    Some(raw_tag.replace("%2B", "+").replace("%2b", "+"))
+}
+
+async fn check_latest_release_via_html_redirect(
+    downloader: &DownloadManager,
+    repo: &str,
+    current_version: &str,
+) -> ThkResult<UpdateCheckOutcome> {
+    semver::Version::parse(current_version).map_err(|error| {
+        ThkError::InvalidInput(format!(
+            "Invalid update version '{current_version}': {error}"
+        ))
+    })?;
+
+    let latest_url = format!("https://github.com/{repo}/releases/latest");
+    let resp = downloader
+        .client()
+        .get(&latest_url)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(UpdateCheckOutcome::NoPublishedReleases);
+    }
+    if !resp.status().is_success() {
+        return Err(ThkError::InvalidInput(format!(
+            "GitHub release redirect check returned HTTP {}",
+            resp.status()
+        )));
+    }
+
+    let final_url = resp.url().as_str().to_string();
+    let Some(tag_name) = parse_tag_from_release_redirect_url(&final_url) else {
+        let stripped = final_url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(&final_url)
+            .trim_end_matches('/');
+        if stripped.ends_with("/releases") {
+            return Ok(UpdateCheckOutcome::NoPublishedReleases);
+        }
+        return Err(ThkError::InvalidInput(
+            "Unable to determine latest release tag from GitHub redirect".into(),
+        ));
+    };
+
+    let clean_remote = tag_name.trim().trim_start_matches(['v', 'V']);
+    semver::Version::parse(clean_remote).map_err(|error| {
+        ThkError::InvalidInput(format!("Invalid update version '{clean_remote}': {error}"))
+    })?;
+    if !is_newer_semver(clean_remote, current_version) {
+        return Ok(UpdateCheckOutcome::UpToDate);
+    }
+
+    let asset_name = expected_asset_name_for(std::env::consts::OS, std::env::consts::ARCH)
+        .ok_or_else(|| {
+            ThkError::InvalidInput(format!(
+                "Release {tag_name} has no update artifact for {} / {}",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            ))
+        })?;
+    let sums_url = format!("https://github.com/{repo}/releases/download/{tag_name}/SHA256SUMS.txt");
+    let sums_bytes = downloader.get_bytes(&sums_url).await?;
+    let sums_text = String::from_utf8_lossy(&sums_bytes);
+    let sha256 = extract_sha256_for_asset(&sums_text, asset_name).ok_or_else(|| {
+        ThkError::InvalidInput(format!(
+            "Asset '{asset_name}' not listed in SHA256SUMS.txt for {tag_name}"
+        ))
+    })?;
+
+    Ok(UpdateCheckOutcome::Available(UpdateReleaseInfo {
+        version: clean_remote.to_string(),
+        tag_name: tag_name.clone(),
+        html_url: format!("https://github.com/{repo}/releases/tag/{tag_name}"),
+        release_notes: String::new(),
+        asset_name: asset_name.to_string(),
+        asset_url: format!("https://github.com/{repo}/releases/download/{tag_name}/{asset_name}"),
+        asset_size: 0,
+        sha256: Some(sha256),
+        sha256sums_url: Some(sums_url),
+    }))
 }
 
 fn parse_releases_list(
@@ -410,17 +524,72 @@ pub fn apply_downloaded_update(update: &VerifiedUpdate) -> ThkResult<bool> {
                 let exe_dir = current_canon.parent().ok_or_else(|| {
                     ThkError::InvalidInput("Executable directory is missing.".into())
                 })?;
-                ensure_directory_writable(exe_dir)?;
+                let needs_elevation = match probe_directory_writable(exe_dir) {
+                    Ok(()) => false,
+                    Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => true,
+                    Err(err) => {
+                        return Err(ThkError::InvalidInput(format!(
+                            "Update directory is not writable ({}): {err}",
+                            exe_dir.display()
+                        )));
+                    }
+                };
                 let script_dir = update_file.parent().unwrap_or_else(|| Path::new("."));
                 let (script_path, config_path) =
                     prepare_windows_update(update, &current_exe, script_dir, std::process::id())?;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let ps_exe = resolve_windows_powershell();
+                if needs_elevation {
+                    let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
+                    let elevate_cmd = format!(
+                        "$ErrorActionPreference = 'Stop'; Start-Process -FilePath '{}' -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','{}','-ConfigPath','{}')",
+                        esc(&ps_exe),
+                        esc(&script_path),
+                        esc(&config_path),
+                    );
+                    let out = std::process::Command::new(&ps_exe)
+                        .env_remove("PSModulePath")
+                        .args([
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-WindowStyle",
+                            "Hidden",
+                            "-Command",
+                            &elevate_cmd,
+                        ])
+                        .stdin(std::process::Stdio::null())
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output()
+                        .map_err(|e| {
+                            if let Some(job_dir) = script_path.parent() {
+                                let _ = std::fs::remove_dir_all(job_dir);
+                            }
+                            ThkError::Process(format!(
+                                "Failed to request Administrator permission for update: {e}"
+                            ))
+                        })?;
+                    if !out.status.success() {
+                        if let Some(job_dir) = script_path.parent() {
+                            let _ = std::fs::remove_dir_all(job_dir);
+                        }
+                        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        return Err(ThkError::Process(if detail.is_empty() {
+                            "Administrator permission was declined; cannot update launcher inside a protected folder.".into()
+                        } else {
+                            format!("Administrator update launch failed: {detail}")
+                        }));
+                    }
+                    return Ok(true);
+                }
+
                 let error_log = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .open(config_path.with_extension("stderr.log"))?;
 
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                std::process::Command::new(resolve_windows_powershell())
+                std::process::Command::new(ps_exe)
                     .env_remove("PSModulePath")
                     .args([
                         "-NoProfile",
@@ -507,6 +676,7 @@ pub fn apply_downloaded_update(update: &VerifiedUpdate) -> ThkResult<bool> {
                 )));
             }
 
+            crate::release_single_instance_lock();
             match std::process::Command::new(&current_exe)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -660,26 +830,28 @@ pub fn cleanup_stale_update_cache(updates_dir: &Path, current_exe: Option<&Path>
 }
 
 #[cfg(not(target_os = "android"))]
-fn ensure_directory_writable(dir: &Path) -> ThkResult<()> {
+fn probe_directory_writable(dir: &Path) -> std::io::Result<()> {
     let probe = dir.join(format!(
         ".thk-write-probe-{}",
         uuid::Uuid::new_v4().simple()
     ));
-    match std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&probe)
-    {
-        Ok(file) => {
-            drop(file);
-            let _ = std::fs::remove_file(&probe);
-            Ok(())
-        }
-        Err(err) => Err(ThkError::InvalidInput(format!(
+        .open(&probe)?;
+    drop(file);
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+fn ensure_directory_writable(dir: &Path) -> ThkResult<()> {
+    probe_directory_writable(dir).map_err(|err| {
+        ThkError::InvalidInput(format!(
             "Update directory is not writable ({}): {err}",
             dir.display()
-        ))),
-    }
+        ))
+    })
 }
 
 #[cfg(windows)]
@@ -861,6 +1033,18 @@ mod tests {
         assert!(!is_newer_semver("1.0.0+build.2", "1.0.0+build.1"));
         assert!(!is_newer_semver("2.invalid.0", "1.0.0"));
         assert!(!is_newer_semver("2.0.0", "invalid"));
+        assert_eq!(
+            parse_tag_from_release_redirect_url(
+                "https://github.com/PhamTriHien/TriHienKun_Laucher/releases/tag/v1.0.28?foo=1"
+            ),
+            Some("v1.0.28".to_string())
+        );
+        assert_eq!(
+            parse_tag_from_release_redirect_url(
+                "https://github.com/PhamTriHien/TriHienKun_Laucher/releases"
+            ),
+            None
+        );
     }
 
     #[test]

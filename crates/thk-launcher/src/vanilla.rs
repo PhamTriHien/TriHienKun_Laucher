@@ -373,38 +373,22 @@ where
 
     if !native_jars.is_empty() {
         let nat_out = natives_dir.clone();
-        let boost_threads = if multicore_boost {
-            cores.clamp(2, 8).min(native_jars.len())
-        } else {
-            1
-        };
         tokio::task::spawn_blocking(move || -> ThkResult<()> {
-            let extract_one = |jar: &Path, out_dir: &Path| {
+            for jar in &native_jars {
                 if jar.is_file() {
-                    let _ = extract_zip_filtered(jar, out_dir, |entry_name| {
+                    if let Err(err) = extract_zip_filtered(jar, &nat_out, |entry_name| {
                         !entry_name.starts_with("META-INF/")
                             && (entry_name.ends_with(".dll")
                                 || entry_name.ends_with(".so")
                                 || entry_name.ends_with(".dylib")
                                 || entry_name.ends_with(".jnilib"))
-                    });
-                }
-            };
-            if boost_threads > 1 {
-                let chunk_size = native_jars.len().div_ceil(boost_threads).max(1);
-                std::thread::scope(|s| {
-                    for chunk in native_jars.chunks(chunk_size) {
-                        let out_ref = &nat_out;
-                        s.spawn(move || {
-                            for jar in chunk {
-                                extract_one(jar, out_ref);
-                            }
-                        });
+                    }) {
+                        tracing::warn!(
+                            jar = %jar.display(),
+                            %err,
+                            "Failed extracting native library archive"
+                        );
                     }
-                });
-            } else {
-                for jar in &native_jars {
-                    extract_one(jar, &nat_out);
                 }
             }
             Ok(())
@@ -545,7 +529,9 @@ where
 
     let tasks = tokio::task::spawn_blocking(move || -> Vec<DownloadTask> {
         let to_task = |cand: &AssetCandidate| -> Option<DownloadTask> {
-            if cand.obj_dest.is_file() {
+            if std::fs::metadata(&cand.obj_dest)
+                .is_ok_and(|m| m.is_file() && (cand.size == 0 || m.len() == cand.size))
+            {
                 return None;
             }
             let prefix = &cand.hash[0..2];

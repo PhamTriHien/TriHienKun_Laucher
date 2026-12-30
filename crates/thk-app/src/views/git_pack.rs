@@ -448,10 +448,15 @@ pub fn render_git_pack_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                 );
                                 ui.add_space(6.0);
 
+                                let max_client_ram = thk_core::detect_host_total_ram_mb()
+                                    .map(thk_core::safe_max_client_ram_mb)
+                                    .unwrap_or(16384)
+                                    .clamp(2048, 32768);
+                                ram_mb = ram_mb.min(max_client_ram);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(RichText::new(&lbl_ram).strong());
                                     ui.add(
-                                        egui::Slider::new(&mut ram_mb, 2048..=16384)
+                                        egui::Slider::new(&mut ram_mb, 2048..=max_client_ram)
                                             .step_by(512.0)
                                             .suffix(" MB"),
                                     );
@@ -506,10 +511,16 @@ pub fn render_git_pack_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                 });
                                 ui.add_space(4.0);
 
+                                let max_server_ram = thk_core::detect_host_total_ram_mb()
+                                    .map(thk_core::safe_max_server_ram_mb)
+                                    .unwrap_or(16384)
+                                    .clamp(2048, 32768);
+                                server_ram_max_mb = server_ram_max_mb.min(max_server_ram);
+                                let max_min_ram = 8192u32.min(max_server_ram);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(RichText::new(&lbl_ram_min).strong());
                                     ui.add(
-                                        egui::Slider::new(&mut server_ram_min_mb, 512..=8192)
+                                        egui::Slider::new(&mut server_ram_min_mb, 512..=max_min_ram)
                                             .step_by(512.0)
                                             .suffix(" MB"),
                                     );
@@ -517,9 +528,12 @@ pub fn render_git_pack_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(RichText::new(&lbl_ram_max).strong());
                                     ui.add(
-                                        egui::Slider::new(&mut server_ram_max_mb, 2048..=16384)
-                                            .step_by(512.0)
-                                            .suffix(" MB"),
+                                        egui::Slider::new(
+                                            &mut server_ram_max_mb,
+                                            2048..=max_server_ram,
+                                        )
+                                        .step_by(512.0)
+                                        .suffix(" MB"),
                                     );
                                 });
                                 if server_ram_min_mb > server_ram_max_mb {
@@ -609,11 +623,25 @@ pub fn render_git_pack_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
     if let Some(m) = app.git_pack_modal.as_mut() {
         if !m.installing && !m.fetching {
             let source_edited = m.repo_input != repo_input || m.branch_input != branch_input;
+            let repo_changed = !m.repo_input.trim().eq_ignore_ascii_case(repo_input.trim());
             m.repo_input = repo_input;
             m.branch_input = branch_input;
             if source_edited {
                 m.manifest = None;
                 m.resolved_source = None;
+                if repo_changed
+                    && !m
+                        .repo_input
+                        .trim()
+                        .eq_ignore_ascii_case(DEFAULT_GIT_MODPACK_REPO)
+                {
+                    if profile_name == "Prominence II" {
+                        profile_name.clear();
+                    }
+                    if server_name == "Prominence II Server" {
+                        server_name.clear();
+                    }
+                }
             }
             m.target = target;
             m.profile_name = profile_name;

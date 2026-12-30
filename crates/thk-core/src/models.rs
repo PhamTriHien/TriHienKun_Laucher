@@ -575,11 +575,65 @@ pub const MIN_FONT_SCALE: f32 = 0.50;
 pub const MAX_FONT_SCALE: f32 = 2.00;
 pub const DEFAULT_FONT_SCALE: f32 = 1.0;
 
+pub const MIN_MANAGED_JVM_RAM_MB: u32 = 512;
+pub const MIN_SAFE_HOST_CAP_RAM_MB: u32 = 1024;
+pub const MAX_MANAGED_JVM_RAM_MB: u32 = 32_768;
+
 pub fn sanitize_font_scale(scale: f32) -> f32 {
     if !scale.is_finite() {
         return DEFAULT_FONT_SCALE;
     }
     ((scale * 1000.0).round() / 1000.0).clamp(MIN_FONT_SCALE, MAX_FONT_SCALE)
+}
+
+pub fn detect_host_total_ram_mb() -> Option<u32> {
+    static HOST_RAM_MB: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *HOST_RAM_MB.get_or_init(|| {
+        use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+        let refreshes = RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram());
+        let mut sys = System::new_with_specifics(refreshes).ok()?;
+        let mut total_bytes = sys.total_memory();
+        if total_bytes == 0 {
+            sys.refresh_memory_specifics(MemoryRefreshKind::everything());
+            total_bytes = sys.total_memory();
+        }
+        let total_mb = total_bytes / (1024 * 1024);
+        (total_mb >= 512).then(|| total_mb.min(u64::from(u32::MAX)) as u32)
+    })
+}
+
+pub fn safe_max_client_ram_mb(host_total_mb: u32) -> u32 {
+    if host_total_mb <= 4096 {
+        return (host_total_mb / 2).clamp(MIN_SAFE_HOST_CAP_RAM_MB, MAX_MANAGED_JVM_RAM_MB);
+    }
+    let reserve_cap = host_total_mb.saturating_sub(3072);
+    let ratio_cap = ((u64::from(host_total_mb) * 70) / 100).min(u64::from(u32::MAX)) as u32;
+    let rounded = (reserve_cap.min(ratio_cap) / 256) * 256;
+    rounded.clamp(MIN_SAFE_HOST_CAP_RAM_MB, MAX_MANAGED_JVM_RAM_MB)
+}
+
+pub fn safe_max_server_ram_mb(host_total_mb: u32) -> u32 {
+    if host_total_mb <= 4096 {
+        return (host_total_mb / 2).clamp(MIN_SAFE_HOST_CAP_RAM_MB, MAX_MANAGED_JVM_RAM_MB);
+    }
+    let reserve_cap = host_total_mb.saturating_sub(2560);
+    let ratio_cap = ((u64::from(host_total_mb) * 75) / 100).min(u64::from(u32::MAX)) as u32;
+    let rounded = (reserve_cap.min(ratio_cap) / 256) * 256;
+    rounded.clamp(MIN_SAFE_HOST_CAP_RAM_MB, MAX_MANAGED_JVM_RAM_MB)
+}
+
+pub fn clamp_client_ram_mb(requested_mb: u32, host_total_mb: Option<u32>) -> u32 {
+    let max_mb = host_total_mb
+        .map(safe_max_client_ram_mb)
+        .unwrap_or(MAX_MANAGED_JVM_RAM_MB);
+    requested_mb.clamp(MIN_MANAGED_JVM_RAM_MB, max_mb)
+}
+
+pub fn clamp_server_ram_mb(requested_mb: u32, host_total_mb: Option<u32>) -> u32 {
+    let max_mb = host_total_mb
+        .map(safe_max_server_ram_mb)
+        .unwrap_or(MAX_MANAGED_JVM_RAM_MB);
+    requested_mb.clamp(MIN_MANAGED_JVM_RAM_MB, max_mb)
 }
 
 fn default_true() -> bool {
@@ -704,5 +758,29 @@ mod tests {
         assert!(parsed.auto_check_updates);
         assert!(parsed.auto_download_updates);
         assert!(parsed.auto_apply_updates);
+    }
+
+    #[test]
+    fn host_ram_clamping_reserves_os_and_offheap_headroom() {
+        assert_eq!(safe_max_client_ram_mb(4096), 2048);
+        assert_eq!(safe_max_client_ram_mb(8192), 5120);
+        assert_eq!(safe_max_client_ram_mb(12288), 8448);
+        assert_eq!(safe_max_client_ram_mb(16384), 11264);
+        assert_eq!(safe_max_client_ram_mb(32768), 22784);
+        assert_eq!(safe_max_client_ram_mb(65536), 32768);
+
+        assert_eq!(clamp_client_ram_mb(7168, Some(4096)), 2048);
+        assert_eq!(clamp_client_ram_mb(7168, Some(8192)), 5120);
+        assert_eq!(clamp_client_ram_mb(7168, Some(12288)), 7168);
+        assert_eq!(clamp_client_ram_mb(10240, Some(12288)), 8448);
+        assert_eq!(clamp_client_ram_mb(7168, Some(16384)), 7168);
+        assert_eq!(clamp_client_ram_mb(24576, Some(32768)), 22784);
+        assert_eq!(clamp_client_ram_mb(7168, None), 7168);
+        assert_eq!(clamp_client_ram_mb(128, None), 512);
+
+        assert_eq!(safe_max_server_ram_mb(8192), 5632);
+        assert_eq!(clamp_server_ram_mb(8192, Some(8192)), 5632);
+        assert_eq!(clamp_server_ram_mb(8192, Some(16384)), 8192);
+        assert_eq!(clamp_server_ram_mb(8192, None), 8192);
     }
 }

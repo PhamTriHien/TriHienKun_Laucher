@@ -1452,6 +1452,7 @@ pub struct LauncherAppState {
     pub git_pack_sync_cancel: Option<CancellationToken>,
     pub git_pack_bindings: BTreeMap<String, GitModpackBinding>,
     pub git_pack_updates: BTreeMap<String, GitModpackUpdateCheck>,
+    pub git_pack_sync_errors: HashMap<String, String>,
     pub git_pack_checking_keys: HashSet<String>,
     pub git_pack_last_checked_at: HashMap<String, Instant>,
     pub recovery_artifacts: Vec<RecoveryArtifact>,
@@ -1628,6 +1629,28 @@ impl LauncherAppState {
             .unwrap_or_default();
         let mobile_controls =
             thk_core::mobile_controls::MobileControlLayout::load_or_default(&paths.root);
+        let persisted_update_cache = db
+            .get_kv("updater_check_cache")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<UpdateCheckCache>(&raw).ok())
+            .filter(|c| {
+                c.current_version == env!("CARGO_PKG_VERSION")
+                    && c.repo.eq_ignore_ascii_case(settings.github_repo.trim())
+            });
+        let persisted_available = persisted_update_cache
+            .as_ref()
+            .and_then(|c| match &c.outcome {
+                UpdateCheckOutcome::Available(info)
+                    if crate::updater::is_newer_semver(
+                        &info.version,
+                        env!("CARGO_PKG_VERSION"),
+                    ) =>
+                {
+                    Some(info.clone())
+                }
+                _ => None,
+            });
 
         let mut app = Self {
             rt,
@@ -1665,6 +1688,7 @@ impl LauncherAppState {
             git_pack_sync_cancel: None,
             git_pack_bindings: BTreeMap::new(),
             git_pack_updates: BTreeMap::new(),
+            git_pack_sync_errors: HashMap::new(),
             git_pack_checking_keys: HashSet::new(),
             git_pack_last_checked_at: HashMap::new(),
             recovery_artifacts: Vec::new(),
@@ -1707,7 +1731,11 @@ impl LauncherAppState {
                 ..LanModalState::default()
             },
             mod_sync: ModSyncViewState::default(),
-            updater: UpdaterViewState::default(),
+            updater: UpdaterViewState {
+                check_cache: persisted_update_cache,
+                available: persisted_available,
+                ..UpdaterViewState::default()
+            },
             detached: DetachedWindowsState::default(),
             mobile_controls,
             mobile_game: crate::views::mobile_game::MobileGameUiState::default(),
@@ -1734,7 +1762,10 @@ impl LauncherAppState {
         );
         crate::dialogs::sync_mobile_orientation(app.settings.mobile_orientation);
         app.sync_android_keep_alive_service();
-        app.home.new_draft.ram_mb = app.settings.default_ram_mb;
+        app.home.new_draft.ram_mb = thk_core::clamp_client_ram_mb(
+            app.settings.default_ram_mb,
+            thk_core::detect_host_total_ram_mb(),
+        );
         app.sync_custom_background_texture();
         app.sync_profile_edit_draft();
         app.sync_server_edit_draft();
@@ -1942,6 +1973,7 @@ impl LauncherAppState {
         if self.updater.downloading {
             self.cancel_app_update_download();
         }
+        let _ = self.db.set_kv("updater_check_cache", None);
         self.updater.check_cache = None;
         self.updater.available = None;
         self.updater.downloaded_file = None;
@@ -4652,7 +4684,11 @@ impl LauncherAppState {
             }
             return;
         }
-        let default_ram = self.settings.default_ram_mb.max(4096);
+        let host_ram = thk_core::detect_host_total_ram_mb();
+        let default_ram =
+            thk_core::clamp_client_ram_mb(self.settings.default_ram_mb.max(4096), host_ram);
+        let default_srv_max = thk_core::clamp_server_ram_mb(6144, host_ram);
+        let default_srv_min = 2048u32.min(default_srv_max);
         self.git_pack_modal = Some(GitPackModalState {
             repo_input: DEFAULT_GIT_MODPACK_REPO.to_string(),
             branch_input: DEFAULT_GIT_MODPACK_BRANCH.to_string(),
@@ -4665,8 +4701,8 @@ impl LauncherAppState {
             custom_dir: None,
             server_name: "Prominence II Server".to_string(),
             server_port: 25565,
-            server_ram_min_mb: 2048,
-            server_ram_max_mb: 6144,
+            server_ram_min_mb: default_srv_min,
+            server_ram_max_mb: default_srv_max,
             server_accept_eula: false,
             server_custom_dir: None,
             installing: false,
@@ -4815,7 +4851,10 @@ impl LauncherAppState {
                                 trimmed.to_string()
                             }
                         };
-                        let desired_ram = modal_snap.ram_mb.max(2048);
+                        let desired_ram = thk_core::clamp_client_ram_mb(
+                            modal_snap.ram_mb.max(2048),
+                            thk_core::detect_host_total_ram_mb(),
+                        );
                         let id = Uuid::new_v4().to_string();
                         let (inst_dir, is_custom_dir) = match modal_snap.custom_dir {
                             Some(dir) => (dir, true),
@@ -4910,7 +4949,10 @@ impl LauncherAppState {
                     };
                     match srv_dir_res {
                         Ok((srv_dir, is_custom_dir)) => {
-                            let ram_max_mb = modal_snap.server_ram_max_mb.max(2048);
+                            let ram_max_mb = thk_core::clamp_server_ram_mb(
+                                modal_snap.server_ram_max_mb.max(2048),
+                                thk_core::detect_host_total_ram_mb(),
+                            );
                             let ram_min_mb = modal_snap.server_ram_min_mb.clamp(512, ram_max_mb);
                             let port = modal_snap.server_port.max(1024);
                             provision_git_modpack_server(
@@ -5005,6 +5047,7 @@ impl LauncherAppState {
         };
 
         let target_key = format!("profile:{profile_id}");
+        self.git_pack_sync_errors.remove(&target_key);
         let had_known_update = self
             .git_pack_updates
             .get(&target_key)
@@ -5210,6 +5253,7 @@ impl LauncherAppState {
         };
 
         let target_key = format!("server:{server_id}");
+        self.git_pack_sync_errors.remove(&target_key);
         let cancel = CancellationToken::new();
         self.git_pack_syncing_id = Some(target_key.clone());
         self.git_pack_sync_cancel = Some(cancel.clone());
@@ -7376,6 +7420,15 @@ impl LauncherAppState {
         if !is_eula_accepted(&srv.server_dir) {
             self.pending_eula_server_id = Some((srv.id, false));
             return;
+        }
+        let srv_git_key = format!("server:{}", srv.id);
+        if self.load_server_git_binding(&srv.id).is_some()
+            && self
+                .git_pack_last_checked_at
+                .get(&srv_git_key)
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            self.check_git_pack_update_for(true, srv.id.clone(), false);
         }
         let sup = self.server_supervisor.clone();
         let lang = self.settings.language;
@@ -11238,20 +11291,12 @@ impl LauncherAppState {
         };
         #[cfg(not(target_os = "android"))]
         {
-            let any_server_running = self.servers.server_states.values().any(|s| {
-                matches!(
-                    s,
-                    ServerRuntimeState::Starting
-                        | ServerRuntimeState::Online
-                        | ServerRuntimeState::Stopping
-                )
-            });
-            if any_server_running || self.has_active_online_room() {
+            if self.has_active_sessions_blocking_app_update() {
                 let msg = self
                     .i18n
                     .tr(
-                        "Hãy dừng máy chủ hoặc Phòng Online đang mở trước khi cài đặt bản cập nhật.",
-                        "Please stop active local servers or Online Rooms before installing the update.",
+                        "Hãy dừng game, máy chủ hoặc Phòng Online đang mở trước khi cài đặt bản cập nhật.",
+                        "Please stop active game sessions, local servers, or Online Rooms before installing the update.",
                     )
                     .to_string();
                 self.push_toast(ToastKind::Info, msg);
@@ -11802,16 +11847,21 @@ impl LauncherAppState {
                         m.fetching = false;
                         match res {
                             Ok((src, mf)) => {
+                                let host_ram = thk_core::detect_host_total_ram_mb();
                                 m.branch_input = src.branch.clone();
                                 m.resolved_source = Some(src);
                                 m.profile_name = mf.name.clone();
                                 m.server_name = format!("{} Server", mf.name);
-                                m.ram_mb = mf
-                                    .recommended_client_ram_mb
-                                    .unwrap_or(self.settings.default_ram_mb)
-                                    .max(2048);
-                                m.server_ram_max_mb =
-                                    mf.recommended_server_ram_mb.unwrap_or(6144).max(2048);
+                                m.ram_mb = thk_core::clamp_client_ram_mb(
+                                    mf.recommended_client_ram_mb
+                                        .unwrap_or(self.settings.default_ram_mb)
+                                        .max(2048),
+                                    host_ram,
+                                );
+                                m.server_ram_max_mb = thk_core::clamp_server_ram_mb(
+                                    mf.recommended_server_ram_mb.unwrap_or(6144).max(2048),
+                                    host_ram,
+                                );
                                 m.server_ram_min_mb = 2048u32.min(m.server_ram_max_mb);
                                 m.manifest = Some(mf);
                                 m.error_msg = None;
@@ -12009,6 +12059,7 @@ impl LauncherAppState {
                         self.git_pack_sync_cancel = None;
                     }
                     if cancelled {
+                        self.git_pack_sync_errors.remove(&target_key);
                         let msg = self
                             .i18n
                             .tr("Đã hủy đồng bộ Git Modpack.", "Cancelled Git Modpack sync.")
@@ -12017,6 +12068,7 @@ impl LauncherAppState {
                     } else {
                         match result {
                             Ok(sum) => {
+                                self.git_pack_sync_errors.remove(&target_key);
                                 if let Some(warn) = prelaunch_warning {
                                     let msg = if self.settings.language == Language::Vi {
                                         format!(
@@ -12178,6 +12230,8 @@ impl LauncherAppState {
                                 }
                             }
                             Err(err) => {
+                                self.git_pack_sync_errors
+                                    .insert(target_key.clone(), err.clone());
                                 let msg = if prelaunch_server.is_some() {
                                     if self.settings.language == Language::Vi {
                                         format!("Không thể cập nhật Git Modpack trước khi vào game: {err}")
@@ -12881,6 +12935,11 @@ impl LauncherAppState {
                     self.updater.checking = false;
                     match res {
                         Ok((UpdateCheckOutcome::Available(info), next_cache)) => {
+                            if let Some(ref cache) = next_cache {
+                                if let Ok(raw) = serde_json::to_string(cache) {
+                                    let _ = self.db.set_kv("updater_check_cache", Some(&raw));
+                                }
+                            }
                             self.updater.check_cache = next_cache;
                             let version_changed =
                                 self.updater.available.as_ref().map(|a| a.version.as_str())
@@ -12922,6 +12981,11 @@ impl LauncherAppState {
                             }
                         }
                         Ok((UpdateCheckOutcome::UpToDate, next_cache)) => {
+                            if let Some(ref cache) = next_cache {
+                                if let Ok(raw) = serde_json::to_string(cache) {
+                                    let _ = self.db.set_kv("updater_check_cache", Some(&raw));
+                                }
+                            }
                             self.updater.check_cache = next_cache;
                             self.updater.last_error = false;
                             self.updater.available = None;
@@ -12937,6 +13001,11 @@ impl LauncherAppState {
                             );
                         }
                         Ok((UpdateCheckOutcome::NoPublishedReleases, next_cache)) => {
+                            if let Some(ref cache) = next_cache {
+                                if let Ok(raw) = serde_json::to_string(cache) {
+                                    let _ = self.db.set_kv("updater_check_cache", Some(&raw));
+                                }
+                            }
                             self.updater.check_cache = next_cache;
                             self.updater.last_error = false;
                             self.updater.available = None;
@@ -13641,7 +13710,7 @@ impl LauncherAppState {
         }
         let sup = self.server_supervisor.clone();
         self.rt.block_on(async move {
-            sup.shutdown_all().await;
+            let _ = tokio::time::timeout(Duration::from_secs(12), sup.shutdown_all()).await;
         });
     }
 }
@@ -14431,10 +14500,10 @@ where
     }
     .await;
 
-    if res.is_err() && is_safe_managed_dir_to_delete(paths, &srv_dir) {
+    if res.is_err() {
         if created_fresh_dir {
             let _ = tokio::fs::remove_dir_all(&srv_dir).await;
-        } else {
+        } else if is_safe_managed_dir_to_delete(paths, &srv_dir) {
             let _ = clear_directory_contents(&srv_dir);
         }
     }
@@ -14538,10 +14607,10 @@ where
     }
     .await;
 
-    if res.is_err() && is_safe_managed_dir_to_delete(paths, &srv_dir) {
+    if res.is_err() {
         if created_fresh_dir {
             let _ = tokio::fs::remove_dir_all(&srv_dir).await;
-        } else {
+        } else if is_safe_managed_dir_to_delete(paths, &srv_dir) {
             let _ = clear_directory_contents(&srv_dir);
         }
     }

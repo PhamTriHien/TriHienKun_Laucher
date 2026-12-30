@@ -1,13 +1,16 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use thk_core::archive::extract_zip_cancellable;
+use thk_core::archive::extract_zip_cancellable_filtered;
 use thk_core::hash::sha256_file;
 use thk_core::models::{
     ContentKind, DownloadProgress, InstalledContentRecord, LoaderType, ProviderSource,
 };
-use thk_core::{DownloadManager, DownloadTask, SafePath, ThkError, ThkResult};
+use thk_core::{
+    remove_file_with_retry, DownloadManager, DownloadTask, SafePath, ThkError, ThkResult,
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -119,6 +122,8 @@ pub struct GitModpackBinding {
     pub installed_loader_version: Option<String>,
     #[serde(default)]
     pub installed_archives: BTreeMap<String, String>,
+    #[serde(default)]
+    pub installed_archive_files: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub managed_files: BTreeMap<String, String>,
     #[serde(default)]
@@ -484,7 +489,17 @@ pub async fn fetch_git_modpack_manifest(
 ) -> ThkResult<(ResolvedGitModpackSource, GitModpackManifest)> {
     let mut source = parse_git_modpack_input(repo_or_url, branch_override)?;
 
+    let mut auto_detected_branch = false;
     if source.manifest_url.is_empty() {
+        auto_detected_branch = true;
+        let is_official_pack = source
+            .repo_slug
+            .eq_ignore_ascii_case("PhamTriHien/TriHienKun_Modpack");
+        let fallback_branch = if is_official_pack {
+            DEFAULT_GIT_MODPACK_BRANCH
+        } else {
+            "main"
+        };
         let meta_url = format!("https://api.github.com/repos/{}", source.repo_slug);
         let resolved_branch = match downloader
             .get_json_with_headers::<GithubRepoMeta>(
@@ -496,8 +511,8 @@ pub async fn fetch_git_modpack_manifest(
             Ok(meta) => meta
                 .default_branch
                 .filter(|b| !b.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_GIT_MODPACK_BRANCH.to_string()),
-            Err(_) => DEFAULT_GIT_MODPACK_BRANCH.to_string(),
+                .unwrap_or_else(|| fallback_branch.to_string()),
+            Err(_) => fallback_branch.to_string(),
         };
         let branch = validate_branch_name(&resolved_branch)?;
         source.manifest_url = format!(
@@ -507,9 +522,30 @@ pub async fn fetch_git_modpack_manifest(
         source.branch = branch;
     }
 
-    let manifest: GitModpackManifest = downloader
+    let manifest: GitModpackManifest = match downloader
         .get_json_with_headers(&source.manifest_url, &[("Cache-Control", "no-cache")])
-        .await?;
+        .await
+    {
+        Ok(mf) => mf,
+        Err(first_err) if auto_detected_branch && source.branch == "main" => {
+            let master_url = format!(
+                "https://raw.githubusercontent.com/{}/master/modpack-manifest.json",
+                source.repo_slug
+            );
+            match downloader
+                .get_json_with_headers(&master_url, &[("Cache-Control", "no-cache")])
+                .await
+            {
+                Ok(mf) => {
+                    source.branch = "master".to_string();
+                    source.manifest_url = master_url;
+                    mf
+                }
+                Err(_) => return Err(first_err),
+            }
+        }
+        Err(err) => return Err(err),
+    };
     validate_git_modpack_manifest(&manifest)?;
     Ok((source, manifest))
 }
@@ -694,15 +730,25 @@ fn check_cancel(cancel: Option<&CancellationToken>) -> ThkResult<()> {
     Ok(())
 }
 
+fn archive_prefixes_overlap(a: &str, b: &str) -> bool {
+    a.is_empty()
+        || b.is_empty()
+        || a == b
+        || a.starts_with(&format!("{b}/"))
+        || b.starts_with(&format!("{a}/"))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn download_and_extract_archive<F>(
     downloader: &DownloadManager,
     arch: &GitModpackArchiveEntry,
     target_dir: &Path,
     cache_dir: &Path,
+    existing_preserved_rels: &HashSet<String>,
     cancel: Option<CancellationToken>,
     on_progress: &F,
     phase: &str,
-) -> ThkResult<()>
+) -> ThkResult<Vec<String>>
 where
     F: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
 {
@@ -754,13 +800,35 @@ where
 
     let zip_owned = tmp_zip.clone();
     let dest_owned = extract_dest.clone();
+    let rel_prefix = extract_rel.clone();
+    let preserved_owned = existing_preserved_rels.clone();
     let cancel_owned = cancel.clone();
-    tokio::task::spawn_blocking(move || {
-        extract_zip_cancellable(&zip_owned, &dest_owned, cancel_owned.as_ref())
+    tokio::task::spawn_blocking(move || -> ThkResult<Vec<String>> {
+        let recorded: RefCell<BTreeSet<String>> = RefCell::new(BTreeSet::new());
+        extract_zip_cancellable_filtered(
+            &zip_owned,
+            &dest_owned,
+            cancel_owned.as_ref(),
+            |raw_entry| {
+                if raw_entry.ends_with('/') || raw_entry.ends_with('\\') {
+                    return true;
+                }
+                let Ok(clean_entry) = normalize_manifest_rel_path(raw_entry, false) else {
+                    return true;
+                };
+                let full_rel = if rel_prefix.is_empty() {
+                    clean_entry
+                } else {
+                    format!("{rel_prefix}/{clean_entry}")
+                };
+                recorded.borrow_mut().insert(full_rel.clone());
+                !preserved_owned.contains(&full_rel)
+            },
+        )?;
+        Ok(recorded.into_inner().into_iter().collect())
     })
     .await
-    .map_err(|e| ThkError::Process(format!("Archive extraction worker failed: {e}")))??;
-    Ok(())
+    .map_err(|e| ThkError::Process(format!("Archive extraction worker failed: {e}")))?
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -794,13 +862,21 @@ where
 
     let mut tasks = Vec::with_capacity(matching_files.len());
     let mut managed_files = BTreeMap::new();
+    let mut existing_preserved_rels = HashSet::new();
     let mut installed_content = Vec::new();
     let now = Utc::now().timestamp();
 
     for entry in &matching_files {
         let rel = normalize_manifest_rel_path(&entry.path, false)?;
         let dest = SafePath::resolve_child(dest_dir, &rel)?;
-        tasks.push(build_download_task_for_file(entry, dest, false));
+        if entry.preserve_if_exists && dest.is_file() {
+            existing_preserved_rels.insert(rel.clone());
+        } else {
+            tasks.push(build_download_task_for_file(entry, dest, false));
+            if entry.preserve_if_exists {
+                existing_preserved_rels.insert(rel.clone());
+            }
+        }
         if !entry.preserve_if_exists {
             managed_files.insert(rel, entry.sha256.trim().to_ascii_lowercase());
         }
@@ -823,18 +899,21 @@ where
     }
 
     let mut installed_archives = BTreeMap::new();
+    let mut installed_archive_files = BTreeMap::new();
     for arch in &matching_archives {
-        download_and_extract_archive(
+        let extracted_files = download_and_extract_archive(
             downloader,
             arch,
             dest_dir,
             cache_dir,
+            &existing_preserved_rels,
             cancel.clone(),
             &on_progress,
             "Extracting Modpack Bundles",
         )
         .await?;
         installed_archives.insert(arch.id.clone(), arch.sha256.trim().to_ascii_lowercase());
+        installed_archive_files.insert(arch.id.clone(), extracted_files);
     }
 
     let loader = LoaderType::from_str_lossy(&manifest.loader);
@@ -856,6 +935,7 @@ where
         installed_loader: Some(manifest.loader.clone()),
         installed_loader_version: manifest.loader_version.clone(),
         installed_archives,
+        installed_archive_files,
         managed_files,
         last_synced_at: now,
         auto_sync_before_launch: target == GitModpackTargetSide::Client,
@@ -934,12 +1014,15 @@ where
     let mut candidates = Vec::with_capacity(matching_files.len());
     let mut new_managed_files = BTreeMap::new();
     let mut desired_rel_set = HashSet::with_capacity(matching_files.len());
+    let mut existing_preserved_rels = HashSet::new();
 
     for entry in matching_files {
         let rel = normalize_manifest_rel_path(&entry.path, false)?;
         let dest = SafePath::resolve_child(target_dir, &rel)?;
         desired_rel_set.insert(rel.clone());
-        if !entry.preserve_if_exists {
+        if entry.preserve_if_exists {
+            existing_preserved_rels.insert(rel.clone());
+        } else {
             new_managed_files.insert(rel.clone(), entry.sha256.trim().to_ascii_lowercase());
         }
         candidates.push(FilePlanItem { entry, dest });
@@ -1023,7 +1106,7 @@ where
     .map_err(|e| ThkError::Process(format!("Sync verification worker failed: {e}")))??;
 
     for dis_path in scan_outcome.stale_disabled_to_remove {
-        let _ = std::fs::remove_file(&dis_path);
+        let _ = remove_file_with_retry(&dis_path).await;
     }
 
     let skipped_files = scan_outcome.skipped_files;
@@ -1054,12 +1137,21 @@ where
             continue;
         };
         let mut deleted_any = false;
-        if target_path.is_file() && tokio::fs::remove_file(&target_path).await.is_ok() {
+        if target_path.is_file() {
+            remove_file_with_retry(&target_path).await.map_err(|e| {
+                ThkError::Process(format!(
+                    "Không thể gỡ tệp cũ '{}' (hãy đóng Minecraft nếu đang mở): {e}",
+                    old_rel
+                ))
+            })?;
             removed_files += 1;
             deleted_any = true;
         }
         if let Some(dis_path) = disabled_variant_path(&target_path) {
-            if dis_path.is_file() && tokio::fs::remove_file(&dis_path).await.is_ok() {
+            if dis_path.is_file() {
+                remove_file_with_retry(&dis_path).await.map_err(|e| {
+                    ThkError::Process(format!("Không thể gỡ tệp cũ '{}.disabled': {e}", old_rel))
+                })?;
                 removed_files += 1;
                 deleted_any = true;
             }
@@ -1084,30 +1176,65 @@ where
     let mut updated_archives = 0usize;
     let mut skipped_archives = 0usize;
     let mut new_installed_archives = BTreeMap::new();
+    let mut new_installed_archive_files: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut reextracted_prefixes: Vec<String> = Vec::new();
 
     for arch in &matching_archives {
         let expected_sha = arch.sha256.trim().to_ascii_lowercase();
+        let extract_rel = normalize_manifest_rel_path(&arch.extract_to, true)?;
+        let dest_missing = !extract_rel.is_empty()
+            && SafePath::resolve_child(target_dir, &extract_rel)
+                .map(|p| !p.is_dir())
+                .unwrap_or(false);
+        let overlapped_by_earlier_update = reextracted_prefixes
+            .iter()
+            .any(|prev| archive_prefixes_overlap(prev, &extract_rel));
         let unchanged = binding
             .installed_archives
             .get(&arch.id)
             .is_some_and(|prev| prev.eq_ignore_ascii_case(&expected_sha));
-        if unchanged {
+        if unchanged && !dest_missing && !overlapped_by_earlier_update {
             skipped_archives += 1;
             new_installed_archives.insert(arch.id.clone(), expected_sha);
+            if let Some(prev_list) = binding.installed_archive_files.get(&arch.id) {
+                new_installed_archive_files.insert(arch.id.clone(), prev_list.clone());
+            }
             continue;
         }
-        download_and_extract_archive(
+        let extracted_files = download_and_extract_archive(
             downloader,
             arch,
             target_dir,
             cache_dir,
+            &existing_preserved_rels,
             cancel.clone(),
             &on_progress,
             "Updating Modpack Bundles",
         )
         .await?;
+        reextracted_prefixes.push(extract_rel);
         updated_archives += 1;
         new_installed_archives.insert(arch.id.clone(), expected_sha);
+        new_installed_archive_files.insert(arch.id.clone(), extracted_files);
+    }
+
+    let retained_archive_files: HashSet<&str> = new_installed_archive_files
+        .values()
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    for old_arch_rel in binding.installed_archive_files.values().flatten() {
+        if retained_archive_files.contains(old_arch_rel.as_str())
+            || desired_rel_set.contains(old_arch_rel)
+            || existing_preserved_rels.contains(old_arch_rel)
+        {
+            continue;
+        }
+        if let Ok(stale_path) = SafePath::resolve_child(target_dir, old_arch_rel) {
+            if stale_path.is_file() && remove_file_with_retry(&stale_path).await.is_ok() {
+                removed_files += 1;
+            }
+        }
     }
 
     let now = Utc::now().timestamp();
@@ -1125,6 +1252,7 @@ where
     updated_binding.installed_loader = Some(manifest.loader.clone());
     updated_binding.installed_loader_version = manifest.loader_version.clone();
     updated_binding.installed_archives = new_installed_archives;
+    updated_binding.installed_archive_files = new_installed_archive_files;
     updated_binding.managed_files = new_managed_files;
     updated_binding.last_synced_at = now;
 
@@ -1697,6 +1825,7 @@ mod tests {
             installed_loader: Some("fabric".into()),
             installed_loader_version: Some("0.20.1".into()),
             installed_archives,
+            installed_archive_files: BTreeMap::new(),
             managed_files,
             last_synced_at: 100,
             auto_sync_before_launch: true,
@@ -1769,6 +1898,156 @@ mod tests {
             compare_manifest_against_binding(&binding, &wave_bump).expect("wave check");
         assert!(wave_check.has_updates);
         assert_eq!(wave_check.remote_wave, "V2");
+    }
+
+    #[tokio::test]
+    async fn sync_reapplies_overlapping_overlay_archives_prunes_stale_bundle_files_and_preserves_user_files(
+    ) {
+        let shared_v1 = make_zip_bytes(&[
+            ("shared.toml", b"mode = 'shared-v1'\n"),
+            ("overlay_target.toml", b"side = 'shared-default'\n"),
+            ("obsolete_in_v2.toml", b"remove_me = true\n"),
+        ]);
+        let client_overlay = make_zip_bytes(&[
+            ("overlay_target.toml", b"side = 'client-overlay'\n"),
+            ("user_preserved.toml", b"bundle_default = 1\n"),
+        ]);
+        let shared_v2 = make_zip_bytes(&[
+            ("shared.toml", b"mode = 'shared-v2'\n"),
+            ("overlay_target.toml", b"side = 'shared-v2-clobber'\n"),
+        ]);
+        let preserved_default = b"user_value = 'default'\n".to_vec();
+
+        let mut routes: HashMap<String, Vec<u8>> = HashMap::new();
+        routes.insert("/shared-v1.zip".into(), shared_v1.clone());
+        routes.insert("/shared-v2.zip".into(), shared_v2.clone());
+        routes.insert("/client-overlay.zip".into(), client_overlay.clone());
+        routes.insert("/user_preserved.toml".into(), preserved_default.clone());
+        let (base_url, http_state) = spawn_mock_http(routes).await;
+
+        let manifest_v1 = GitModpackManifest {
+            schema_version: 1,
+            id: "overlay-pack".into(),
+            name: "Overlay Pack".into(),
+            wave: "V1".into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            minecraft_version: "26.4.1".into(),
+            loader: "fabric".into(),
+            loader_version: Some("0.20.1".into()),
+            java_version: Some(25),
+            recommended_client_ram_mb: Some(5120),
+            recommended_server_ram_mb: Some(6144),
+            files: vec![GitModpackFileEntry {
+                path: "config/user_preserved.toml".into(),
+                side: GitModpackSide::Client,
+                size: preserved_default.len() as u64,
+                sha256: sha256_bytes(&preserved_default),
+                sha1: None,
+                sha512: None,
+                urls: vec![format!("{base_url}/user_preserved.toml")],
+                preserve_if_exists: true,
+            }],
+            archives: vec![
+                GitModpackArchiveEntry {
+                    id: "config-shared".into(),
+                    side: GitModpackSide::Both,
+                    extract_to: "config".into(),
+                    size: shared_v1.len() as u64,
+                    sha256: sha256_bytes(&shared_v1),
+                    urls: vec![format!("{base_url}/shared-v1.zip")],
+                },
+                GitModpackArchiveEntry {
+                    id: "config-client-overlay".into(),
+                    side: GitModpackSide::Client,
+                    extract_to: "config".into(),
+                    size: client_overlay.len() as u64,
+                    sha256: sha256_bytes(&client_overlay),
+                    urls: vec![format!("{base_url}/client-overlay.zip")],
+                },
+            ],
+        };
+
+        let manifest_url = format!("{base_url}/modpack-manifest.json");
+        http_state.routes.lock().unwrap().insert(
+            "/modpack-manifest.json".into(),
+            serde_json::to_vec(&manifest_v1).unwrap(),
+        );
+
+        let tmp = std::env::temp_dir().join(format!("thk-overlay-test-{}", Uuid::new_v4()));
+        let client_dir = tmp.join("client");
+        let cache_dir = tmp.join("cache");
+        let dl = DownloadManager::new().unwrap();
+
+        let (src, fetched) = fetch_git_modpack_manifest(&dl, &manifest_url, None)
+            .await
+            .unwrap();
+        let installed = install_git_modpack(
+            &dl,
+            &fetched,
+            &src,
+            GitModpackTargetSide::Client,
+            &client_dir,
+            &cache_dir,
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(client_dir.join("config/overlay_target.toml")).unwrap(),
+            "side = 'client-overlay'\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(client_dir.join("config/user_preserved.toml")).unwrap(),
+            "user_value = 'default'\n"
+        );
+        assert!(client_dir.join("config/obsolete_in_v2.toml").is_file());
+
+        std::fs::write(
+            client_dir.join("config/user_preserved.toml"),
+            b"user_value = 'customized'\n",
+        )
+        .unwrap();
+
+        let mut manifest_v2 = manifest_v1.clone();
+        manifest_v2.wave = "V2".into();
+        manifest_v2.archives[0].size = shared_v2.len() as u64;
+        manifest_v2.archives[0].sha256 = sha256_bytes(&shared_v2);
+        manifest_v2.archives[0].urls = vec![format!("{base_url}/shared-v2.zip")];
+        http_state.routes.lock().unwrap().insert(
+            "/modpack-manifest.json".into(),
+            serde_json::to_vec(&manifest_v2).unwrap(),
+        );
+
+        let synced = sync_git_modpack(
+            &dl,
+            &installed.binding,
+            &client_dir,
+            &cache_dir,
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(synced.updated_archives, 2);
+        assert_eq!(
+            std::fs::read_to_string(client_dir.join("config/shared.toml")).unwrap(),
+            "mode = 'shared-v2'\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(client_dir.join("config/overlay_target.toml")).unwrap(),
+            "side = 'client-overlay'\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(client_dir.join("config/user_preserved.toml")).unwrap(),
+            "user_value = 'customized'\n"
+        );
+        assert!(!client_dir.join("config/obsolete_in_v2.toml").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

@@ -2692,8 +2692,13 @@ fn render_install_studio_modal(app: &mut LauncherAppState, ctx: &egui::Context) 
                         }
                     }
                 });
+                let max_server_ram = thk_core::detect_host_total_ram_mb()
+                    .map(thk_core::safe_max_server_ram_mb)
+                    .unwrap_or(16384)
+                    .clamp(2048, 32768);
+                updated_ram_mb = updated_ram_mb.min(max_server_ram);
                 ui.add(
-                    egui::Slider::new(&mut updated_ram_mb, 2048..=16384)
+                    egui::Slider::new(&mut updated_ram_mb, 2048..=max_server_ram)
                         .step_by(512.0)
                         .show_value(false),
                 );
@@ -2786,8 +2791,13 @@ fn render_install_studio_modal(app: &mut LauncherAppState, ctx: &egui::Context) 
                         }
                     }
                 });
+                let max_client_ram = thk_core::detect_host_total_ram_mb()
+                    .map(thk_core::safe_max_client_ram_mb)
+                    .unwrap_or(16384)
+                    .clamp(2048, 32768);
+                updated_ram_mb = updated_ram_mb.min(max_client_ram);
                 ui.add(
-                    egui::Slider::new(&mut updated_ram_mb, 2048..=16384)
+                    egui::Slider::new(&mut updated_ram_mb, 2048..=max_client_ram)
                         .step_by(512.0)
                         .show_value(false),
                 );

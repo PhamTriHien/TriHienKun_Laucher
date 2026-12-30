@@ -1,7 +1,7 @@
 use crate::config_files::{is_eula_accepted, read_server_properties, write_eula_accepted};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -229,6 +229,7 @@ pub struct LocalServerSupervisor {
     paths: AppPaths,
     downloader: DownloadManager,
     running: Arc<RwLock<HashMap<String, RunningServerHandle>>>,
+    starting_ids: Arc<Mutex<HashSet<String>>>,
     tunnels: Arc<RwLock<HashMap<String, BoreTunnelHandle>>>,
     tunnel_generations: Arc<RwLock<HashMap<String, u64>>>,
     direct_hosts: Arc<RwLock<HashMap<String, DirectPortHostHandle>>>,
@@ -250,6 +251,7 @@ impl LocalServerSupervisor {
             paths,
             downloader,
             running: Arc::new(RwLock::new(HashMap::new())),
+            starting_ids: Arc::new(Mutex::new(HashSet::new())),
             tunnels: Arc::new(RwLock::new(HashMap::new())),
             tunnel_generations: Arc::new(RwLock::new(HashMap::new())),
             direct_hosts: Arc::new(RwLock::new(HashMap::new())),
@@ -354,6 +356,14 @@ impl LocalServerSupervisor {
         server: &ManagedServer,
         auto_accept_eula: bool,
     ) -> ThkResult<()> {
+        if self.runtime_state(&server.id) != ServerRuntimeState::Offline {
+            return Err(ThkError::Process(format!(
+                "Server '{}' is already running.",
+                server.name
+            )));
+        }
+        let _start_reservation =
+            ServerStartReservation::try_acquire(&self.starting_ids, &server.id, &server.name)?;
         if self.runtime_state(&server.id) != ServerRuntimeState::Offline {
             return Err(ThkError::Process(format!(
                 "Server '{}' is already running.",
@@ -825,8 +835,8 @@ impl LocalServerSupervisor {
 
         let grace = match prev_state {
             ServerRuntimeState::Stopping => Duration::from_millis(100),
-            ServerRuntimeState::Starting => Duration::from_secs(2),
-            _ => Duration::from_secs(10),
+            ServerRuntimeState::Starting => Duration::from_secs(5),
+            _ => Duration::from_secs(45),
         };
         if timeout(grace, notified).await.is_err() {
             force_kill.cancel();
@@ -1379,19 +1389,92 @@ impl LocalServerSupervisor {
     }
 }
 
+struct ServerStartReservation {
+    starting_ids: Arc<Mutex<HashSet<String>>>,
+    server_id: String,
+}
+
+impl ServerStartReservation {
+    fn try_acquire(
+        starting_ids: &Arc<Mutex<HashSet<String>>>,
+        server_id: &str,
+        server_name: &str,
+    ) -> ThkResult<Self> {
+        let mut guard = starting_ids.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(server_id.to_string()) {
+            return Err(ThkError::Process(format!(
+                "Server '{}' is already starting.",
+                server_name
+            )));
+        }
+        Ok(Self {
+            starting_ids: Arc::clone(starting_ids),
+            server_id: server_id.to_string(),
+        })
+    }
+}
+
+impl Drop for ServerStartReservation {
+    fn drop(&mut self) {
+        let mut guard = self.starting_ids.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.server_id);
+    }
+}
+
+fn split_server_jvm_flags_quoted(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote_char: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote_char {
+            Some(q) => {
+                if ch == '\\' && q == '"' && chars.peek() == Some(&'"') {
+                    current.push('"');
+                    let _ = chars.next();
+                } else if ch == q {
+                    quote_char = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote_char = Some(ch);
+                    in_token = true;
+                } else if ch.is_whitespace() {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else {
+                    current.push(ch);
+                    in_token = true;
+                }
+            }
+        }
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
 pub fn build_server_jvm_and_target_args(server: &ManagedServer) -> ThkResult<Vec<String>> {
     let mut args = Vec::new();
-    let custom_flags: Vec<String> = server
-        .jvm_flags
-        .split_whitespace()
-        .map(str::to_string)
-        .collect();
+    let custom_flags = split_server_jvm_flags_quoted(&server.jvm_flags);
     let has_mem_override = custom_flags
         .iter()
         .any(|f| f.starts_with("-Xmx") || f.starts_with("-Xms"));
 
     if !has_mem_override {
-        let max_mb = server.ram_max_mb.max(512);
+        let clamped_max = thk_core::clamp_server_ram_mb(
+            server.ram_max_mb.max(512),
+            thk_core::detect_host_total_ram_mb(),
+        );
+        let max_mb = clamped_max.max(512);
         let min_mb = server.ram_min_mb.clamp(256, max_mb);
         args.push(format!("-Xms{min_mb}M"));
         args.push(format!("-Xmx{max_mb}M"));
@@ -1414,28 +1497,54 @@ pub fn build_server_jvm_and_target_args(server: &ManagedServer) -> ThkResult<Vec
     {
         args.push("-Djline.terminal=jline.UnsupportedTerminal".into());
     }
+    let has_file_enc = custom_flags
+        .iter()
+        .any(|f| f.starts_with("-Dfile.encoding="));
+    let has_stdout_enc = custom_flags
+        .iter()
+        .any(|f| f.starts_with("-Dstdout.encoding="));
+    let has_stderr_enc = custom_flags
+        .iter()
+        .any(|f| f.starts_with("-Dstderr.encoding="));
     args.extend(custom_flags);
     args.extend(thk_java::android_jvm_system_property_args(
         &server.server_dir,
     ));
-    args.push("-Dfile.encoding=UTF-8".into());
-    args.push("-Dstdout.encoding=UTF-8".into());
-    args.push("-Dstderr.encoding=UTF-8".into());
+    if !has_file_enc {
+        args.push("-Dfile.encoding=UTF-8".into());
+    }
+    if !has_stdout_enc {
+        args.push("-Dstdout.encoding=UTF-8".into());
+    }
+    if !has_stderr_enc {
+        args.push("-Dstderr.encoding=UTF-8".into());
+    }
 
     let trimmed_target = server.jar_file.trim();
     if let Some(argfile_rel) = trimmed_target.strip_prefix('@') {
-        let effective_rel = if cfg!(unix) && argfile_rel.ends_with("/win_args.txt") {
+        let norm_rel = argfile_rel.replace('\\', "/");
+        let effective_rel = if cfg!(unix) && norm_rel.ends_with("/win_args.txt") {
             let unix_rel = format!(
                 "{}unix_args.txt",
-                &argfile_rel[..argfile_rel.len() - "win_args.txt".len()]
+                &norm_rel[..norm_rel.len() - "win_args.txt".len()]
             );
             if SafePath::resolve_child(&server.server_dir, &unix_rel).is_ok_and(|p| p.is_file()) {
                 unix_rel
             } else {
-                argfile_rel.to_string()
+                norm_rel
+            }
+        } else if cfg!(windows) && norm_rel.ends_with("/unix_args.txt") {
+            let win_rel = format!(
+                "{}win_args.txt",
+                &norm_rel[..norm_rel.len() - "unix_args.txt".len()]
+            );
+            if SafePath::resolve_child(&server.server_dir, &win_rel).is_ok_and(|p| p.is_file()) {
+                win_rel
+            } else {
+                norm_rel
             }
         } else {
-            argfile_rel.to_string()
+            norm_rel
         };
         let resolved = SafePath::resolve_child(&server.server_dir, &effective_rel)?;
         if !resolved.is_file() {
@@ -1459,6 +1568,111 @@ pub fn build_server_jvm_and_target_args(server: &ManagedServer) -> ThkResult<Vec
 
     args.push("nogui".into());
     Ok(args)
+}
+
+pub(crate) async fn read_server_lossy_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> Option<String> {
+    const MAX_LINE_BYTES: usize = 64 * 1024;
+    buf.clear();
+    loop {
+        let available = reader.fill_buf().await.ok()?;
+        let avail_len = available.len();
+        if avail_len == 0 {
+            if buf.is_empty() {
+                return None;
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = (pos + 1).min(MAX_LINE_BYTES.saturating_sub(buf.len()));
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(pos + 1);
+            break;
+        }
+        let remaining_cap = MAX_LINE_BYTES.saturating_sub(buf.len());
+        if avail_len >= remaining_cap {
+            buf.extend_from_slice(&available[..remaining_cap]);
+            reader.consume(avail_len);
+            break;
+        }
+        buf.extend_from_slice(available);
+        reader.consume(avail_len);
+    }
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+    Some(String::from_utf8_lossy(buf).into_owned())
+}
+
+fn strip_server_log_prefixes(line: &str) -> (&str, Option<&str>) {
+    let mut rest = line.trim();
+    let mut level = None;
+    for _ in 0..4 {
+        let Some(after_open) = rest.strip_prefix('[') else {
+            break;
+        };
+        let Some(close_idx) = after_open.find(']') else {
+            break;
+        };
+        let token = after_open[..close_idx].trim();
+        let last_part = token.rsplit(['/', ' ']).next().unwrap_or(token).trim();
+        match last_part {
+            "FATAL" | "ERROR" | "SEVERE" | "WARN" | "WARNING" | "INFO" | "DEBUG" | "TRACE" => {
+                level = Some(last_part);
+            }
+            _ => {}
+        }
+        let next = after_open[close_idx + 1..].trim_start();
+        rest = next.strip_prefix(':').map(str::trim_start).unwrap_or(next);
+    }
+    (rest, level)
+}
+
+pub(crate) fn is_probable_player_chat_message(payload: &str) -> bool {
+    let trimmed = payload.trim_start();
+    if trimmed.starts_with('<')
+        || trimmed.starts_with("[Not Secure] <")
+        || trimmed.starts_with("[Not Secure] [")
+        || trimmed.starts_with("[Server]")
+        || trimmed.starts_with("[Chat]")
+    {
+        return true;
+    }
+    if let (Some(lt), Some(gt)) = (trimmed.find('<'), trimmed.find("> ")) {
+        if lt < gt && gt.saturating_sub(lt) <= 20 && lt <= 24 {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn classify_server_lifecycle_watchdog_delay(
+    line: &str,
+    current_state: ServerRuntimeState,
+) -> Option<Duration> {
+    let (payload, level) = strip_server_log_prefixes(line);
+    if is_probable_player_chat_message(payload) {
+        return None;
+    }
+    if current_state == ServerRuntimeState::Starting {
+        let is_err_or_warn = matches!(
+            level,
+            Some("FATAL" | "ERROR" | "SEVERE" | "WARN" | "WARNING") | None
+        );
+        if is_err_or_warn
+            && (payload.starts_with("**** FAILED TO BIND TO PORT")
+                || payload.starts_with("FAILED TO BIND TO PORT")
+                || payload.starts_with("Failed to start the minecraft server"))
+        {
+            return Some(Duration::from_secs(5));
+        }
+    }
+    if current_state == ServerRuntimeState::Stopping && payload == "All dimensions are saved" {
+        return Some(Duration::from_secs(20));
+    }
+    None
 }
 
 #[derive(Clone)]
@@ -1485,9 +1699,10 @@ fn spawn_server_output_reader<R>(
     tokio::spawn(async move {
         let list_re = Regex::new(r"There are (\d+) of a max of (\d+) players online(?::\s*(.*))?")
             .expect("valid regex");
-        let mut lines = BufReader::new(reader).lines();
+        let mut reader = BufReader::new(reader);
+        let mut line_buf = Vec::with_capacity(512);
 
-        while let Ok(Some(raw_line)) = lines.next_line().await {
+        while let Some(raw_line) = read_server_lossy_line(&mut reader, &mut line_buf).await {
             let line = strip_console_ansi_and_noise(&raw_line);
             if line.is_empty() && !raw_line.is_empty() {
                 continue;
@@ -1545,8 +1760,12 @@ fn spawn_server_output_reader<R>(
                 guard.push_back(line.clone());
             }
 
-            let is_ready_log =
-                line.contains("Done (") && (line.contains("For help") || line.contains(")!"));
+            let is_ready_log = {
+                let (payload, _) = strip_server_log_prefixes(&line);
+                !is_probable_player_chat_message(payload)
+                    && payload.starts_with("Done (")
+                    && (payload.contains("For help") || payload.contains(")!"))
+            };
             if is_ready_log {
                 let transitioned = {
                     let mut st = state.write().unwrap_or_else(|e| e.into_inner());
@@ -1565,65 +1784,59 @@ fn spawn_server_output_reader<R>(
                 }
             }
 
-            let is_fatal_or_halted = line.contains("Failed to start the minecraft server")
-                || line.contains("FAILED TO BIND TO PORT")
-                || line.contains("All dimensions are saved");
-            if is_fatal_or_halted {
+            let cur_state = *state.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(watchdog_delay) = classify_server_lifecycle_watchdog_delay(&line, cur_state)
+            {
                 let kill_tok = force_kill.clone();
                 tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    tokio::time::sleep(watchdog_delay).await;
                     kill_tok.cancel();
                 });
             }
 
-            if let Some(caps) = list_re.captures(&line) {
-                if let (Ok(cur), Ok(max_p)) = (caps[1].parse::<u32>(), caps[2].parse::<u32>()) {
-                    let mut g = stats.write().unwrap_or_else(|e| e.into_inner());
-                    g.online_players = cur;
-                    g.max_players = max_p;
-                    if cur == 0 {
-                        g.online_player_names.clear();
-                    } else if let Some(names_raw) = caps.get(3).map(|m| m.as_str().trim()) {
-                        if !names_raw.is_empty() {
-                            let parsed_names: Vec<String> = names_raw
-                                .split(',')
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .collect();
-                            if !parsed_names.is_empty() {
-                                g.online_player_names = parsed_names;
+            let (clean_payload, _) = strip_server_log_prefixes(&line);
+            if !is_probable_player_chat_message(clean_payload) {
+                if let Some(caps) = list_re.captures(clean_payload) {
+                    if let (Ok(cur), Ok(max_p)) = (caps[1].parse::<u32>(), caps[2].parse::<u32>()) {
+                        let mut g = stats.write().unwrap_or_else(|e| e.into_inner());
+                        g.online_players = cur;
+                        g.max_players = max_p;
+                        if cur == 0 {
+                            g.online_player_names.clear();
+                        } else if let Some(names_raw) = caps.get(3).map(|m| m.as_str().trim()) {
+                            if !names_raw.is_empty() {
+                                let parsed_names: Vec<String> = names_raw
+                                    .split(',')
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .collect();
+                                if !parsed_names.is_empty() {
+                                    g.online_player_names = parsed_names;
+                                }
                             }
                         }
+                        stats_changed = Some(g.clone());
+                    }
+                } else if let Some((pname, joined)) =
+                    crate::telemetry::extract_player_join_or_leave(&line)
+                {
+                    let mut g = stats.write().unwrap_or_else(|e| e.into_inner());
+                    if joined {
+                        g.online_players = g.online_players.saturating_add(1);
+                        if !g
+                            .online_player_names
+                            .iter()
+                            .any(|n| n.eq_ignore_ascii_case(&pname))
+                        {
+                            g.online_player_names.push(pname);
+                        }
+                    } else {
+                        g.online_players = g.online_players.saturating_sub(1);
+                        g.online_player_names
+                            .retain(|n| !n.eq_ignore_ascii_case(&pname));
                     }
                     stats_changed = Some(g.clone());
                 }
-            } else if let Some((pname, joined)) =
-                crate::telemetry::extract_player_join_or_leave(&line)
-            {
-                let mut g = stats.write().unwrap_or_else(|e| e.into_inner());
-                if joined {
-                    g.online_players = g.online_players.saturating_add(1);
-                    if !g
-                        .online_player_names
-                        .iter()
-                        .any(|n| n.eq_ignore_ascii_case(&pname))
-                    {
-                        g.online_player_names.push(pname);
-                    }
-                } else {
-                    g.online_players = g.online_players.saturating_sub(1);
-                    g.online_player_names
-                        .retain(|n| !n.eq_ignore_ascii_case(&pname));
-                }
-                stats_changed = Some(g.clone());
-            } else if line.contains("joined the game") {
-                let mut g = stats.write().unwrap_or_else(|e| e.into_inner());
-                g.online_players = g.online_players.saturating_add(1);
-                stats_changed = Some(g.clone());
-            } else if line.contains("left the game") {
-                let mut g = stats.write().unwrap_or_else(|e| e.into_inner());
-                g.online_players = g.online_players.saturating_sub(1);
-                stats_changed = Some(g.clone());
             }
 
             if let Some(updated) = stats_changed {

@@ -733,6 +733,14 @@ pub async fn ensure_authlib_injector(
     downloader: &DownloadManager,
     paths: &AppPaths,
 ) -> ThkResult<PathBuf> {
+    ensure_authlib_injector_cancellable(downloader, paths, None).await
+}
+
+pub async fn ensure_authlib_injector_cancellable(
+    downloader: &DownloadManager,
+    paths: &AppPaths,
+    cancel: Option<&CancellationToken>,
+) -> ThkResult<PathBuf> {
     let mut task = DownloadTask::new(AUTHLIB_INJECTOR_URL, paths.authlib_jar.clone());
     task.expected_sha256 = Some(AUTHLIB_INJECTOR_SHA256.to_string());
     task.fallback_urls
@@ -742,7 +750,7 @@ pub async fn ensure_authlib_injector(
             .into(),
     );
     downloader
-        .download_single(&task, None, |_, _, _| {})
+        .download_single(&task, cancel, |_, _, _| {})
         .await?;
     Ok(paths.authlib_jar.clone())
 }

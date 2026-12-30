@@ -193,6 +193,34 @@ mod tests {
         let oom_logs = vec!["Caused by: java.lang.OutOfMemoryError: Java heap space".to_string()];
         let oom_rep = analyze_crash_logs(&oom_logs, 1);
         assert_eq!(oom_rep.category, CrashCategory::OutOfMemory);
+
+        let reserve_oom = vec![
+            "Error occurred during initialization of VM".to_string(),
+            "Could not reserve enough space for 8388608KB object heap".to_string(),
+        ];
+        let reserve_rep = analyze_crash_logs(&reserve_oom, 1);
+        assert_eq!(reserve_rep.category, CrashCategory::OutOfMemory);
+        assert!(reserve_rep.summary_message.contains("giảm mức RAM"));
+
+        let bad_flag = vec![
+            "Unrecognized VM option 'BogusFlag'".to_string(),
+            "Error: Could not create the Java Virtual Machine.".to_string(),
+        ];
+        let bad_rep = analyze_crash_logs(&bad_flag, 1);
+        assert_eq!(bad_rep.category, CrashCategory::JavaException);
+        assert!(bad_rep
+            .root_cause_line
+            .as_deref()
+            .is_some_and(|s| s.contains("Unrecognized VM option")));
+
+        let benign_modname = vec![
+            "[main/INFO]: Loaded mod helper_loadingmodlist_utils 1.0.0".to_string(),
+            "[main/ERROR]: Unexpected shutdown".to_string(),
+        ];
+        assert_ne!(
+            analyze_crash_logs(&benign_modname, 1).category,
+            CrashCategory::ForgeMissingDep
+        );
     }
 
     #[test]

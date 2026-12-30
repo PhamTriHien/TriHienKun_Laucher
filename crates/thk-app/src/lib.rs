@@ -14,9 +14,10 @@ mod views;
 
 use crate::state::LauncherAppState;
 use crate::tray::{TrayAction, TrayController};
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use thk_core::models::CloseBehavior;
 use thk_core::{AppPaths, Database};
@@ -24,8 +25,54 @@ use tracing_subscriber::fmt::MakeWriter;
 
 pub(crate) const LAUNCHER_LOG_FILE_NAME: &str = "launcher.log";
 const LAUNCHER_PREV_LOG_FILE_NAME: &str = "launcher.prev.log";
+const LAUNCHER_INSTANCE_LOCK_FILE_NAME: &str = "launcher.instance.lock";
 const MAX_LAUNCHER_LOG_BYTES: u64 = 4 * 1024 * 1024;
 static PANIC_HOOK_ONCE: Once = Once::new();
+static SINGLE_INSTANCE_LOCK: Mutex<Option<File>> = Mutex::new(None);
+
+pub(crate) fn release_single_instance_lock() {
+    if let Ok(mut guard) = SINGLE_INSTANCE_LOCK.lock() {
+        if let Some(file) = guard.take() {
+            let _ = file.unlock();
+        }
+    }
+}
+
+struct SingleInstanceGuard;
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        release_single_instance_lock();
+    }
+}
+
+enum SingleInstanceLockOutcome {
+    Acquired(SingleInstanceGuard),
+    AlreadyRunning,
+}
+
+fn try_acquire_single_instance_lock(
+    data_root: &Path,
+) -> std::io::Result<SingleInstanceLockOutcome> {
+    std::fs::create_dir_all(data_root)?;
+    let lock_path = data_root.join(LAUNCHER_INSTANCE_LOCK_FILE_NAME);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    match file.try_lock() {
+        Ok(()) => {
+            if let Ok(mut guard) = SINGLE_INSTANCE_LOCK.lock() {
+                *guard = Some(file);
+            }
+            Ok(SingleInstanceLockOutcome::Acquired(SingleInstanceGuard))
+        }
+        Err(TryLockError::WouldBlock) => Ok(SingleInstanceLockOutcome::AlreadyRunning),
+        Err(TryLockError::Error(err)) => Err(err),
+    }
+}
 
 #[cfg(target_os = "windows")]
 fn select_windows_wgpu_backends(rt_handle: &tokio::runtime::Handle) -> egui_wgpu::wgpu::Backends {
@@ -35,7 +82,7 @@ fn select_windows_wgpu_backends(rt_handle: &tokio::runtime::Handle) -> egui_wgpu
     let mut desc = egui_wgpu::wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = egui_wgpu::wgpu::Backends::VULKAN;
     let probe = egui_wgpu::wgpu::Instance::new(desc);
-    let has_vulkan_gpu = rt_handle
+    let has_hw_vulkan = rt_handle
         .block_on(
             probe.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions {
                 power_preference: egui_wgpu::wgpu::PowerPreference::LowPower,
@@ -44,9 +91,17 @@ fn select_windows_wgpu_backends(rt_handle: &tokio::runtime::Handle) -> egui_wgpu
                 ..Default::default()
             }),
         )
-        .is_ok();
-    if has_vulkan_gpu {
+        .ok()
+        .is_some_and(|adapter| {
+            !matches!(
+                adapter.get_info().device_type,
+                egui_wgpu::wgpu::DeviceType::Cpu
+            )
+        });
+    if has_hw_vulkan {
         egui_wgpu::wgpu::Backends::VULKAN
+            | egui_wgpu::wgpu::Backends::DX12
+            | egui_wgpu::wgpu::Backends::GL
     } else {
         egui_wgpu::wgpu::Backends::DX12 | egui_wgpu::wgpu::Backends::GL
     }
@@ -74,12 +129,14 @@ fn build_low_memory_wgpu_configuration(
     create_new.power_preference = egui_wgpu::wgpu::PowerPreference::from_env()
         .unwrap_or(egui_wgpu::wgpu::PowerPreference::LowPower);
     create_new.device_descriptor = Arc::new(|adapter| {
+        let adapter_limits = adapter.limits();
         let base_limits = if adapter.get_info().backend == egui_wgpu::wgpu::Backend::Gl {
-            egui_wgpu::wgpu::Limits::downlevel_webgl2_defaults()
+            egui_wgpu::wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter_limits)
         } else {
-            egui_wgpu::wgpu::Limits::default()
+            egui_wgpu::wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits)
         };
-        let max_dim = adapter.limits().max_texture_dimension_2d.clamp(2048, 8192);
+        let hw_max_2d = adapter.limits().max_texture_dimension_2d;
+        let max_dim = hw_max_2d.min(8192);
         egui_wgpu::wgpu::DeviceDescriptor {
             label: Some("thk egui wgpu device"),
             required_limits: egui_wgpu::wgpu::Limits {
@@ -354,7 +411,37 @@ fn init_tracing(log_dir: Option<&Path>) {
 }
 
 pub fn run_desktop_app() -> Result<(), Box<dyn std::error::Error>> {
+    let dialog_shown = Arc::new(AtomicBool::new(false));
+    if let Err(err) = run_desktop_app_inner(&dialog_shown) {
+        tracing::error!(%err, "TriHienKun Laucher failed to start");
+        if !dialog_shown.swap(true, Ordering::SeqCst) {
+            dialogs::show_startup_error_dialog(
+                "TriHienKun Laucher — Startup error",
+                &format!(
+                    "Không thể khởi động TriHienKun Laucher / Could not start TriHienKun Laucher.\n\n{err}"
+                ),
+            );
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn run_desktop_app_inner(dialog_shown: &Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
     let paths = AppPaths::resolve_default()?;
+    let _instance_guard = match try_acquire_single_instance_lock(&paths.root)? {
+        SingleInstanceLockOutcome::Acquired(guard) => guard,
+        SingleInstanceLockOutcome::AlreadyRunning => {
+            dialog_shown.store(true, Ordering::SeqCst);
+            dialogs::show_startup_error_dialog(
+                "TriHienKun Laucher",
+                "TriHienKun Laucher đang chạy ở khay hệ thống hoặc cửa sổ khác.\n\
+                 TriHienKun Laucher is already running (check the system tray or taskbar).",
+            );
+            return Ok(());
+        }
+    };
+
     init_tracing(Some(&paths.root));
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -377,9 +464,6 @@ pub fn run_desktop_app() -> Result<(), Box<dyn std::error::Error>> {
     let rt_handle = runtime.handle().clone();
 
     let _ = theme::write_icon_assets_if_missing(&paths.root.join("icons"));
-    if Path::new("assets").is_dir() {
-        let _ = theme::write_icon_assets_if_missing(Path::new("assets/icons"));
-    }
 
     let db = Arc::new(Database::open(&paths.db_file)?);
 
@@ -397,6 +481,7 @@ pub fn run_desktop_app() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
+    let dialog_flag = Arc::clone(dialog_shown);
     eframe::run_native(
         "TriHienKun Laucher",
         native_options,
@@ -404,6 +489,7 @@ pub fn run_desktop_app() -> Result<(), Box<dyn std::error::Error>> {
             Ok(app) => Ok(Box::new(app)),
             Err(error) => {
                 tracing::error!(%error, "Launcher initialization failed");
+                dialog_flag.store(true, Ordering::SeqCst);
                 dialogs::show_startup_error_dialog(
                     "TriHienKun Laucher — Startup error",
                     &format!(

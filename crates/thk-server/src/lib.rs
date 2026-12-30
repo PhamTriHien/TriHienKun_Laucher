@@ -682,4 +682,95 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn lifecycle_watchdog_blocks_player_chat_spoofing_and_supports_quoted_jvm_flags() {
+        use crate::manager::classify_server_lifecycle_watchdog_delay;
+        use std::time::Duration;
+        use thk_core::models::{ManagedServer, ServerEngine};
+
+        for spoofed in [
+            "[12:00:01] [Server thread/INFO]: <Griefer> FAILED TO BIND TO PORT!",
+            "[12:00:01] [Server thread/INFO]: [Not Secure] <Griefer> Failed to start the minecraft server",
+            "[12:00:01] [Server thread/INFO]: <Griefer> All dimensions are saved",
+            "[12:00:01] [Server thread/INFO]: [Server] FAILED TO BIND TO PORT",
+        ] {
+            assert_eq!(
+                classify_server_lifecycle_watchdog_delay(spoofed, ServerRuntimeState::Starting),
+                None,
+                "spoofed line must not trigger watchdog: {spoofed}"
+            );
+            assert_eq!(
+                classify_server_lifecycle_watchdog_delay(spoofed, ServerRuntimeState::Online),
+                None
+            );
+            assert_eq!(
+                classify_server_lifecycle_watchdog_delay(spoofed, ServerRuntimeState::Stopping),
+                None
+            );
+        }
+
+        assert_eq!(
+            classify_server_lifecycle_watchdog_delay(
+                "[12:00:02] [Server thread/WARN]: **** FAILED TO BIND TO PORT!",
+                ServerRuntimeState::Starting
+            ),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            classify_server_lifecycle_watchdog_delay(
+                "[12:00:02] [Server thread/WARN]: **** FAILED TO BIND TO PORT!",
+                ServerRuntimeState::Online
+            ),
+            None
+        );
+        assert_eq!(
+            classify_server_lifecycle_watchdog_delay(
+                "[12:10:00] [Server thread/INFO]: All dimensions are saved",
+                ServerRuntimeState::Stopping
+            ),
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(
+            classify_server_lifecycle_watchdog_delay(
+                "[12:10:00] [Server thread/INFO]: All dimensions are saved",
+                ServerRuntimeState::Online
+            ),
+            None
+        );
+
+        let tmp = std::env::temp_dir().join(format!("thk-srv-quoted-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("libraries/net/neoforged/neoforge/21.4")).unwrap();
+        let target_argfile = if cfg!(windows) {
+            "libraries/net/neoforged/neoforge/21.4/win_args.txt"
+        } else {
+            "libraries/net/neoforged/neoforge/21.4/unix_args.txt"
+        };
+        std::fs::write(tmp.join(target_argfile), "-p libraries\n").unwrap();
+        let cross_os_jar = if cfg!(windows) {
+            "@libraries/net/neoforged/neoforge/21.4/unix_args.txt"
+        } else {
+            "@libraries/net/neoforged/neoforge/21.4/win_args.txt"
+        };
+
+        let srv = ManagedServer {
+            id: "nf-1".into(),
+            name: "NeoForge Quoted".into(),
+            engine: ServerEngine::NeoForge,
+            game_version: "1.21.4".into(),
+            server_dir: tmp.clone(),
+            is_custom_dir: false,
+            port: 25565,
+            ram_min_mb: 1024,
+            ram_max_mb: 4096,
+            java_path: None,
+            jvm_flags: r#"-Dcustom.dir="C:\Program Files\My Server" -XX:+UseG1GC"#.into(),
+            jar_file: cross_os_jar.into(),
+            created_at: 0,
+        };
+        let built = build_server_jvm_and_target_args(&srv).unwrap();
+        assert!(built.contains(&r"-Dcustom.dir=C:\Program Files\My Server".to_string()));
+        assert!(built.contains(&format!("@{target_argfile}")));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

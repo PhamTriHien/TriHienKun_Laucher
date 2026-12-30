@@ -728,26 +728,39 @@ async fn discover_and_map_upnp_port(
             continue;
         };
 
-        let map_body = format!(
-            "<NewRemoteHost></NewRemoteHost>\
-             <NewExternalPort>{external_port}</NewExternalPort>\
-             <NewProtocol>TCP</NewProtocol>\
-             <NewInternalPort>{internal_port}</NewInternalPort>\
-             <NewInternalClient>{local_lan_ip}</NewInternalClient>\
-             <NewEnabled>1</NewEnabled>\
-             <NewPortMappingDescription>TriHienKun Minecraft</NewPortMappingDescription>\
-             <NewLeaseDuration>0</NewLeaseDuration>"
-        );
+        let build_map_body = |lease_secs: u32| {
+            format!(
+                "<NewRemoteHost></NewRemoteHost>\
+                 <NewExternalPort>{external_port}</NewExternalPort>\
+                 <NewProtocol>TCP</NewProtocol>\
+                 <NewInternalPort>{internal_port}</NewInternalPort>\
+                 <NewInternalClient>{local_lan_ip}</NewInternalClient>\
+                 <NewEnabled>1</NewEnabled>\
+                 <NewPortMappingDescription>TriHienKun Minecraft</NewPortMappingDescription>\
+                 <NewLeaseDuration>{lease_secs}</NewLeaseDuration>"
+            )
+        };
 
-        match send_soap_action(
+        let mut add_res = send_soap_action(
             &http,
             &control_url,
             &service_type,
             "AddPortMapping",
-            &map_body,
+            &build_map_body(3600),
         )
-        .await
-        {
+        .await;
+        if add_res.is_err() {
+            add_res = send_soap_action(
+                &http,
+                &control_url,
+                &service_type,
+                "AddPortMapping",
+                &build_map_body(0),
+            )
+            .await;
+        }
+
+        match add_res {
             Ok(_) => {
                 let lease = ActiveUpnpLease {
                     control_url: control_url.clone(),
@@ -912,6 +925,7 @@ fn spawn_tcp_bridge_worker(
                 res = listener.accept() => res,
             };
             let Ok((mut inbound, _)) = accepted else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             };
             let _ = inbound.set_nodelay(true);

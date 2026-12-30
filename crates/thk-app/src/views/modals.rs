@@ -182,6 +182,14 @@ fn render_initial_setup_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                             &mut app.font_scale_drag_dirty,
                         );
 
+                        let max_client_ram = thk_core::detect_host_total_ram_mb()
+                            .map(thk_core::safe_max_client_ram_mb)
+                            .unwrap_or(16384)
+                            .clamp(2048, 32768);
+                        if app.settings.default_ram_mb > max_client_ram {
+                            app.settings.default_ram_mb = max_client_ram;
+                            changed = true;
+                        }
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(
@@ -193,7 +201,7 @@ fn render_initial_setup_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                 .add(
                                     egui::Slider::new(
                                         &mut app.settings.default_ram_mb,
-                                        1024..=16384,
+                                        1024..=max_client_ram,
                                     )
                                     .step_by(512.0)
                                     .suffix(" MB"),
@@ -460,13 +468,21 @@ fn render_new_profile_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                         app.ensure_profile_optimization_suggestions(true);
                     }
 
+                    let max_client_ram = thk_core::detect_host_total_ram_mb()
+                        .map(thk_core::safe_max_client_ram_mb)
+                        .unwrap_or(16384)
+                        .clamp(2048, 32768);
+                    app.home.new_draft.ram_mb = app.home.new_draft.ram_mb.min(max_client_ram);
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(app.i18n.t("profile.ram")).strong());
                         ui.add(
-                            egui::Slider::new(&mut app.home.new_draft.ram_mb, 1024..=16384)
-                                .step_by(512.0)
-                                .suffix(" MB"),
+                            egui::Slider::new(
+                                &mut app.home.new_draft.ram_mb,
+                                1024..=max_client_ram,
+                            )
+                            .step_by(512.0)
+                            .suffix(" MB"),
                         );
                     });
 
@@ -1180,11 +1196,20 @@ fn render_new_server_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                     }
                 }
 
+                let max_server_ram = thk_core::detect_host_total_ram_mb()
+                    .map(thk_core::safe_max_server_ram_mb)
+                    .unwrap_or(16384)
+                    .clamp(2048, 32768);
+                app.servers.new_draft.ram_max_mb =
+                    app.servers.new_draft.ram_max_mb.min(max_server_ram);
+                let max_min_ram = 8192u32.min(max_server_ram);
+                app.servers.new_draft.ram_min_mb =
+                    app.servers.new_draft.ram_min_mb.min(app.servers.new_draft.ram_max_mb);
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(app.i18n.tr("RAM tối thiểu:", "Min RAM:"));
                     ui.add(
-                        egui::Slider::new(&mut app.servers.new_draft.ram_min_mb, 512..=8192)
+                        egui::Slider::new(&mut app.servers.new_draft.ram_min_mb, 512..=max_min_ram)
                             .step_by(256.0)
                             .suffix(" MB"),
                     );
@@ -1192,9 +1217,12 @@ fn render_new_server_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(app.i18n.tr("RAM tối đa:", "Max RAM:"));
                     ui.add(
-                        egui::Slider::new(&mut app.servers.new_draft.ram_max_mb, 1024..=16384)
-                            .step_by(512.0)
-                            .suffix(" MB"),
+                        egui::Slider::new(
+                            &mut app.servers.new_draft.ram_max_mb,
+                            1024..=max_server_ram,
+                        )
+                        .step_by(512.0)
+                        .suffix(" MB"),
                     );
                 });
 
@@ -3144,18 +3172,21 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                 }
                             });
 
+                            let mandatory_update_active = app.has_mandatory_launcher_update();
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
                                 let auto_upd_lbl = app
                                     .i18n
                                     .tr("Tự kiểm tra khi mở", "Check on startup")
                                     .to_string();
-                                changed |= crate::views::wrapped_checkbox(
-                                    ui,
-                                    &mut app.settings.auto_check_updates,
-                                    auto_upd_lbl,
-                                )
-                                .changed();
+                                ui.add_enabled_ui(!mandatory_update_active, |ui| {
+                                    changed |= crate::views::wrapped_checkbox(
+                                        ui,
+                                        &mut app.settings.auto_check_updates,
+                                        auto_upd_lbl,
+                                    )
+                                    .changed();
+                                });
                                 let auto_dl_lbl = app
                                     .i18n
                                     .tr(
@@ -3427,22 +3458,24 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                             .id_salt("settings_updater_repo_advanced")
                             .default_open(false)
                             .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(app.i18n.tr("Kho GitHub:", "GitHub Repo:"));
-                                    let repo_w =
-                                        230.0_f32.min((ui.max_rect().width() - 16.0).max(72.0));
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(
-                                                &mut app.settings.github_repo,
+                                ui.add_enabled_ui(!app.has_mandatory_launcher_update(), |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(app.i18n.tr("Kho GitHub:", "GitHub Repo:"));
+                                        let repo_w =
+                                            230.0_f32.min((ui.max_rect().width() - 16.0).max(72.0));
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut app.settings.github_repo,
+                                                )
+                                                .desired_width(repo_w),
                                             )
-                                            .desired_width(repo_w),
-                                        )
-                                        .changed()
-                                    {
-                                        app.invalidate_updater_state_for_repo_change();
-                                        changed = true;
-                                    }
+                                            .changed()
+                                        {
+                                            app.invalidate_updater_state_for_repo_change();
+                                            changed = true;
+                                        }
+                                    });
                                 });
                             });
                         },
@@ -3990,10 +4023,15 @@ fn render_disk_pack_import_modal(app: &mut LauncherAppState, ctx: &egui::Context
                         );
                         ui.add_space(6.0);
 
+                        let max_client_ram = thk_core::detect_host_total_ram_mb()
+                            .map(thk_core::safe_max_client_ram_mb)
+                            .unwrap_or(16384)
+                            .clamp(2048, 32768);
+                        ram_mb = ram_mb.min(max_client_ram);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(&lbl_ram).strong());
                             ui.add(
-                                egui::Slider::new(&mut ram_mb, 2048..=16384)
+                                egui::Slider::new(&mut ram_mb, 2048..=max_client_ram)
                                     .step_by(512.0)
                                     .suffix(" MB"),
                             );
