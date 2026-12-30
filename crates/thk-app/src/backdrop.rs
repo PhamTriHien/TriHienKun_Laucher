@@ -254,6 +254,7 @@ pub struct RpgBackdropSlideshow {
     immediate_theme_target: Option<usize>,
     pending_decode_idx: Option<usize>,
     decode_rx: Option<Receiver<(usize, Option<ColorImage>)>>,
+    failed_slides: std::collections::HashSet<usize>,
 }
 
 impl Default for RpgBackdropSlideshow {
@@ -277,6 +278,7 @@ impl RpgBackdropSlideshow {
             immediate_theme_target: None,
             pending_decode_idx: None,
             decode_rx: None,
+            failed_slides: std::collections::HashSet::new(),
         }
     }
 
@@ -292,6 +294,7 @@ impl RpgBackdropSlideshow {
         self.immediate_theme_target = None;
         self.pending_decode_idx = None;
         self.decode_rx = None;
+        self.failed_slides.clear();
     }
 
     pub fn active_slide_count() -> usize {
@@ -315,6 +318,7 @@ impl RpgBackdropSlideshow {
                 self.pending_decode_idx = None;
             }
             if let Some(color_img) = img_opt {
+                self.failed_slides.remove(&idx);
                 let slot_name = self.alloc_slot_name();
                 let tex = ctx.load_texture(slot_name, color_img, TextureOptions::LINEAR);
                 if self.current_tex.is_none() {
@@ -325,11 +329,16 @@ impl RpgBackdropSlideshow {
                     self.next_idx = Some(idx);
                     self.next_tex = Some(tex);
                 }
+            } else {
+                self.failed_slides.insert(idx);
             }
         }
     }
 
     fn spawn_async_decode(&mut self, ctx: &Context, target_idx: usize, max_dim: u32) {
+        if self.failed_slides.contains(&target_idx) {
+            return;
+        }
         if self.next_idx == Some(target_idx) && self.next_tex.is_some() {
             return;
         }
@@ -440,10 +449,10 @@ impl RpgBackdropSlideshow {
                 if should_preload {
                     self.spawn_async_decode(ctx, target_idx, target_dim);
                 }
-                let wake_ms = if should_preload {
+                let wake_ms = if should_preload && !self.failed_slides.contains(&target_idx) {
                     120
                 } else {
-                    ((remaining_secs - PRELOAD_LEAD_SECS).max(0.25) * 1000.0).min(500.0) as u64
+                    ((remaining_secs - PRELOAD_LEAD_SECS).max(0.25) * 1000.0) as u64
                 };
                 ctx.request_repaint_after(Duration::from_millis(wake_ms));
             }

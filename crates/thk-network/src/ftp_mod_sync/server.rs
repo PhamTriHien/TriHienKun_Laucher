@@ -668,9 +668,14 @@ async fn handle_ftp_control_session(
                 write_half
                     .write_all(b"150 Opening ASCII mode data connection for directory listing.\r\n")
                     .await?;
-                if data_stream.write_all(listing.as_bytes()).await.is_ok()
-                    && data_stream.shutdown().await.is_ok()
-                {
+                let list_ok = tokio::select! {
+                    _ = ctx.cancel.cancelled() => return Err(ThkError::Cancelled),
+                    res = timeout(Duration::from_secs(30), async {
+                        data_stream.write_all(listing.as_bytes()).await?;
+                        data_stream.shutdown().await
+                    }) => matches!(res, Ok(Ok(()))),
+                };
+                if list_ok {
                     drop(data_stream);
                     write_half.write_all(b"226 Directory send OK.\r\n").await?;
                 } else {
@@ -732,7 +737,7 @@ async fn handle_ftp_control_session(
                     stream_target_to_socket(target, offset, &mut data_stream, &ctx).await;
                 match stream_res {
                     Ok(()) => {
-                        let _ = data_stream.shutdown().await;
+                        let _ = timeout(Duration::from_secs(30), data_stream.shutdown()).await;
                         drop(data_stream);
                         write_half.write_all(b"226 Transfer complete.\r\n").await?;
                     }
@@ -786,7 +791,9 @@ async fn stream_target_to_socket(
                 ctx.upload_limiter.acquire(chunk_sz, &ctx.cancel).await?;
                 tokio::select! {
                     _ = ctx.cancel.cancelled() => return Err(ThkError::Cancelled),
-                    res = data_stream.write_all(&slice[pos..pos + chunk_sz]) => res?,
+                    res = timeout(Duration::from_secs(30), data_stream.write_all(&slice[pos..pos + chunk_sz])) => {
+                        res.map_err(|_| ThkError::Process("FTP data write timed out.".into()))??;
+                    }
                 }
                 pos += chunk_sz;
                 ctx.speed_meter.record_bytes(chunk_sz as u64);
@@ -813,7 +820,9 @@ async fn stream_target_to_socket(
                 ctx.upload_limiter.acquire(n, &ctx.cancel).await?;
                 tokio::select! {
                     _ = ctx.cancel.cancelled() => return Err(ThkError::Cancelled),
-                    res = data_stream.write_all(&buf[..n]) => res?,
+                    res = timeout(Duration::from_secs(30), data_stream.write_all(&buf[..n])) => {
+                        res.map_err(|_| ThkError::Process("FTP data write timed out.".into()))??;
+                    }
                 }
                 ctx.speed_meter.record_bytes(n as u64);
                 ctx.total_bytes_sent.fetch_add(n as u64, Ordering::Relaxed);

@@ -258,6 +258,55 @@ fn map_cf_summary(m: CfMod, fallback_kind: ContentKind) -> ProjectSummary {
     }
 }
 
+pub(crate) async fn get_curseforge_projects_batch(
+    downloader: &DownloadManager,
+    mod_ids: &[u64],
+    fallback_kind: ContentKind,
+    api_key: Option<&str>,
+) -> HashMap<String, ProjectSummary> {
+    let mut out = HashMap::new();
+    if mod_ids.is_empty() {
+        return out;
+    }
+    let clean_key = api_key.map(str::trim).filter(|k| !k.is_empty());
+    for chunk in mod_ids.chunks(200) {
+        let payload = json!({ "modIds": chunk });
+        let parsed_opt: Option<CfEnvelope<Vec<CfMod>>> = if let Some(key) = clean_key {
+            match downloader
+                .client()
+                .post(format!("{CF_OFFICIAL_BASE}/mods"))
+                .header("Accept", "application/json")
+                .header("x-api-key", key)
+                .json(&payload)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => resp.json().await.ok(),
+                _ => None,
+            }
+        } else {
+            match downloader
+                .client()
+                .post(format!("{CF_PROXY_BASE}/mods"))
+                .header("Accept", "application/json")
+                .json(&payload)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => resp.json().await.ok(),
+                _ => None,
+            }
+        };
+        if let Some(env) = parsed_opt {
+            for m in env.data {
+                let sum = map_cf_summary(m, fallback_kind);
+                out.insert(sum.project_id.clone(), sum);
+            }
+        }
+    }
+    out
+}
+
 pub async fn get_curseforge_project(
     downloader: &DownloadManager,
     project_id: &str,
@@ -498,6 +547,20 @@ where
         SafePath::resolve_child(&profile.instance_path, content_kind.instance_subdir())?;
     tokio::fs::create_dir_all(&dest_subdir).await?;
 
+    let already_installed_projects: HashSet<String> = db
+        .list_installed_content(&profile.id, content_kind)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| {
+            r.provider == ProviderSource::CurseForge
+                && (dest_subdir.join(&r.file_name).is_file()
+                    || dest_subdir
+                        .join(format!("{}.disabled", r.file_name))
+                        .is_file())
+        })
+        .map(|r| r.project_id)
+        .collect();
+
     let mut queue = vec![(project_summary.clone(), version.clone())];
     let mut visited = HashSet::new();
     let mut tasks = Vec::new();
@@ -547,7 +610,9 @@ where
             let ldr = (content_kind == ContentKind::Mod && profile.loader != LoaderType::Vanilla)
                 .then_some(profile.loader);
             for dep in &ver.dependencies {
-                if dep.relation != DependencyRelation::Required || visited.contains(&dep.project_id)
+                if dep.relation != DependencyRelation::Required
+                    || visited.contains(&dep.project_id)
+                    || already_installed_projects.contains(&dep.project_id)
                 {
                     continue;
                 }
@@ -925,7 +990,13 @@ where
         return Err(ThkError::Cancelled);
     }
     tokio::fs::create_dir_all(instance_dir).await?;
-    let manifest_raw = read_zip_entry_string(zip_path, "manifest.json")?.ok_or_else(|| {
+    let zip_for_manifest = zip_path.to_path_buf();
+    let manifest_raw = tokio::task::spawn_blocking(move || {
+        read_zip_entry_string(&zip_for_manifest, "manifest.json")
+    })
+    .await
+    .map_err(|e| ThkError::Process(format!("CurseForge manifest read worker failed: {e}")))??
+    .ok_or_else(|| {
         ThkError::InvalidInput("Missing manifest.json inside CurseForge modpack ZIP".into())
     })?;
     let manifest: CfPackManifest = serde_json::from_str(&manifest_raw)?;

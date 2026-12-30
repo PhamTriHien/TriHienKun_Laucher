@@ -60,35 +60,54 @@ impl DownloadTask {
     }
 }
 
+struct SpeedMeterState {
+    buckets: VecDeque<(Instant, u64)>,
+    window_bytes: u64,
+}
+
 struct SpeedMeter {
-    samples: Mutex<VecDeque<(Instant, u64)>>,
+    state: Mutex<SpeedMeterState>,
 }
 
 impl SpeedMeter {
     fn new() -> Self {
         Self {
-            samples: Mutex::new(VecDeque::with_capacity(128)),
+            state: Mutex::new(SpeedMeterState {
+                buckets: VecDeque::with_capacity(48),
+                window_bytes: 0,
+            }),
         }
     }
 
     fn record_delta(&self, bytes_delta: u64) -> u64 {
+        const WINDOW: Duration = Duration::from_secs(2);
+        const BUCKET_COALESCE: Duration = Duration::from_millis(50);
+
         let now = Instant::now();
-        let window = Duration::from_secs(2);
-        let mut guard = self.samples.lock().unwrap_or_else(|e| e.into_inner());
-        if bytes_delta > 0 {
-            guard.push_back((now, bytes_delta));
-        }
-        while let Some(&(ts, _)) = guard.front() {
-            if now.duration_since(ts) > window {
-                guard.pop_front();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(&(ts, old_bytes)) = guard.buckets.front() {
+            if now.duration_since(ts) > WINDOW {
+                guard.buckets.pop_front();
+                guard.window_bytes = guard.window_bytes.saturating_sub(old_bytes);
             } else {
                 break;
             }
         }
-        let sum: u64 = guard.iter().map(|(_, b)| *b).sum();
-        if let Some(&(oldest, _)) = guard.front() {
+        if bytes_delta > 0 {
+            guard.window_bytes = guard.window_bytes.saturating_add(bytes_delta);
+            if let Some(back) = guard.buckets.back_mut() {
+                if now.duration_since(back.0) < BUCKET_COALESCE {
+                    back.1 = back.1.saturating_add(bytes_delta);
+                } else {
+                    guard.buckets.push_back((now, bytes_delta));
+                }
+            } else {
+                guard.buckets.push_back((now, bytes_delta));
+            }
+        }
+        if let Some(&(oldest, _)) = guard.buckets.front() {
             let elapsed = now.duration_since(oldest).as_secs_f64().max(0.2);
-            (sum as f64 / elapsed) as u64
+            (guard.window_bytes as f64 / elapsed) as u64
         } else {
             0
         }
@@ -367,8 +386,36 @@ impl DownloadManager {
     }
 
     pub async fn get_bytes(&self, url: &str) -> ThkResult<Vec<u8>> {
+        const DEFAULT_MAX_BYTES: usize = 32 * 1024 * 1024;
+        self.get_bytes_limited(url, DEFAULT_MAX_BYTES).await
+    }
+
+    pub async fn get_bytes_limited(&self, url: &str, max_bytes: usize) -> ThkResult<Vec<u8>> {
         let resp = self.send_metadata_with_retry(url, &[]).await?;
-        Ok(resp.bytes().await?.to_vec())
+        if let Some(cl) = resp.content_length() {
+            if cl > max_bytes as u64 {
+                return Err(ThkError::InvalidInput(format!(
+                    "Response from {url} exceeds {max_bytes} byte limit ({cl} bytes)"
+                )));
+            }
+        }
+        let cap = resp
+            .content_length()
+            .and_then(|c| usize::try_from(c).ok())
+            .unwrap_or(0)
+            .min(max_bytes);
+        let mut out = Vec::with_capacity(cap);
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res?;
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(ThkError::InvalidInput(format!(
+                    "Response from {url} exceeded {max_bytes} byte limit while streaming"
+                )));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
     }
 
     pub async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> ThkResult<T> {
@@ -674,6 +721,32 @@ impl DownloadManager {
         } else {
             None
         };
+        if status == reqwest::StatusCode::PARTIAL_CONTENT
+            && (!attempt_resume || resumed_total.is_none())
+        {
+            let _ = fs::remove_file(tmp_path).await;
+            on_chunk(0, 0, task.expected_size.unwrap_or(0));
+            return Err((
+                ThkError::InvalidInput(format!(
+                    "Invalid or missing Content-Range on 206 Partial Content for '{}'; restarting clean download",
+                    task.label
+                )),
+                Some(Duration::from_millis(200)),
+            ));
+        }
+        if let (Some(expected), Some(server_total)) = (task.expected_size, resumed_total) {
+            if expected != server_total {
+                let _ = fs::remove_file(tmp_path).await;
+                on_chunk(0, 0, expected);
+                return Err((
+                    ThkError::InvalidInput(format!(
+                        "Content-Range total {server_total} mismatches expected {expected} for '{}'",
+                        task.label
+                    )),
+                    Some(Duration::from_millis(200)),
+                ));
+            }
+        }
         let resumed = attempt_resume
             && status == reqwest::StatusCode::PARTIAL_CONTENT
             && resumed_total.is_some();
@@ -776,7 +849,7 @@ impl DownloadManager {
             return Err(err);
         }
 
-        if let Some(expected) = task.expected_size {
+        if let Some(expected) = task.expected_size.or(resumed_total) {
             if downloaded != expected {
                 let server_total_matches_expected = if resumed {
                     resumed_total == Some(expected)
@@ -1426,6 +1499,69 @@ mod tests {
         let mgr = DownloadManager::new().unwrap();
         let err = mgr.get_bytes(&url).await.unwrap_err();
         assert!(err.to_string().contains("300"));
+        server.await.unwrap();
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_content_without_valid_content_range_resets_instead_of_corrupting() {
+        let root = std::env::temp_dir().join(format!("thk-bad206-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).await.unwrap();
+        let dest = root.join("asset.bin");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/asset.bin", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut s0, _) = listener.accept().await.unwrap();
+            let mut req0 = [0u8; 1024];
+            let _ = s0.read(&mut req0).await.unwrap();
+            s0.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n012345",
+            )
+            .await
+            .unwrap();
+            drop(s0);
+
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut req1 = [0u8; 1024];
+            let n1 = s1.read(&mut req1).await.unwrap();
+            assert!(String::from_utf8_lossy(&req1[..n1])
+                .to_ascii_lowercase()
+                .contains("range: bytes=6-"));
+            s1.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Length: 10\r\nConnection: close\r\n\r\n6789abcdef",
+            )
+            .await
+            .unwrap();
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let mut req2 = [0u8; 1024];
+            let n2 = s2.read(&mut req2).await.unwrap();
+            assert!(!String::from_utf8_lossy(&req2[..n2])
+                .to_ascii_lowercase()
+                .contains("range:"));
+            s2.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n0123456789abcdef",
+            )
+            .await
+            .unwrap();
+        });
+
+        let meter = SpeedMeter::new();
+        for _ in 0..200 {
+            let _ = meter.record_delta(16_384);
+        }
+        assert!(meter.record_delta(0) > 0);
+        assert!(meter.state.lock().unwrap().buckets.len() <= 40);
+
+        let task = DownloadTask::new(url, dest.clone());
+        let mgr = DownloadManager::new().unwrap();
+        mgr.download_batch("recover-206", vec![task], 1, None, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&dest).await.unwrap(), b"0123456789abcdef");
+
         server.await.unwrap();
         fs::remove_dir_all(root).await.unwrap();
     }

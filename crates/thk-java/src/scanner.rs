@@ -54,12 +54,30 @@ pub fn scan_java_installations(runtimes_dir: &Path) -> Vec<JavaInstallation> {
                 candidates.push((direct, false));
                 continue;
             }
+            let is_ms_root = sys_root
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("Microsoft"));
             if let Ok(entries) = std::fs::read_dir(&sys_root) {
                 for entry in entries.flatten() {
-                    if entry.file_name().to_string_lossy().starts_with('.') {
+                    let fname = entry.file_name();
+                    let name_lossy = fname.to_string_lossy();
+                    if name_lossy.starts_with('.') {
                         continue;
                     }
-                    if let Some(bin) = find_java_executable_in_dir(&entry.path(), 4) {
+                    if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+                        continue;
+                    }
+                    if is_ms_root {
+                        let low = name_lossy.to_ascii_lowercase();
+                        if !low.starts_with("jdk")
+                            && !low.starts_with("jre")
+                            && !low.starts_with("openjdk")
+                        {
+                            continue;
+                        }
+                    }
+                    let depth = if is_ms_root { 2 } else { 4 };
+                    if let Some(bin) = find_java_executable_in_dir(&entry.path(), depth) {
                         candidates.push((bin, false));
                     }
                 }
@@ -112,11 +130,14 @@ pub fn find_java_executable_in_dir(dir: &Path, max_depth: usize) -> Option<PathB
 
     let entries = std::fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            if let Some(found) = find_java_executable_in_dir(&p, max_depth - 1) {
-                return Some(found);
-            }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        if let Some(found) = find_java_executable_in_dir(&entry.path(), max_depth - 1) {
+            return Some(found);
         }
     }
     None
@@ -535,6 +556,7 @@ fn platform_java_search_roots() -> Vec<PathBuf> {
         for &env_key in env_keys {
             if let Ok(base) = std::env::var(env_key) {
                 let p = PathBuf::from(base);
+                let is_local_app_data = env_key.eq_ignore_ascii_case("LOCALAPPDATA");
                 for sub in [
                     "Java",
                     "Eclipse Adoptium",
@@ -548,6 +570,9 @@ fn platform_java_search_roots() -> Vec<PathBuf> {
                     "Programs\\Eclipse Adoptium",
                     "Programs\\Amazon Corretto",
                 ] {
+                    if is_local_app_data && sub == "Microsoft" {
+                        continue;
+                    }
                     roots.push(p.join(sub));
                 }
             }

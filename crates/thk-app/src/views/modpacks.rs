@@ -187,6 +187,7 @@ fn render_top_command_bar(app: &mut LauncherAppState, ui: &mut egui::Ui) {
             app.modpacks.content_kind = ContentKind::Modpack;
         }
         app.modpacks.selected = None;
+        app.modpacks.detail_normalized_md = None;
         app.modpacks.selected_preview = None;
         app.modpacks.detail_loading = false;
         app.modpacks.md_cache = Default::default();
@@ -1394,6 +1395,7 @@ fn render_project_detail_view(app: &mut LauncherAppState, ui: &mut egui::Ui) {
                 {
                     app.click_sfx();
                     app.modpacks.selected = None;
+                    app.modpacks.detail_normalized_md = None;
                     app.modpacks.selected_preview = None;
                     app.modpacks.lightbox_idx = None;
                     app.modpacks.md_cache = Default::default();
@@ -1610,7 +1612,20 @@ fn render_detail_overview_tab(
     detail: &ProjectDetail,
     p_col: Color32,
 ) {
-    let md_body = normalize_project_markdown(&detail.body_markdown, &detail.summary.summary);
+    let md_body = match app.modpacks.detail_normalized_md.as_ref() {
+        Some((pid, cached)) if pid == &detail.summary.project_id => std::sync::Arc::clone(cached),
+        _ => {
+            let norm = std::sync::Arc::<str>::from(normalize_project_markdown(
+                &detail.body_markdown,
+                &detail.summary.summary,
+            ));
+            app.modpacks.detail_normalized_md = Some((
+                detail.summary.project_id.clone(),
+                std::sync::Arc::clone(&norm),
+            ));
+            norm
+        }
+    };
     gaming_card_3d(
         ui,
         "modpack_detail_md_card",
@@ -1933,13 +1948,13 @@ fn render_detail_gallery_tab(
     let cols: usize = if avail_w >= 620.0 { 2 } else { 1 };
     let gap = 12.0;
 
+    let gallery_max_dim = if app.settings.low_ram_mode { 384 } else { 512 };
     let mut clicked_idx: Option<usize> = None;
 
     for (chunk_i, row_imgs) in detail.gallery.chunks(cols).enumerate() {
         render_top_aligned_grid_row(ui, cols, gap, row_imgs.len(), |cell_ui, local_i, cell_w| {
             let global_idx = chunk_i * cols + local_i;
             let img = &row_imgs[local_i];
-            let tex_opt = app.request_modpack_texture(&img.url, 960);
             let inner_w = (cell_w - 20.0).max(120.0);
             let img_h = (inner_w * 9.0 / 16.0).clamp(120.0, 260.0);
 
@@ -1952,6 +1967,11 @@ fn render_detail_gallery_tab(
                 |ui| {
                     let (img_rect, _) =
                         ui.allocate_exact_size(vec2(inner_w, img_h), Sense::hover());
+                    let tex_opt = if ui.is_rect_visible(img_rect) {
+                        app.request_modpack_texture(&img.url, gallery_max_dim)
+                    } else {
+                        None
+                    };
                     let slot_bg = if ui.visuals().dark_mode {
                         Color32::from_rgb(20, 29, 44)
                     } else {
@@ -2033,7 +2053,8 @@ fn render_gallery_lightbox_modal(app: &mut LauncherAppState, ctx: &egui::Context
     let safe_idx = idx.min(count - 1);
     let img = detail.gallery[safe_idx].clone();
     let p_col = provider_accent(detail.summary.provider);
-    let tex_opt = app.request_modpack_texture(&img.url, 1280);
+    let lightbox_max_dim = if app.settings.low_ram_mode { 960 } else { 1280 };
+    let tex_opt = app.request_modpack_texture(&img.url, lightbox_max_dim);
 
     if ctx.input(|i| i.key_pressed(Key::Escape)) {
         app.modpacks.lightbox_idx = None;

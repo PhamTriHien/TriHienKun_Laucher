@@ -471,7 +471,7 @@ fn render_hero_launch_banner(
     render_state: Option<&egui_wgpu::RenderState>,
 ) {
     let low_ram = app.settings.low_ram_mode;
-    if !low_ram {
+    if !low_ram && render_state.is_some() {
         app.sync_3d_viewport_textures(render_state);
     }
     let hero_icon_tex = profile

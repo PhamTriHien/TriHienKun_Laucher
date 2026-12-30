@@ -566,11 +566,12 @@ impl LanShareCoordinator {
                     .unwrap_or_else(|e| e.into_inner());
                 if self.direct_host_generation.load(Ordering::SeqCst) == session_gen {
                     *active = Some(handle.clone());
+                    Ok(handle)
                 } else {
                     drop(active);
                     handle.stop();
+                    Err(ThkError::Cancelled)
                 }
-                Ok(handle)
             }
             Err(err) => {
                 if self.direct_host_generation.load(Ordering::SeqCst) == session_gen {
@@ -1189,21 +1190,35 @@ impl LanShareCoordinator {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
                 if let Some(mut cfg) = auto_host_cfg {
-                    cfg.local_target_port = ann.port;
-                    if cfg.motd.trim().is_empty() {
-                        cfg.motd = ann.motd.clone();
-                    }
-                    let coord_dh = coord.clone();
-                    tokio::spawn(async move {
-                        if let Err(err) = coord_dh.start_direct_host(cfg).await {
-                            let _ =
-                                coord_dh
-                                    .events_tx
-                                    .send(LanTunnelEvent::DirectHostStatusChanged(
-                                        DirectHostStatus::Error(err.to_string()),
-                                    ));
+                    let already_hosting_port = coord
+                        .active_direct_host
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map(DirectPortHostHandle::current_status)
+                        .is_some_and(|st| match st {
+                            DirectHostStatus::Starting { local_port, .. } => local_port == ann.port,
+                            DirectHostStatus::Running(info) => info.local_port == ann.port,
+                            _ => false,
+                        });
+                    if !already_hosting_port {
+                        cfg.local_target_port = ann.port;
+                        if cfg.motd.trim().is_empty() {
+                            cfg.motd = ann.motd.clone();
                         }
-                    });
+                        let coord_dh = coord.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = coord_dh.start_direct_host(cfg).await {
+                                if !matches!(err, ThkError::Cancelled) {
+                                    let _ = coord_dh.events_tx.send(
+                                        LanTunnelEvent::DirectHostStatusChanged(
+                                            DirectHostStatus::Error(err.to_string()),
+                                        ),
+                                    );
+                                }
+                            }
+                        });
+                    }
                 }
 
                 if coord.auto_open_virtual_host.load(Ordering::SeqCst) {
@@ -1241,18 +1256,31 @@ impl LanShareCoordinator {
                 }
 
                 if coord.auto_open_bore_flag.load(Ordering::SeqCst) {
-                    let (srv, sec) = coord
-                        .bore_relay_config
+                    let already_tunneling_port = coord
+                        .active_tunnel
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    let coord_bore = coord.clone();
-                    let ann_port = ann.port;
-                    tokio::spawn(async move {
-                        let _ = coord_bore
-                            .start_manual_tunnel(ann_port, srv.as_deref(), sec.as_deref())
-                            .await;
-                    });
+                        .as_ref()
+                        .map(BoreTunnelHandle::current_status)
+                        .is_some_and(|st| match st {
+                            TunnelStatus::Connecting { local_port }
+                            | TunnelStatus::Running { local_port, .. } => local_port == ann.port,
+                            _ => false,
+                        });
+                    if !already_tunneling_port {
+                        let (srv, sec) = coord
+                            .bore_relay_config
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let coord_bore = coord.clone();
+                        let ann_port = ann.port;
+                        tokio::spawn(async move {
+                            let _ = coord_bore
+                                .start_manual_tunnel(ann_port, srv.as_deref(), sec.as_deref())
+                                .await;
+                        });
+                    }
                 }
             }
 

@@ -89,12 +89,53 @@ pub fn is_eula_accepted(server_dir: &Path) -> bool {
     })
 }
 
+fn atomic_write_text(path: &Path, content: &str) -> ThkResult<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let tmp_path = path.with_file_name(format!(".thk-{file_name}-{}.tmp", uuid::Uuid::new_v4()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    if let Err(err) = thk_core::rename_with_retry_sync(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn parse_server_json_list<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    label: &str,
+) -> ThkResult<Vec<T>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(path)?;
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str::<Vec<T>>(&raw)
+        .map_err(|e| ThkError::InvalidInput(format!("Malformed {label} JSON: {e}")))
+}
+
 pub fn write_eula_accepted(server_dir: &Path) -> ThkResult<()> {
     fs::create_dir_all(server_dir)?;
     let eula_path = SafePath::resolve_child(server_dir, "eula.txt")?;
     let content = "# Agreed via TriHienKun Laucher (https://aka.ms/MinecraftEULA)\neula=true\n";
-    fs::write(eula_path, content)?;
-    Ok(())
+    atomic_write_text(&eula_path, content)
 }
 
 pub fn read_server_properties(server_dir: &Path) -> ThkResult<BTreeMap<String, String>> {
@@ -136,8 +177,7 @@ pub fn write_server_properties_patch(
     };
 
     let updated = apply_properties_patch_str(&existing, patch);
-    fs::write(props_path, updated)?;
-    Ok(())
+    atomic_write_text(&props_path, &updated)
 }
 
 pub fn apply_properties_patch_str(existing: &str, patch: &BTreeMap<String, String>) -> String {
@@ -212,8 +252,11 @@ pub async fn resolve_player_uuid_for_server(
     username: &str,
 ) -> (String, String) {
     let clean_name = sanitize_single_line(username);
-    let online_mode = read_server_properties(server_dir)
+    let props_dir = server_dir.to_path_buf();
+    let online_mode = tokio::task::spawn_blocking(move || read_server_properties(&props_dir))
+        .await
         .ok()
+        .and_then(Result::ok)
         .and_then(|props| props.get("online-mode").cloned())
         .map(|v| !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true);
@@ -239,7 +282,10 @@ pub async fn resolve_player_uuid_for_server(
                 );
             }
         }
-        if let Ok(known) = read_known_players(server_dir) {
+        let known_dir = server_dir.to_path_buf();
+        if let Ok(Ok(known)) =
+            tokio::task::spawn_blocking(move || read_known_players(&known_dir)).await
+        {
             if let Some(found) = known
                 .into_iter()
                 .find(|k| k.name.eq_ignore_ascii_case(&clean_name))
@@ -301,11 +347,7 @@ pub fn list_runnable_server_targets(server_dir: &Path) -> Vec<String> {
 
 pub fn read_whitelist(server_dir: &Path) -> ThkResult<Vec<WhitelistEntry>> {
     let path = SafePath::resolve_child(server_dir, "whitelist.json")?;
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let raw = fs::read_to_string(path)?;
-    Ok(serde_json::from_str::<Vec<WhitelistEntry>>(&raw).unwrap_or_default())
+    parse_server_json_list(&path, "whitelist.json")
 }
 
 pub fn upsert_whitelist_player(
@@ -336,7 +378,7 @@ pub fn upsert_whitelist_player(
     }
 
     let path = SafePath::resolve_child(server_dir, "whitelist.json")?;
-    fs::write(path, serde_json::to_string_pretty(&list)?)?;
+    atomic_write_text(&path, &serde_json::to_string_pretty(&list)?)?;
     Ok(list)
 }
 
@@ -344,17 +386,13 @@ pub fn remove_whitelist_player(server_dir: &Path, name: &str) -> ThkResult<Vec<W
     let mut list = read_whitelist(server_dir)?;
     list.retain(|e| !e.name.eq_ignore_ascii_case(name.trim()));
     let path = SafePath::resolve_child(server_dir, "whitelist.json")?;
-    fs::write(path, serde_json::to_string_pretty(&list)?)?;
+    atomic_write_text(&path, &serde_json::to_string_pretty(&list)?)?;
     Ok(list)
 }
 
 pub fn read_banned_players(server_dir: &Path) -> ThkResult<Vec<BannedPlayerEntry>> {
     let path = SafePath::resolve_child(server_dir, "banned-players.json")?;
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let raw = fs::read_to_string(path)?;
-    Ok(serde_json::from_str::<Vec<BannedPlayerEntry>>(&raw).unwrap_or_default())
+    parse_server_json_list(&path, "banned-players.json")
 }
 
 pub fn add_banned_player(
@@ -389,7 +427,7 @@ pub fn add_banned_player(
         },
     });
     let path = SafePath::resolve_child(server_dir, "banned-players.json")?;
-    fs::write(path, serde_json::to_string_pretty(&list)?)?;
+    atomic_write_text(&path, &serde_json::to_string_pretty(&list)?)?;
     Ok(list)
 }
 
@@ -397,17 +435,13 @@ pub fn remove_banned_player(server_dir: &Path, name: &str) -> ThkResult<Vec<Bann
     let mut list = read_banned_players(server_dir)?;
     list.retain(|e| !e.name.eq_ignore_ascii_case(name.trim()));
     let path = SafePath::resolve_child(server_dir, "banned-players.json")?;
-    fs::write(path, serde_json::to_string_pretty(&list)?)?;
+    atomic_write_text(&path, &serde_json::to_string_pretty(&list)?)?;
     Ok(list)
 }
 
 pub fn read_ops(server_dir: &Path) -> ThkResult<Vec<OpEntry>> {
     let path = SafePath::resolve_child(server_dir, "ops.json")?;
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let raw = fs::read_to_string(path)?;
-    let mut list = serde_json::from_str::<Vec<OpEntry>>(&raw).unwrap_or_default();
+    let mut list: Vec<OpEntry> = parse_server_json_list(&path, "ops.json")?;
     for item in &mut list {
         item.level = item.level.clamp(1, 4);
     }
@@ -449,7 +483,7 @@ pub fn upsert_op_player(
     }
     fs::create_dir_all(server_dir)?;
     let path = SafePath::resolve_child(server_dir, "ops.json")?;
-    fs::write(path, serde_json::to_string_pretty(&list)?)?;
+    atomic_write_text(&path, &serde_json::to_string_pretty(&list)?)?;
     Ok(list)
 }
 
@@ -458,17 +492,13 @@ pub fn remove_op_player(server_dir: &Path, name: &str) -> ThkResult<Vec<OpEntry>
     list.retain(|e| !e.name.eq_ignore_ascii_case(name.trim()));
     fs::create_dir_all(server_dir)?;
     let path = SafePath::resolve_child(server_dir, "ops.json")?;
-    fs::write(path, serde_json::to_string_pretty(&list)?)?;
+    atomic_write_text(&path, &serde_json::to_string_pretty(&list)?)?;
     Ok(list)
 }
 
 pub fn read_banned_ips(server_dir: &Path) -> ThkResult<Vec<BannedIpEntry>> {
     let path = SafePath::resolve_child(server_dir, "banned-ips.json")?;
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let raw = fs::read_to_string(path)?;
-    Ok(serde_json::from_str::<Vec<BannedIpEntry>>(&raw).unwrap_or_default())
+    parse_server_json_list(&path, "banned-ips.json")
 }
 
 pub fn add_banned_ip(server_dir: &Path, ip: &str, reason: &str) -> ThkResult<Vec<BannedIpEntry>> {
@@ -493,7 +523,7 @@ pub fn add_banned_ip(server_dir: &Path, ip: &str, reason: &str) -> ThkResult<Vec
     });
     fs::create_dir_all(server_dir)?;
     let path = SafePath::resolve_child(server_dir, "banned-ips.json")?;
-    fs::write(path, serde_json::to_string_pretty(&list)?)?;
+    atomic_write_text(&path, &serde_json::to_string_pretty(&list)?)?;
     Ok(list)
 }
 
@@ -503,7 +533,7 @@ pub fn remove_banned_ip(server_dir: &Path, ip: &str) -> ThkResult<Vec<BannedIpEn
     list.retain(|e| !e.ip.eq_ignore_ascii_case(target));
     fs::create_dir_all(server_dir)?;
     let path = SafePath::resolve_child(server_dir, "banned-ips.json")?;
-    fs::write(path, serde_json::to_string_pretty(&list)?)?;
+    atomic_write_text(&path, &serde_json::to_string_pretty(&list)?)?;
     Ok(list)
 }
 
@@ -687,7 +717,13 @@ pub fn list_server_dir(server_dir: &Path, sub_path: &str) -> ThkResult<Vec<Serve
     for entry_res in fs::read_dir(&target)? {
         let entry = entry_res?;
         let name = entry.file_name().to_string_lossy().to_string();
-        let meta = entry.metadata()?;
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => match fs::symlink_metadata(entry.path()) {
+                Ok(m) => m,
+                Err(_) => continue,
+            },
+        };
         let rel_path = if prefix.is_empty() || prefix == "." {
             name.clone()
         } else {
@@ -734,11 +770,7 @@ pub fn read_server_text_file(server_dir: &Path, rel_path: &str) -> ThkResult<Str
 
 pub fn write_server_text_file(server_dir: &Path, rel_path: &str, content: &str) -> ThkResult<()> {
     let target = SafePath::resolve_child(server_dir, rel_path.trim_start_matches('/'))?;
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(target, content.as_bytes())?;
-    Ok(())
+    atomic_write_text(&target, content)
 }
 
 pub async fn import_external_file_streaming(
@@ -763,12 +795,32 @@ pub async fn import_external_file_streaming(
 }
 
 pub fn delete_server_entries(server_dir: &Path, rel_paths: &[String]) -> ThkResult<()> {
+    let canon_server = server_dir.canonicalize().ok();
     for rel in rel_paths {
-        let target = SafePath::resolve_child(server_dir, rel.trim_start_matches('/'))?;
-        if !target.exists() {
+        let trimmed = rel.trim().trim_matches(['/', '\\']);
+        if trimmed.is_empty() || trimmed == "." {
+            return Err(ThkError::InvalidInput(
+                "Cannot delete server root directory".into(),
+            ));
+        }
+        let target = SafePath::resolve_child(server_dir, trimmed)?;
+        let Ok(sym_meta) = fs::symlink_metadata(&target) else {
+            continue;
+        };
+        if sym_meta.file_type().is_symlink() {
+            if fs::remove_file(&target).is_err() {
+                fs::remove_dir(&target)?;
+            }
             continue;
         }
-        if target.is_dir() {
+        if let (Some(ref srv_root), Ok(canon_tgt)) = (&canon_server, target.canonicalize()) {
+            if &canon_tgt == srv_root {
+                return Err(ThkError::InvalidInput(
+                    "Cannot delete server root directory".into(),
+                ));
+            }
+        }
+        if sym_meta.is_dir() {
             fs::remove_dir_all(&target)?;
         } else {
             fs::remove_file(&target)?;

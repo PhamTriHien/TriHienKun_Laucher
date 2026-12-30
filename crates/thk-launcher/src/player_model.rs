@@ -118,7 +118,14 @@ where
 
     let engine = match account.custom_model_engine {
         Some(e) => e,
-        None => detect_custom_model_engine(model_path)?,
+        None => {
+            let probe_path = model_path.to_path_buf();
+            tokio::task::spawn_blocking(move || detect_custom_model_engine(&probe_path))
+                .await
+                .map_err(|e| {
+                    ThkError::Process(format!("3D model inspection worker failed: {e}"))
+                })??
+        }
     };
 
     if profile.loader == LoaderType::Vanilla {
@@ -161,12 +168,14 @@ where
         return Err(ThkError::Cancelled);
     }
 
-    let deployed_path = deploy_custom_model_into_instance(
-        &profile.instance_path,
-        model_path,
-        engine,
-        &account.username,
-    )?;
+    let inst_owned = profile.instance_path.clone();
+    let model_owned = model_path.to_path_buf();
+    let uname_owned = account.username.clone();
+    let deployed_path = tokio::task::spawn_blocking(move || {
+        deploy_custom_model_into_instance(&inst_owned, &model_owned, engine, &uname_owned)
+    })
+    .await
+    .map_err(|e| ThkError::Process(format!("3D model deploy worker failed: {e}")))??;
 
     on_log(format!(
         "[THK] Đã nhúng Model 3D ({}) vào '{}'. {}",
@@ -611,18 +620,18 @@ fn extract_zip_into_clean_dir(zip_path: &Path, dest_dir: &Path) -> ThkResult<()>
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut buf = Vec::new();
         let remaining = MAX_EXTRACT_BYTES.saturating_sub(total_bytes);
-        let read_n = entry
-            .take(remaining.saturating_add(1))
-            .read_to_end(&mut buf)?;
-        total_bytes = total_bytes.saturating_add(read_n as u64);
+        let mut out_file = fs::File::create(&target)?;
+        let mut limited = entry.take(remaining.saturating_add(1));
+        let read_n = std::io::copy(&mut limited, &mut out_file)?;
+        drop(out_file);
+        total_bytes = total_bytes.saturating_add(read_n);
         if total_bytes > MAX_EXTRACT_BYTES {
+            let _ = fs::remove_file(&target);
             return Err(ThkError::InvalidInput(
                 "Dung lượng giải nén avatar vượt quá giới hạn 128 MB".into(),
             ));
         }
-        fs::write(&target, &buf)?;
     }
     Ok(())
 }
@@ -652,13 +661,7 @@ fn flatten_single_subdir_if_needed(dir: &Path) -> ThkResult<()> {
         return Ok(());
     }
 
-    for ent in fs::read_dir(inner)?.flatten() {
-        let src = ent.path();
-        let dst = dir.join(ent.file_name());
-        fs::rename(&src, &dst)?;
-    }
-    let _ = fs::remove_dir(inner);
-    Ok(())
+    thk_core::archive::flatten_single_subdir(dir)
 }
 
 fn validate_zip_rel_path(raw: &str) -> ThkResult<PathBuf> {

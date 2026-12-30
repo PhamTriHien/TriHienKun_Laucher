@@ -5,7 +5,7 @@ use crate::models::{
     ServerEngine, SkinVariant,
 };
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -168,6 +168,12 @@ impl Database {
                 PRIMARY KEY (profile_id, content_kind, file_name)
             );
 
+            CREATE INDEX IF NOT EXISTS idx_installed_content_file_nocase
+                ON installed_content (profile_id, content_kind, file_name COLLATE NOCASE);
+
+            CREATE INDEX IF NOT EXISTS idx_installed_content_project
+                ON installed_content (profile_id, content_kind, provider, project_id);
+
             CREATE TRIGGER IF NOT EXISTS trg_profiles_delete_installed_content
             AFTER DELETE ON profiles
             BEGIN
@@ -317,7 +323,7 @@ impl Database {
         records: &[InstalledContentRecord],
     ) -> ThkResult<()> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         upsert_profile_on_conn(&tx, p)?;
         commit_installed_content_on_tx(&tx, records)?;
         tx.commit()?;
@@ -326,7 +332,7 @@ impl Database {
 
     pub fn delete_profile(&self, id: &str) -> ThkResult<()> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM installed_content WHERE profile_id = ?1",
             params![id],
@@ -347,7 +353,7 @@ impl Database {
         let day = now.format("%Y-%m-%d").to_string();
         let crash_inc = if crashed { 1 } else { 0 };
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE profiles
              SET total_play_seconds = total_play_seconds + ?2,
@@ -546,7 +552,7 @@ impl Database {
 
     pub fn delete_server(&self, id: &str) -> ThkResult<()> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let scoped = format!("server:{id}");
         tx.execute(
             "DELETE FROM installed_content WHERE profile_id = ?1 OR profile_id = ?2",
@@ -626,13 +632,16 @@ impl Database {
     }
 
     pub fn upsert_installed_content(&self, rec: &InstalledContentRecord) -> ThkResult<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        upsert_content_record(&conn, rec)
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        upsert_content_record(&tx, rec)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn commit_installed_content(&self, records: &[InstalledContentRecord]) -> ThkResult<()> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         commit_installed_content_on_tx(&tx, records)?;
         tx.commit()?;
         Ok(())

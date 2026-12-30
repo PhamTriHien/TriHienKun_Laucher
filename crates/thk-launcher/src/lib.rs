@@ -742,4 +742,64 @@ mod tests {
             .iter()
             .any(|f| f == "-XX:SoftRefLRUPolicyMSPerMB=0"));
     }
+
+    #[test]
+    fn fabric_parenthesized_mod_id_and_loader_version_boundaries_are_exact() {
+        let logs = vec![
+            "[main/INFO]: Loading 120 mods including incompatible mod notes".to_string(),
+            "net.fabricmc.loader.impl.FormattedException: Some of your mods are incompatible with the game or each other!".to_string(),
+            " - Mod 'Iris' (iris) 1.8.0 requires version 0.6.0 or later of mod 'Sodium' (sodium), which is missing!".to_string(),
+            " - Mod 'Indium' (indium) 1.0.35 requires version 0.6.5+ of mod 'Sodium Extra' (sodium-extra) (currently 0.5.0)".to_string(),
+        ];
+        let report = analyze_crash_logs(&logs, 1);
+        assert_eq!(report.category, CrashCategory::FabricIncompatible);
+        assert!(report
+            .missing_mods
+            .iter()
+            .any(|m| m.mod_id == "sodium" && m.display_name == "Sodium"));
+        assert!(report
+            .missing_mods
+            .iter()
+            .any(|m| m.mod_id == "sodium-extra" && m.display_name == "Sodium Extra"));
+        assert!(!report.missing_mods.iter().any(|m| m.mod_id == "mod"));
+
+        let info_only = vec![
+            "[main/INFO]: Checking incompatible mod workarounds list".to_string(),
+            "[main/INFO]: LoadingModList initialized".to_string(),
+            "[main/WARN]: Missing optional translation key".to_string(),
+        ];
+        let clean_report = analyze_crash_logs(&info_only, 1);
+        assert_eq!(clean_report.category, CrashCategory::UnknownExitCode);
+
+        assert!(crate::loaders::loader_dir_matches_version(
+            "1.20.1-forge-47.2.1",
+            "1.20.1",
+            false,
+            "47.2.1"
+        ));
+        assert!(!crate::loaders::loader_dir_matches_version(
+            "1.20.1-forge-47.2.10",
+            "1.20.1",
+            false,
+            "47.2.1"
+        ));
+        assert!(!crate::loaders::loader_dir_matches_version(
+            "1.20.4-forge-47.2.1",
+            "1.20.1",
+            false,
+            "47.2.1"
+        ));
+        assert!(crate::loaders::loader_dir_matches_version(
+            "neoforge-1.20.1-47.1.106",
+            "1.20.1",
+            true,
+            "47.1.106"
+        ));
+        assert!(!crate::loaders::loader_dir_matches_version(
+            "neoforge-21.1.720",
+            "1.21.1",
+            true,
+            "21.1.72"
+        ));
+    }
 }

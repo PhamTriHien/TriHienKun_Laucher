@@ -323,10 +323,45 @@ impl Drop for LocalYggdrasilHandle {
     }
 }
 
+const MAX_TEXTURE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TEXTURE_IMAGE_DIM: u32 = 4096;
+const MAX_TEXTURE_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+const MAX_CAPE_WIDTH: u32 = 1024;
+
+fn read_bounded_texture_file(path: &Path, label: &str) -> ThkResult<Vec<u8>> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_TEXTURE_FILE_BYTES {
+        return Err(ThkError::InvalidInput(format!(
+            "{label} file exceeds 16 MiB limit ({} bytes)",
+            meta.len()
+        )));
+    }
+    Ok(std::fs::read(path)?)
+}
+
+fn decode_bounded_rgba_image(bytes: &[u8], label: &str) -> ThkResult<RgbaImage> {
+    if bytes.len() as u64 > MAX_TEXTURE_FILE_BYTES {
+        return Err(ThkError::InvalidInput(format!(
+            "{label} image exceeds 16 MiB limit ({} bytes)",
+            bytes.len()
+        )));
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| ThkError::InvalidInput(format!("Invalid {label} image stream: {e}")))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_TEXTURE_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_TEXTURE_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_TEXTURE_DECODE_ALLOC);
+    reader.limits(limits);
+    let dyn_img = reader
+        .decode()
+        .map_err(|e| ThkError::InvalidInput(format!("Invalid {label} PNG image: {e}")))?;
+    Ok(dyn_img.to_rgba8())
+}
+
 pub fn normalize_skin_png_bytes_for_minecraft(bytes: &[u8]) -> ThkResult<Vec<u8>> {
-    let dyn_img = image::load_from_memory(bytes)
-        .map_err(|e| ThkError::InvalidInput(format!("Invalid skin PNG image: {e}")))?;
-    let rgba = dyn_img.to_rgba8();
+    let rgba = decode_bounded_rgba_image(bytes, "skin")?;
     let (w, h) = rgba.dimensions();
     if w == 0 || h == 0 {
         return Err(ThkError::InvalidInput(
@@ -343,7 +378,8 @@ pub fn normalize_skin_png_bytes_for_minecraft(bytes: &[u8]) -> ThkResult<Vec<u8>
         return encode_png_rgba(&cleaned);
     }
 
-    if h * 2 == w && w >= 64 && w % 64 == 0 {
+    let is_two_to_one = h.checked_mul(2) == Some(w);
+    if is_two_to_one && w >= 64 && w % 64 == 0 {
         let square = convert_legacy_2_to_1_skin_to_square(&rgba);
         if w == 64 {
             return encode_png_rgba(&square);
@@ -358,7 +394,7 @@ pub fn normalize_skin_png_bytes_for_minecraft(bytes: &[u8]) -> ThkResult<Vec<u8>
         return encode_png_rgba(&downsampled);
     }
 
-    if h * 2 == w {
+    if is_two_to_one {
         let resized_half = image::imageops::resize(&rgba, 64, 32, FilterType::Triangle);
         let square = convert_legacy_2_to_1_skin_to_square(&resized_half);
         return encode_png_rgba(&square);
@@ -370,10 +406,8 @@ pub fn normalize_skin_png_bytes_for_minecraft(bytes: &[u8]) -> ThkResult<Vec<u8>
 }
 
 pub fn normalize_cape_png_bytes_for_minecraft(bytes: &[u8]) -> ThkResult<Vec<u8>> {
-    let dyn_img = image::load_from_memory(bytes)
-        .map_err(|e| ThkError::InvalidInput(format!("Invalid cape/elytra PNG image: {e}")))?;
-    let src = dyn_img.to_rgba8();
-    let (w, mut h) = src.dimensions();
+    let mut src = decode_bounded_rgba_image(bytes, "cape/elytra")?;
+    let (mut w, mut h) = src.dimensions();
     if w == 0 || h == 0 {
         return Err(ThkError::InvalidInput(
             "Cape/Elytra image has zero dimensions.".into(),
@@ -393,19 +427,39 @@ pub fn normalize_cape_png_bytes_for_minecraft(bytes: &[u8]) -> ThkResult<Vec<u8>
                 h = frame_h;
             }
         }
+        if h < src.height() {
+            src = image::imageops::crop_imm(&src, 0, 0, w, h).to_image();
+        }
     }
 
-    if w >= 64 && w % 64 == 0 && h * 2 == w && h == src.height() {
+    let max_cape_h = MAX_CAPE_WIDTH / 2;
+    let was_downscaled = if w > MAX_CAPE_WIDTH || h > max_cape_h {
+        let scale = (MAX_CAPE_WIDTH as f64 / w as f64).min(max_cape_h as f64 / h as f64);
+        let new_w = ((w as f64 * scale).round() as u32).clamp(1, MAX_CAPE_WIDTH);
+        let new_h = ((h as f64 * scale).round() as u32).clamp(1, max_cape_h);
+        src = image::imageops::resize(&src, new_w, new_h, FilterType::Triangle);
+        w = new_w;
+        h = new_h;
+        true
+    } else {
+        false
+    };
+
+    if (64..=MAX_CAPE_WIDTH).contains(&w)
+        && w % 64 == 0
+        && h.checked_mul(2) == Some(w)
+        && h == src.height()
+    {
         let mut canvas = src;
         let synthesized = populate_missing_elytra_from_cape(&mut canvas);
-        if !synthesized && is_png {
+        if !synthesized && !was_downscaled && is_png {
             return Ok(bytes.to_vec());
         }
         return encode_png_rgba(&canvas);
     }
 
     let mut target_w = 64u32;
-    while target_w < w || (target_w / 2) < h {
+    while (target_w < w || (target_w / 2) < h) && target_w < MAX_CAPE_WIDTH {
         target_w *= 2;
     }
     let target_h = target_w / 2;
@@ -779,7 +833,7 @@ pub async fn start_local_yggdrasil_with_paths(
 
         let skin_hash =
             if let Some(skin_path) = acct_owned.custom_skin_path.as_ref().filter(|p| p.is_file()) {
-                let raw = std::fs::read(skin_path)?;
+                let raw = read_bounded_texture_file(skin_path, "Skin")?;
                 let png = normalize_skin_png_bytes_for_minecraft(&raw)?;
                 let hash = sha256_hex_lower(&png);
                 textures.insert(hash.clone(), Arc::new(png));
@@ -795,7 +849,7 @@ pub async fn start_local_yggdrasil_with_paths(
 
         let cape_hash =
             if let Some(cape_path) = acct_owned.custom_cape_path.as_ref().filter(|p| p.is_file()) {
-                let raw = std::fs::read(cape_path)?;
+                let raw = read_bounded_texture_file(cape_path, "Cape")?;
                 let png = normalize_cape_png_bytes_for_minecraft(&raw)?;
                 let hash = sha256_hex_lower(&png);
                 textures.insert(hash.clone(), Arc::new(png));
@@ -809,7 +863,7 @@ pub async fn start_local_yggdrasil_with_paths(
             .as_ref()
             .filter(|p| p.is_file())
         {
-            let raw = std::fs::read(elytra_path)?;
+            let raw = read_bounded_texture_file(elytra_path, "Elytra")?;
             let png = normalize_cape_png_bytes_for_minecraft(&raw)?;
             let hash = sha256_hex_lower(&png);
             textures.insert(hash.clone(), Arc::new(png));

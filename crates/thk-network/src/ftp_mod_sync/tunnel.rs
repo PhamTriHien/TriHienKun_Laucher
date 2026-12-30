@@ -3,18 +3,20 @@ use crate::virtual_port::parse_virtual_room_secret_key;
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use thk_core::{ThkError, ThkResult};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 pub const MOD_SYNC_FTP_ALPN: &[u8] = b"thk-ftp-modsync/1";
 const STREAM_KIND_CONTROL: u8 = 0x01;
 const STREAM_KIND_DATA: u8 = 0x02;
+const TUNNEL_HALF_CLOSE_DRAIN: Duration = Duration::from_secs(4);
 
 pub struct TunnelHostBinding {
     pub addr: EndpointAddr,
@@ -30,22 +32,71 @@ async fn bridge_tcp_and_quic_raw(
 ) {
     let _ = tcp.set_nodelay(true);
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
+    let half_abort = cancel.child_token();
+    let had_error = Arc::new(AtomicBool::new(false));
+    let to_tcp_done = CancellationToken::new();
+    let to_quic_done = CancellationToken::new();
 
-    let to_tcp = async {
-        let res = tokio::io::copy(&mut quic_recv, &mut tcp_write).await;
+    let abort_a = half_abort.clone();
+    let err_a = Arc::clone(&had_error);
+    let done_a = to_tcp_done.clone();
+    let peer_done_a = to_quic_done.clone();
+    let to_tcp = async move {
+        let res = {
+            let mut copy_fut = std::pin::pin!(tokio::io::copy(&mut quic_recv, &mut tcp_write));
+            tokio::select! {
+                _ = abort_a.cancelled() => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")),
+                r = &mut copy_fut => r,
+                _ = async {
+                    peer_done_a.cancelled().await;
+                    tokio::time::sleep(TUNNEL_HALF_CLOSE_DRAIN).await;
+                } => {
+                    abort_a.cancel();
+                    Ok(0)
+                }
+            }
+        };
         let _ = tcp_write.shutdown().await;
-        res
-    };
-    let to_quic = async {
-        let res = tokio::io::copy(&mut tcp_read, &mut quic_send).await;
-        let _ = quic_send.finish();
+        if res.is_err() {
+            err_a.store(true, Ordering::SeqCst);
+            let _ = quic_recv.stop(1u32.into());
+            abort_a.cancel();
+        }
+        done_a.cancel();
         res
     };
 
-    tokio::select! {
-        _ = cancel.cancelled() => {}
-        _ = async { tokio::join!(to_tcp, to_quic) } => {}
-    }
+    let abort_b = half_abort;
+    let err_b = had_error;
+    let done_b = to_quic_done;
+    let peer_done_b = to_tcp_done;
+    let to_quic = async move {
+        let res = {
+            let mut copy_fut = std::pin::pin!(tokio::io::copy(&mut tcp_read, &mut quic_send));
+            tokio::select! {
+                _ = abort_b.cancelled() => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")),
+                r = &mut copy_fut => r,
+                _ = async {
+                    peer_done_b.cancelled().await;
+                    tokio::time::sleep(TUNNEL_HALF_CLOSE_DRAIN).await;
+                } => {
+                    abort_b.cancel();
+                    Ok(0)
+                }
+            }
+        };
+        if res.is_err() || err_b.load(Ordering::SeqCst) {
+            err_b.store(true, Ordering::SeqCst);
+            let _ = quic_send.reset(1u32.into());
+            abort_b.cancel();
+        } else {
+            let _ = quic_send.finish();
+        }
+        done_b.cancel();
+        res
+    };
+
+    let _ = tokio::join!(to_tcp, to_quic);
 }
 
 pub async fn start_ftp_tunnel_host(
@@ -92,6 +143,8 @@ pub async fn start_ftp_tunnel_host(
     let node_id = endpoint.id().to_string();
 
     tokio::spawn(async move {
+        let host_conns_sem = Arc::new(Semaphore::new(32));
+        let host_streams_sem = Arc::new(Semaphore::new(128));
         loop {
             let incoming_opt = tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -100,10 +153,16 @@ pub async fn start_ftp_tunnel_host(
             let Some(incoming) = incoming_opt else {
                 break;
             };
+            let Ok(conn_permit) = host_conns_sem.clone().try_acquire_owned() else {
+                drop(incoming);
+                continue;
+            };
             let conn_cancel = cancel.clone();
             let passive_guard = allowed_passive_ports.clone();
+            let streams_sem_conn = Arc::clone(&host_streams_sem);
 
             tokio::spawn(async move {
+                let _conn_permit = conn_permit;
                 let conn = tokio::select! {
                     _ = conn_cancel.cancelled() => return,
                     res = timeout(Duration::from_secs(6), incoming) => match res {
@@ -116,13 +175,23 @@ pub async fn start_ftp_tunnel_host(
                         _ = conn_cancel.cancelled() => break,
                         res = conn.accept_bi() => res,
                     };
-                    let Ok((send, mut recv)) = bi else {
+                    let Ok((mut send, mut recv)) = bi else {
                         break;
+                    };
+                    let permit_res = tokio::select! {
+                        _ = conn_cancel.cancelled() => break,
+                        res = timeout(Duration::from_secs(10), streams_sem_conn.clone().acquire_owned()) => res,
+                    };
+                    let Ok(Ok(stream_permit)) = permit_res else {
+                        let _ = send.reset(1u32.into());
+                        let _ = recv.stop(1u32.into());
+                        continue;
                     };
                     let stream_cancel = conn_cancel.clone();
                     let passive_ref = passive_guard.clone();
 
                     tokio::spawn(async move {
+                        let _stream_permit = stream_permit;
                         let mut hdr = [0u8; 3];
                         let ok_hdr = tokio::select! {
                             _ = stream_cancel.cancelled() => false,
@@ -213,6 +282,7 @@ impl FtpTunnelProxy {
         let task_cancel = cancel.clone();
 
         tokio::spawn(async move {
+            let proxy_accept_sem = Arc::new(Semaphore::new(64));
             loop {
                 let accepted = tokio::select! {
                     _ = task_cancel.cancelled() => break,
@@ -222,12 +292,21 @@ impl FtpTunnelProxy {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 };
+                let permit_res = tokio::select! {
+                    _ = task_cancel.cancelled() => break,
+                    res = timeout(Duration::from_secs(10), proxy_accept_sem.clone().acquire_owned()) => res,
+                };
+                let Ok(Ok(accept_permit)) = permit_res else {
+                    drop(tcp_ctrl);
+                    continue;
+                };
                 let ep = endpoint.clone();
                 let tgt = target.clone();
                 let conn_cache = Arc::clone(&cached_conn);
                 let session_cancel = task_cancel.clone();
 
                 tokio::spawn(async move {
+                    let _accept_permit = accept_permit;
                     let Ok((mut quic_send, quic_recv)) =
                         open_tunnel_stream(&ep, &tgt, &conn_cache, [STREAM_KIND_CONTROL, 0, 0])
                             .await

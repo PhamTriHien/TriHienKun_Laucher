@@ -244,6 +244,7 @@ pub fn android_bridge_send_cmd(cmd: &serde_json::Value) -> ThkResult<()> {
 }
 
 pub fn store_sandboxed_secret(namespace_key: &str, secret: &str) -> ThkResult<()> {
+    use std::io::Write;
     let paths = AppPaths::resolve_default()?;
     let cred_dir = paths.root.join(".credentials");
     fs::create_dir_all(&cred_dir)?;
@@ -254,15 +255,28 @@ pub fn store_sandboxed_secret(namespace_key: &str, secret: &str) -> ThkResult<()
     }
     let file_name = format!("{}.sec", hex::encode(namespace_key.as_bytes()));
     let target = SafePath::resolve_child(&cred_dir, &file_name)?;
-    let tmp = SafePath::resolve_child(&cred_dir, format!("{file_name}.tmp"))?;
-    fs::write(&tmp, secret.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    let tmp = SafePath::resolve_child(&cred_dir, format!("{file_name}.{}.tmp", Uuid::new_v4()))?;
+
+    let write_res = (|| -> ThkResult<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(secret.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        crate::downloader::rename_with_retry_sync(&tmp, &target)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(&tmp, &target)?;
-    Ok(())
+    write_res
 }
 
 pub fn load_sandboxed_secret(namespace_key: &str) -> ThkResult<Option<String>> {
@@ -399,11 +413,13 @@ impl SafePath {
         }
 
         let joined = base.join(&normalized_rel);
-        if base.exists() {
-            let canon_base = base.canonicalize()?;
+        if fs::symlink_metadata(base).is_ok() {
+            let canon_base = base
+                .canonicalize()
+                .map_err(|_| ThkError::PathTraversal(joined.clone()))?;
             let mut existing_ancestor = joined.as_path();
             let mut tail_parts = Vec::new();
-            while !existing_ancestor.exists() {
+            while fs::symlink_metadata(existing_ancestor).is_err() {
                 if let Some(name) = existing_ancestor.file_name() {
                     tail_parts.push(name.to_os_string());
                 }
@@ -412,8 +428,10 @@ impl SafePath {
                     None => break,
                 }
             }
-            if existing_ancestor.exists() {
-                let mut resolved = existing_ancestor.canonicalize()?;
+            if fs::symlink_metadata(existing_ancestor).is_ok() {
+                let mut resolved = existing_ancestor
+                    .canonicalize()
+                    .map_err(|_| ThkError::PathTraversal(joined.clone()))?;
                 for part in tail_parts.into_iter().rev() {
                     resolved.push(part);
                 }

@@ -4,7 +4,7 @@ use crate::provider::{ProjectSummary, ProjectVersion};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use thk_core::hash::sha1_file;
@@ -358,17 +358,37 @@ pub async fn enrich_unmatched_via_modrinth_sha1(
     }
 
     let matched_map: HashMap<String, ModrinthVersionRaw> = resp.json().await.unwrap_or_default();
-    let mut enriched_count = 0usize;
+    if matched_map.is_empty() {
+        return Ok(0);
+    }
 
+    let unique_pids: Vec<String> = {
+        let mut set = HashSet::new();
+        for ver in matched_map.values() {
+            if !ver.project_id.trim().is_empty() {
+                set.insert(ver.project_id.clone());
+            }
+        }
+        set.into_iter().collect()
+    };
+    let mut batched_projects = HashMap::with_capacity(unique_pids.len());
+    for chunk in unique_pids.chunks(200) {
+        let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        if let Ok(part) = crate::modrinth::get_modrinth_projects_batch(downloader, &refs).await {
+            batched_projects.extend(part);
+        }
+    }
+
+    let mut enriched_count = 0usize;
+    let now = Utc::now().timestamp();
     for (sha1, ver) in matched_map {
         let Some((base_name, enabled)) = hash_to_file.get(&sha1) else {
             continue;
         };
-        let (title, icon_url) =
-            match crate::modrinth::get_modrinth_project(downloader, &ver.project_id).await {
-                Ok(p) => (p.summary.title, p.summary.icon_url),
-                Err(_) => (ver.name.clone(), None),
-            };
+        let (title, icon_url) = match batched_projects.get(&ver.project_id) {
+            Some(sum) => (sum.title.clone(), sum.icon_url.clone()),
+            None => (ver.name.clone(), None),
+        };
 
         let rec = InstalledContentRecord {
             profile_id: profile_id.to_string(),
@@ -382,7 +402,7 @@ pub async fn enrich_unmatched_via_modrinth_sha1(
             version_number: ver.version_number,
             icon_url,
             enabled: *enabled,
-            installed_at: Utc::now().timestamp(),
+            installed_at: now,
         };
         db.upsert_installed_content(&rec)?;
         enriched_count += 1;
@@ -482,6 +502,25 @@ pub async fn enrich_unmatched_via_curseforge_fingerprint(
         Err(_) => return Ok(0),
     };
 
+    if env.data.exact_matches.is_empty() {
+        return Ok(0);
+    }
+
+    let unique_mod_ids: Vec<u64> = {
+        let mut set = HashSet::new();
+        for m in &env.data.exact_matches {
+            set.insert(m.id);
+        }
+        set.into_iter().collect()
+    };
+    let batched_cf = crate::curseforge::get_curseforge_projects_batch(
+        downloader,
+        &unique_mod_ids,
+        kind,
+        Some(key),
+    )
+    .await;
+
     let mut enriched_count = 0usize;
     let now = Utc::now().timestamp();
     for m in env.data.exact_matches {
@@ -492,15 +531,9 @@ pub async fn enrich_unmatched_via_curseforge_fingerprint(
             continue;
         };
         let pid_str = m.id.to_string();
-        let (title, icon_url) = match crate::curseforge::get_curseforge_project(
-            downloader,
-            &pid_str,
-            Some(key),
-        )
-        .await
-        {
-            Ok(p) => (p.summary.title, p.summary.icon_url),
-            Err(_) => {
+        let (title, icon_url) = match batched_cf.get(&pid_str) {
+            Some(sum) => (sum.title.clone(), sum.icon_url.clone()),
+            None => {
                 let (guessed_t, _) = split_filename_title_and_version(base_name);
                 (guessed_t, None)
             }
@@ -685,15 +718,44 @@ pub async fn check_local_content_updates(
     }
 
     let mut active_records = Vec::new();
+    let mut missing_sha1_targets: Vec<(usize, PathBuf)> = Vec::new();
     for rec in records {
         let enabled_path = subdir.join(&rec.file_name);
         let disabled_path = subdir.join(format!("{}.disabled", rec.file_name));
-        if enabled_path.is_file() || disabled_path.is_file() {
+        let disk_path = if enabled_path.is_file() {
+            Some(enabled_path)
+        } else if disabled_path.is_file() {
+            Some(disabled_path)
+        } else {
+            None
+        };
+        if let Some(p) = disk_path {
+            let idx = active_records.len();
+            if rec.provider == ProviderSource::Modrinth && rec.sha1.is_empty() {
+                missing_sha1_targets.push((idx, p));
+            }
             active_records.push(rec);
         }
     }
     if active_records.is_empty() {
         return Ok(Vec::new());
+    }
+    if !missing_sha1_targets.is_empty() {
+        if let Ok(hashed) = tokio::task::spawn_blocking(move || {
+            missing_sha1_targets
+                .into_iter()
+                .filter_map(|(idx, p)| sha1_file(&p).ok().map(|h| (idx, h)))
+                .collect::<Vec<_>>()
+        })
+        .await
+        {
+            for (idx, digest) in hashed {
+                if let Some(rec) = active_records.get_mut(idx) {
+                    rec.sha1 = digest;
+                    let _ = db.upsert_installed_content(rec);
+                }
+            }
+        }
     }
 
     let mut candidates = Vec::new();
@@ -701,7 +763,7 @@ pub async fn check_local_content_updates(
     let mr_by_hash: HashMap<String, &InstalledContentRecord> = active_records
         .iter()
         .filter(|r| r.provider == ProviderSource::Modrinth && !r.sha1.is_empty())
-        .map(|r| (r.sha1.clone(), r))
+        .map(|r| (r.sha1.to_ascii_lowercase(), r))
         .collect();
 
     if !mr_by_hash.is_empty() {
@@ -751,7 +813,7 @@ pub async fn check_local_content_updates(
                 let updates: HashMap<String, ModrinthVersionRaw> =
                     resp.json().await.unwrap_or_default();
                 for (old_sha1, raw_ver) in updates {
-                    let Some(rec) = mr_by_hash.get(&old_sha1) else {
+                    let Some(rec) = mr_by_hash.get(&old_sha1.to_ascii_lowercase()) else {
                         continue;
                     };
                     let mut latest = map_modrinth_version(raw_ver);
@@ -770,7 +832,14 @@ pub async fn check_local_content_updates(
                             if let Some(stable) =
                                 vers.into_iter().find(|v| v.release_channel == "release")
                             {
-                                latest = stable;
+                                let is_newer_than_current = stable.id != rec.version_id
+                                    && match (&stable.published_at, &latest.published_at) {
+                                        (Some(s_ts), Some(l_ts)) => s_ts >= l_ts,
+                                        _ => false,
+                                    };
+                                if is_newer_than_current {
+                                    latest = stable;
+                                }
                             }
                         }
                     }
@@ -811,19 +880,40 @@ pub async fn check_local_content_updates(
 
     let cf_loader = (kind == ContentKind::Mod && profile.loader != LoaderType::Vanilla)
         .then_some(profile.loader);
-    for rec in active_records
+    let cf_records: Vec<InstalledContentRecord> = active_records
         .iter()
         .filter(|r| r.provider == ProviderSource::CurseForge && !r.project_id.is_empty())
-    {
-        if let Ok(versions) = crate::curseforge::get_curseforge_versions(
-            downloader,
-            &rec.project_id,
-            Some(&profile.game_version),
-            cf_loader,
-            cf_api_key,
-        )
-        .await
-        {
+        .cloned()
+        .collect();
+    if !cf_records.is_empty() {
+        use futures_util::stream::{self, StreamExt};
+        let gv = profile.game_version.clone();
+        let key_owned = cf_api_key.map(ToString::to_string);
+        let dl_clone = downloader.clone();
+        let fetched_cf: Vec<(InstalledContentRecord, Vec<ProjectVersion>)> =
+            stream::iter(cf_records.into_iter().map(|rec| {
+                let dl = dl_clone.clone();
+                let game_ver = gv.clone();
+                let api_k = key_owned.clone();
+                async move {
+                    let vers = crate::curseforge::get_curseforge_versions(
+                        &dl,
+                        &rec.project_id,
+                        Some(&game_ver),
+                        cf_loader,
+                        api_k.as_deref(),
+                    )
+                    .await
+                    .ok()?;
+                    Some((rec, vers))
+                }
+            }))
+            .buffer_unordered(8)
+            .filter_map(|opt| async move { opt })
+            .collect()
+            .await;
+
+        for (rec, versions) in fetched_cf {
             let preferred = versions
                 .iter()
                 .find(|v| v.release_channel == "release")

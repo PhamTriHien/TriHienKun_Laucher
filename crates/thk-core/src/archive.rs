@@ -369,14 +369,23 @@ fn extract_tar_reader_cancellable<R: Read>(
     }
 
     #[cfg(unix)]
-    for (link_dest, target) in pending_symlinks {
-        check_cancelled(cancel)?;
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+    if !pending_symlinks.is_empty() {
+        let canon_dest = dest_dir.canonicalize()?;
+        for (link_dest, target) in pending_symlinks {
+            check_cancelled(cancel)?;
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+                let canon_parent = parent
+                    .canonicalize()
+                    .map_err(|_| ThkError::PathTraversal(target.clone()))?;
+                if !canon_parent.starts_with(&canon_dest) {
+                    return Err(ThkError::PathTraversal(target));
+                }
+            }
+            let _ = fs::remove_file(&target);
+            std::os::unix::fs::symlink(&link_dest, &target)?;
+            extracted.push(target);
         }
-        let _ = fs::remove_file(&target);
-        std::os::unix::fs::symlink(&link_dest, &target)?;
-        extracted.push(target);
     }
 
     check_cancelled(cancel)?;
@@ -419,31 +428,80 @@ pub fn compress_paths_to_zip(
     relative_items: &[String],
     output_zip: &Path,
 ) -> ThkResult<()> {
-    let out_file = File::create(output_zip)?;
-    let mut zip = ZipWriter::new(out_file);
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let out_parent = output_zip.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(out_parent)?;
+    let out_name = output_zip
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive.zip".to_string());
+    let temp_zip = out_parent.join(format!(".{out_name}.{}.tmp", uuid::Uuid::new_v4()));
 
-    for item in relative_items {
-        let src = SafePath::resolve_child(base_dir, item)?;
-        let Ok(meta) = fs::symlink_metadata(&src) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        add_path_recursive(&mut zip, base_dir, &src, opts)?;
+    let mut excluded_paths = vec![temp_zip.clone(), output_zip.to_path_buf()];
+    if let Ok(canon_out) = output_zip.canonicalize() {
+        excluded_paths.push(canon_out);
     }
 
-    zip.finish()?;
+    let build_res = (|| -> ThkResult<()> {
+        let out_file = File::create(&temp_zip)?;
+        if let Ok(canon_tmp) = temp_zip.canonicalize() {
+            excluded_paths.push(canon_tmp);
+        }
+        let mut zip = ZipWriter::new(out_file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        for item in relative_items {
+            let trimmed = item.trim();
+            let src = if trimmed.is_empty() || trimmed == "." {
+                base_dir.to_path_buf()
+            } else {
+                SafePath::resolve_child(base_dir, trimmed)?
+            };
+            let Ok(meta) = fs::symlink_metadata(&src) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            add_path_recursive(&mut zip, base_dir, &src, &excluded_paths, opts)?;
+        }
+
+        let mut finished = zip.finish()?;
+        finished.flush()?;
+        finished.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = build_res {
+        let _ = fs::remove_file(&temp_zip);
+        return Err(err);
+    }
+    if let Err(err) = crate::downloader::rename_with_retry_sync(&temp_zip, output_zip) {
+        let _ = fs::remove_file(&temp_zip);
+        return Err(err.into());
+    }
     Ok(())
+}
+
+fn is_excluded_archive_path(candidate: &Path, excluded: &[PathBuf]) -> bool {
+    if excluded.iter().any(|ex| ex == candidate) {
+        return true;
+    }
+    if let Ok(canon) = candidate.canonicalize() {
+        return excluded.contains(&canon);
+    }
+    false
 }
 
 fn add_path_recursive<W: Write + io::Seek>(
     zip: &mut ZipWriter<W>,
     base_dir: &Path,
     current: &Path,
+    excluded: &[PathBuf],
     opts: SimpleFileOptions,
 ) -> ThkResult<()> {
+    if is_excluded_archive_path(current, excluded) {
+        return Ok(());
+    }
     let meta = fs::symlink_metadata(current)?;
     let ft = meta.file_type();
     if ft.is_symlink() {
@@ -460,7 +518,7 @@ fn add_path_recursive<W: Write + io::Seek>(
         }
         for entry in fs::read_dir(current)? {
             let entry = entry?;
-            add_path_recursive(zip, base_dir, &entry.path(), opts)?;
+            add_path_recursive(zip, base_dir, &entry.path(), excluded, opts)?;
         }
     } else if ft.is_file() {
         zip.start_file(rel_unix, opts)?;
@@ -498,8 +556,10 @@ pub fn flatten_single_subdir(dir: &Path) -> ThkResult<()> {
 fn apply_unix_permissions(path: &Path, mode: Option<u32>) {
     use std::os::unix::fs::PermissionsExt;
     if let Some(m) = mode {
-        if m != 0 {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(m));
+        let perm = m & 0o777;
+        if perm != 0 {
+            let safe_perm = if path.is_file() { perm | 0o600 } else { perm };
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(safe_perm));
         }
     }
 }

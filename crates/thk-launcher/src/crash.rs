@@ -72,15 +72,15 @@ fn regexes() -> &'static CrashRegexes {
         )
         .unwrap(),
         pat_req_missing: Regex::new(
-            r#"(?i)^[-*]?\s*Mod\s+['"]?([^'"(]+)['"]?\s*\(([^)]+)\).*?\brequires\s+(?:version\s+)?([\w.+\-\[\],\s()]+?)\s+of\s+['"]?([\w\-\s]+?)['"]?,?\s+which\s+is\s+missing"#,
+            r#"(?i)^[-*]?\s*Mod\s+['"]?([^'"(]+)['"]?\s*\(([^)]+)\).*?\brequires\s+(?:version\s+)?([\w.+\-\[\],\s()]+?)\s+of\s+(?:mod\s+)?['"]?([^'",(]+?)['"]?(?:\s*\(([\w\-]+)\))?,?\s+which\s+is\s+missing"#,
         )
         .unwrap(),
         pat_req_of: Regex::new(
-            r#"(?i)requires\s+version\s+([\w.+\-]+)\s+or\s+later\s+of\s+['"]?([\w\-]+)['"]?"#,
+            r#"(?i)requires\s+version\s+([\w.+\-]+)\s+or\s+later\s+of\s+(?:mod\s+)?['"]?([^'",(]+?)['"]?(?:\s*\(([\w\-]+)\))?(?:\s|,|\.|$)"#,
         )
         .unwrap(),
         pat_req_current: Regex::new(
-            r#"(?i)Mod\s+['"]?([^'"(]+)['"]?\s*\(([^)]+)\)\s+requires\s+version\s+([\w.+\-]+)\+?\s+of\s+['"]?([\w\-]+)['"]?\s+\(currently"#,
+            r#"(?i)Mod\s+['"]?([^'"(]+)['"]?\s*\(([^)]+)\)(?:\s+[\w.+\-]+)?\s+requires\s+version\s+([\w.+\-]+)\+?\s+of\s+(?:mod\s+)?['"]?([^'",(]+?)['"]?(?:\s*\(([\w\-]+)\))?\s+\(currently"#,
         )
         .unwrap(),
         pat_hard_dep: Regex::new(
@@ -105,10 +105,16 @@ pub fn analyze_crash_logs_with_instance_dir(
     instance_dir: Option<&Path>,
     started_at_wall: Option<SystemTime>,
 ) -> CrashAnalysisReport {
-    let crash_report_lines = instance_dir.and_then(|dir| {
-        read_latest_crash_report_lines(dir, started_at_wall)
-            .or_else(|| read_latest_hs_err_lines(dir, started_at_wall))
-    });
+    let mc_crash_lines =
+        instance_dir.and_then(|dir| read_latest_crash_report_lines(dir, started_at_wall));
+    let hs_err_lines = if mc_crash_lines.is_none() {
+        instance_dir.and_then(|dir| read_latest_hs_err_lines(dir, started_at_wall))
+    } else {
+        None
+    };
+    let found_hs_err = hs_err_lines.is_some();
+    let crash_report_lines = mc_crash_lines.or(hs_err_lines);
+
     let mut merged_logs: Vec<String>;
     let effective_logs: &[String] = if let Some(ref extra) = crash_report_lines {
         merged_logs = Vec::with_capacity(logs.len() + extra.len());
@@ -124,6 +130,9 @@ pub fn analyze_crash_logs_with_instance_dir(
 
     let is_fabric_incompat = effective_logs.iter().any(|l| {
         let low = l.to_ascii_lowercase();
+        if low.contains("/info]:") || low.contains("/warn]:") {
+            return false;
+        }
         low.contains("incompatible mod")
             || low.contains("some of your mods are incompatible")
             || (low.contains("formattedexception") && low.contains("fabricmc"))
@@ -135,6 +144,10 @@ pub fn analyze_crash_logs_with_instance_dir(
         || lower_full.contains("unrecognized option:")
         || lower_full.contains("improperly specified vm option")
         || lower_full.contains("could not create the java virtual machine");
+    let has_forge_missing_dep_line = effective_logs.iter().any(|l| {
+        let low = l.to_ascii_lowercase();
+        low.contains("loadingmodlist") && low.contains("missing")
+    });
 
     let category = if is_fabric_incompat {
         CrashCategory::FabricIncompatible
@@ -146,10 +159,15 @@ pub fn analyze_crash_logs_with_instance_dir(
         CrashCategory::JavaVersionMismatch
     } else if lower_full.contains("missing or unsupported mandatory dependencies")
         || lower_full.contains("fml.modloading.missingdependency")
-        || (lower_full.contains("loadingmodlist") && lower_full.contains("missing"))
+        || has_forge_missing_dep_line
     {
         CrashCategory::ForgeMissingDep
-    } else if lower_full.contains("hs_err_pid") || lower_full.contains("exception_access_violation")
+    } else if found_hs_err
+        || lower_full.contains("hs_err_pid")
+        || lower_full.contains("exception_access_violation")
+        || lower_full.contains("# a fatal error has been detected")
+        || lower_full.contains("sigsegv")
+        || lower_full.contains("sigabrt")
     {
         CrashCategory::JvmNativeCrash
     } else if lower_full.contains("exception in thread")
@@ -204,7 +222,10 @@ pub fn analyze_crash_logs_with_instance_dir(
         }
     };
 
-    let root_cause_line = extract_root_cause(effective_logs);
+    let root_cause_line = crash_report_lines
+        .as_deref()
+        .and_then(extract_root_cause)
+        .or_else(|| extract_root_cause(logs));
     let relevant_lines = collect_relevant_lines(logs, crash_report_lines.as_deref(), category);
 
     CrashAnalysisReport {
@@ -356,32 +377,43 @@ fn parse_fabric_and_forge_advice(logs: &[String]) -> (Vec<String>, Vec<MissingMo
             let req_by = cap[1].trim().to_string();
             let req_ver = cap[3].trim().to_string();
             let raw_target = cap[4].trim();
-            let key = raw_target.to_ascii_lowercase().replace(' ', "-");
-            let action = classify_fix_action(&key, CrashFixAction::InstallMod);
-            let entry = missing
-                .entry(key.clone())
-                .or_insert_with(|| MissingModAdvice {
-                    mod_id: key,
-                    display_name: raw_target.to_string(),
-                    required_version: Some(req_ver),
-                    required_by: Vec::new(),
-                    action,
-                });
-            if !entry.required_by.contains(&req_by) {
-                entry.required_by.push(req_by);
+            let key = cap
+                .get(5)
+                .map(|m| m.as_str().trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| raw_target.to_ascii_lowercase().replace(' ', "-"));
+            if !is_java_token(&key) {
+                let action = classify_fix_action(&key, CrashFixAction::InstallMod);
+                let entry = missing
+                    .entry(key.clone())
+                    .or_insert_with(|| MissingModAdvice {
+                        mod_id: key,
+                        display_name: raw_target.to_string(),
+                        required_version: Some(req_ver),
+                        required_by: Vec::new(),
+                        action,
+                    });
+                if !entry.required_by.contains(&req_by) {
+                    entry.required_by.push(req_by);
+                }
             }
             continue;
         }
 
         if let Some(cap) = rx.pat_req_of.captures(trimmed) {
             let ver = cap[1].trim().to_string();
-            let mod_id = cap[2].trim().to_ascii_lowercase();
+            let raw_disp = cap[2].trim();
+            let mod_id = cap
+                .get(3)
+                .map(|m| m.as_str().trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| raw_disp.to_ascii_lowercase().replace(' ', "-"));
             if !is_java_token(&mod_id) {
                 let action = classify_fix_action(&mod_id, CrashFixAction::InstallMod);
                 missing
                     .entry(mod_id.clone())
                     .or_insert_with(|| MissingModAdvice {
-                        display_name: cap[2].trim().to_string(),
+                        display_name: raw_disp.to_string(),
                         mod_id,
                         required_version: Some(format!("{ver}+")),
                         required_by: Vec::new(),
@@ -394,13 +426,18 @@ fn parse_fabric_and_forge_advice(logs: &[String]) -> (Vec<String>, Vec<MissingMo
         if let Some(cap) = rx.pat_req_current.captures(trimmed) {
             let req_by = cap[1].trim().to_string();
             let ver = cap[3].trim().to_string();
-            let mod_id = cap[4].trim().to_ascii_lowercase();
+            let raw_disp = cap[4].trim();
+            let mod_id = cap
+                .get(5)
+                .map(|m| m.as_str().trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| raw_disp.to_ascii_lowercase().replace(' ', "-"));
             if !is_java_token(&mod_id) {
                 let action = classify_fix_action(&mod_id, CrashFixAction::UpdateMod);
                 let entry = missing
                     .entry(mod_id.clone())
                     .or_insert_with(|| MissingModAdvice {
-                        display_name: cap[4].trim().to_string(),
+                        display_name: raw_disp.to_string(),
                         mod_id,
                         required_version: Some(ver),
                         required_by: Vec::new(),

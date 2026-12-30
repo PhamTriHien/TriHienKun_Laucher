@@ -159,6 +159,7 @@ struct TriHienKunApp {
     tray: Option<TrayController>,
     shutdown_completed: bool,
     was_minimized: bool,
+    was_focused: bool,
 }
 
 impl TriHienKunApp {
@@ -193,6 +194,7 @@ impl TriHienKunApp {
             tray,
             shutdown_completed: false,
             was_minimized: false,
+            was_focused: true,
         })
     }
 
@@ -217,8 +219,11 @@ impl eframe::App for TriHienKunApp {
         self.state.tick_mod_sync();
         self.state.tick_git_pack_updates();
 
-        if self.state.font_scale_drag_dirty && !ctx.egui_is_using_pointer() {
+        if (self.state.font_scale_drag_dirty || self.state.settings_slider_dirty)
+            && !ctx.egui_is_using_pointer()
+        {
             self.state.font_scale_drag_dirty = false;
+            self.state.settings_slider_dirty = false;
             self.state.persist_settings();
         }
 
@@ -228,24 +233,47 @@ impl eframe::App for TriHienKunApp {
         }
 
         let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
+        let focused = ctx.input(|i| i.focused);
         if minimized && !self.was_minimized {
             self.was_minimized = true;
+            self.state.pause_music_for_background();
             self.state.trim_launcher_memory(frame.wgpu_render_state());
         } else if !minimized && self.was_minimized {
             self.was_minimized = false;
-            self.state.sync_custom_background_texture();
+            if !self.state.is_hidden_to_tray {
+                self.state.sync_custom_background_texture();
+                self.state.sync_bgm_playback();
+            }
         }
+        if self.state.is_hidden_to_tray && !minimized && focused && !self.was_focused {
+            self.state.is_hidden_to_tray = false;
+            self.state.sync_custom_background_texture();
+            self.state.sync_bgm_playback();
+        }
+        self.was_focused = focused;
 
         if let Some(ref mut tray) = self.tray {
             tray.sync_language(self.state.settings.language);
             if let Some(action) = tray.poll_action() {
                 match action {
                     TrayAction::RestoreWindow => {
+                        let was_hidden = self.state.is_hidden_to_tray;
+                        self.state.is_hidden_to_tray = false;
                         tray::restore_and_focus_viewport(ctx);
+                        if was_hidden && !self.was_minimized {
+                            self.state.sync_custom_background_texture();
+                            self.state.sync_bgm_playback();
+                        }
                     }
                     TrayAction::QuitApp => {
                         if self.state.has_active_online_room() {
+                            let was_hidden = self.state.is_hidden_to_tray;
+                            self.state.is_hidden_to_tray = false;
                             tray::restore_and_focus_viewport(ctx);
+                            if was_hidden && !self.was_minimized {
+                                self.state.sync_custom_background_texture();
+                                self.state.sync_bgm_playback();
+                            }
                             self.state.show_close_confirm_modal = true;
                         } else {
                             self.state.allow_immediate_quit = true;
@@ -264,6 +292,8 @@ impl eframe::App for TriHienKunApp {
                 (CloseBehavior::MinimizeToTray, true) => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    self.state.is_hidden_to_tray = true;
+                    self.state.pause_music_for_background();
                     self.state.trim_launcher_memory(frame.wgpu_render_state());
                 }
                 (CloseBehavior::Ask, true) => {
@@ -284,9 +314,7 @@ impl eframe::App for TriHienKunApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        if self.was_minimized {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(500));
+        if self.was_minimized || self.state.is_hidden_to_tray {
             return;
         }
         views::render_root_ui(&mut self.state, ui, frame.wgpu_render_state());
@@ -482,26 +510,29 @@ fn run_desktop_app_inner(dialog_shown: &Arc<AtomicBool>) -> Result<(), Box<dyn s
     };
 
     let dialog_flag = Arc::clone(dialog_shown);
-    eframe::run_native(
+    let run_res = eframe::run_native(
         "TriHienKun Laucher",
         native_options,
-        Box::new(move |cc| match TriHienKunApp::new(cc, rt_handle, paths, db) {
-            Ok(app) => Ok(Box::new(app)),
-            Err(error) => {
-                tracing::error!(%error, "Launcher initialization failed");
-                dialog_flag.store(true, Ordering::SeqCst);
-                dialogs::show_startup_error_dialog(
+        Box::new(
+            move |cc| match TriHienKunApp::new(cc, rt_handle, paths, db) {
+                Ok(app) => Ok(Box::new(app)),
+                Err(error) => {
+                    tracing::error!(%error, "Launcher initialization failed");
+                    dialog_flag.store(true, Ordering::SeqCst);
+                    dialogs::show_startup_error_dialog(
                     "TriHienKun Laucher — Startup error",
                     &format!(
                         "Không thể khởi tạo launcher / Could not initialize launcher.\n\
                          Dữ liệu cài đặt không bị thay bằng mặc định / Settings were not reset.\n\n{error}"
                     ),
                 );
-                Err(Box::new(error))
-            }
-        }),
-    )
-    .map_err(|e| format!("eframe runtime error: {e}"))?;
+                    Err(Box::new(error))
+                }
+            },
+        ),
+    );
+    runtime.shutdown_timeout(std::time::Duration::from_secs(3));
+    run_res.map_err(|e| format!("eframe runtime error: {e}"))?;
 
     Ok(())
 }
@@ -580,7 +611,7 @@ fn run_android_app(
         ..Default::default()
     };
 
-    eframe::run_native(
+    let run_res = eframe::run_native(
         "TriHienKun Laucher",
         native_options,
         Box::new(
@@ -596,8 +627,9 @@ fn run_android_app(
                 }
             },
         ),
-    )
-    .map_err(|e| format!("eframe runtime error: {e}"))?;
+    );
+    runtime.shutdown_timeout(std::time::Duration::from_secs(3));
+    run_res.map_err(|e| format!("eframe runtime error: {e}"))?;
 
     Ok(())
 }
@@ -694,7 +726,7 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 *trihienkun-lau
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
                     loop {
                         let event = app.ui_rx.recv().await.unwrap();
-                        if matches!(event, AppAsyncEvent::UpdateCheckCompleted(_)) {
+                        if matches!(event, AppAsyncEvent::UpdateCheckCompleted { .. }) {
                             return event;
                         }
                     }
@@ -703,7 +735,7 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 *trihienkun-lau
                 .unwrap()
             });
             assert!(
-                matches!(&event, AppAsyncEvent::UpdateCheckCompleted(Err(error))
+                matches!(&event, AppAsyncEvent::UpdateCheckCompleted { result: Err(error), .. }
                 if error.contains("Invalid GitHub repository slug"))
             );
             app.ui_tx.send(event).unwrap();

@@ -121,6 +121,72 @@ fn open_auth_browser_url(url: &str) -> ThkResult<()> {
     }
 }
 
+async fn open_auth_browser_url_async(url: &str) -> ThkResult<()> {
+    let owned = url.to_string();
+    tokio::task::spawn_blocking(move || open_auth_browser_url(&owned))
+        .await
+        .map_err(|e| ThkError::Auth(format!("Không thể mở trình duyệt hệ thống: {e}")))?
+}
+
+async fn load_tokens_async(account_id: &str) -> ThkResult<Option<StoredAuthTokens>> {
+    let id = account_id.to_string();
+    tokio::task::spawn_blocking(move || TokenStore::load_tokens(&id))
+        .await
+        .map_err(|e| ThkError::Auth(format!("Keyring read task failed: {e}")))?
+}
+
+async fn persist_tokens_in_keyring_async(session: &AuthenticatedMinecraftSession) -> ThkResult<()> {
+    let cloned = session.clone();
+    tokio::task::spawn_blocking(move || persist_tokens_in_keyring(&cloned))
+        .await
+        .map_err(|e| ThkError::Auth(format!("Keyring write task failed: {e}")))??;
+    cache_refreshed_session(session);
+    Ok(())
+}
+
+async fn acquire_account_refresh_lock(account_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    use std::sync::{Mutex as StdMutex, OnceLock};
+    static LOCKS: OnceLock<StdMutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let mutex = {
+        let map = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(account_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    };
+    mutex.lock_owned().await
+}
+
+fn refreshed_session_cache(
+) -> &'static std::sync::Mutex<HashMap<String, AuthenticatedMinecraftSession>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, AuthenticatedMinecraftSession>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn cache_refreshed_session(session: &AuthenticatedMinecraftSession) {
+    let mut guard = refreshed_session_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(session.account.id.clone(), session.clone());
+}
+
+fn get_cached_valid_session(
+    account_id: &str,
+    now_unix: i64,
+) -> Option<AuthenticatedMinecraftSession> {
+    let guard = refreshed_session_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get(account_id).and_then(|sess| {
+        let exp = sess.account.token_expires_at?;
+        (exp - now_unix > 300 && !sess.mc_access_token.is_empty()).then(|| sess.clone())
+    })
+}
+
 fn format_non_json_http_error(
     context: &str,
     status: reqwest::StatusCode,
@@ -199,7 +265,7 @@ pub async fn start_device_code_login(open_browser: bool) -> ThkResult<DeviceCode
     };
 
     if open_browser {
-        let _ = open_auth_browser_url(&session.verification_uri);
+        let _ = open_auth_browser_url_async(&session.verification_uri).await;
     }
 
     Ok(session)
@@ -231,13 +297,16 @@ pub async fn poll_device_code_login(
             ("device_code", session.device_code.as_str()),
         ];
 
-        let resp = match client
-            .post(LIVE_TOKEN_URL)
-            .form(&params)
-            .header("Accept", "application/json")
-            .send()
-            .await
-        {
+        let send_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ThkError::Cancelled),
+            res = client
+                .post(LIVE_TOKEN_URL)
+                .form(&params)
+                .header("Accept", "application/json")
+                .send() => res,
+        };
+        let resp = match send_res {
             Ok(r) => r,
             Err(err) if is_transient_poll_error(&err) => {
                 tracing::warn!(%err, "Transient network error while polling Device Code; retrying");
@@ -245,6 +314,21 @@ pub async fn poll_device_code_login(
             }
             Err(err) => return Err(err.into()),
         };
+
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|s| s.clamp(5, 60));
+            wait_secs = retry_after.unwrap_or_else(|| wait_secs.saturating_mul(2).clamp(6, 60));
+            tracing::warn!(
+                wait_secs,
+                "Rate-limited (429) while polling Microsoft Device Code; backing off"
+            );
+            continue;
+        }
 
         if is_transient_poll_status(resp.status()) {
             tracing::warn!(
@@ -254,24 +338,31 @@ pub async fn poll_device_code_login(
             continue;
         }
 
-        let (status, token_body): (_, OAuthTokenResp) =
-            match decode_auth_json(resp, "Microsoft Device Code polling failed").await {
-                Ok(pair) => pair,
-                Err(err) if tokio::time::Instant::now() < deadline => {
-                    tracing::warn!(%err, "Malformed Device Code poll response; retrying");
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
+        let decoded_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ThkError::Cancelled),
+            res = decode_auth_json::<OAuthTokenResp>(resp, "Microsoft Device Code polling failed") => res,
+        };
+        let (status, token_body) = match decoded_res {
+            Ok(pair) => pair,
+            Err(err) if tokio::time::Instant::now() < deadline => {
+                tracing::warn!(%err, "Malformed Device Code poll response; retrying");
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         if let Some(access_token) = token_body.access_token {
-            let authed = exchange_ms_tokens_to_minecraft(
-                &client,
-                &access_token,
-                token_body.refresh_token,
-                None,
-            )
-            .await?;
-            persist_tokens_in_keyring(&authed)?;
+            let authed = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ThkError::Cancelled),
+                res = exchange_ms_tokens_to_minecraft(
+                    &client,
+                    &access_token,
+                    token_body.refresh_token,
+                    None,
+                ) => res?,
+            };
+            persist_tokens_in_keyring_async(&authed).await?;
             return Ok(authed);
         }
         if !status.is_success() && token_body.error.is_none() {
@@ -414,7 +505,7 @@ pub async fn complete_desktop_auth_challenge(
     let authed =
         exchange_ms_tokens_to_minecraft(&client, &access_token, token_body.refresh_token, None)
             .await?;
-    persist_tokens_in_keyring(&authed)?;
+    persist_tokens_in_keyring_async(&authed).await?;
     Ok(authed)
 }
 
@@ -470,7 +561,7 @@ pub async fn login_with_loopback_pkce(
         urlencoding::encode("XboxLive.signin offline_access"),
     );
 
-    open_auth_browser_url(&auth_url)?;
+    open_auth_browser_url_async(&auth_url).await?;
 
     let code = tokio::select! {
         _ = cancel.cancelled() => return Err(ThkError::Cancelled),
@@ -514,7 +605,7 @@ pub async fn login_with_loopback_pkce(
         Some(custom_client_id.to_string()),
     )
     .await?;
-    persist_tokens_in_keyring(&authed)?;
+    persist_tokens_in_keyring_async(&authed).await?;
     Ok(authed)
 }
 
@@ -556,14 +647,26 @@ pub async fn ensure_valid_minecraft_token(
         return Ok("0".to_string());
     }
 
-    let stored = TokenStore::load_tokens(&account.id)?.ok_or_else(|| {
+    let _refresh_guard = acquire_account_refresh_lock(&account.id).await;
+    let now = Utc::now().timestamp();
+    if let Some(cached) = get_cached_valid_session(&account.id, now) {
+        account.username = cached.account.username;
+        account.uuid = cached.account.uuid;
+        account.skin_url = cached.account.skin_url;
+        account.cape_url = cached.account.cape_url;
+        account.skin_variant = cached.account.skin_variant;
+        account.token_expires_at = cached.account.token_expires_at;
+        account.oauth_client_id = cached.account.oauth_client_id;
+        return Ok(cached.mc_access_token);
+    }
+
+    let stored = load_tokens_async(&account.id).await?.ok_or_else(|| {
         ThkError::Auth(
             "Không tìm thấy phiên đăng nhập Microsoft trong OS Keyring. Vui lòng đăng nhập lại."
                 .into(),
         )
     })?;
 
-    let now = Utc::now().timestamp();
     if let Some(exp) = account.token_expires_at {
         if exp - now > 300 && !stored.mc_access_token.is_empty() {
             return Ok(stored.mc_access_token);
@@ -582,7 +685,7 @@ pub async fn ensure_valid_minecraft_token(
         custom_client_id,
     )
     .await?;
-    persist_tokens_in_keyring(&refreshed)?;
+    persist_tokens_in_keyring_async(&refreshed).await?;
     account.username = refreshed.account.username;
     account.uuid = refreshed.account.uuid;
     account.skin_url = refreshed.account.skin_url;
@@ -602,7 +705,8 @@ pub async fn force_refresh_account_session(
             "Only Microsoft accounts support session refresh.".into(),
         ));
     }
-    let stored = TokenStore::load_tokens(&account.id)?.ok_or_else(|| {
+    let _refresh_guard = acquire_account_refresh_lock(&account.id).await;
+    let stored = load_tokens_async(&account.id).await?.ok_or_else(|| {
         ThkError::Auth("Microsoft session not found in OS Keyring. Please sign in again.".into())
     })?;
     let refresh_tok = stored.ms_refresh_token.ok_or_else(|| {
@@ -619,7 +723,7 @@ pub async fn force_refresh_account_session(
     refreshed.account.custom_elytra_path = account.custom_elytra_path.clone();
     refreshed.account.custom_model_path = account.custom_model_path.clone();
     refreshed.account.custom_model_engine = account.custom_model_engine;
-    persist_tokens_in_keyring(&refreshed)?;
+    persist_tokens_in_keyring_async(&refreshed).await?;
     Ok(refreshed)
 }
 

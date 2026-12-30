@@ -92,6 +92,7 @@ pub struct RunningInstanceSnapshot {
 
 struct RunningInstanceEntry {
     pub pid: Option<u32>,
+    pub instance_path: PathBuf,
     pub started_at: Instant,
     pub stop_signal: CancellationToken,
     pub logs: Arc<Mutex<VecDeque<String>>>,
@@ -214,6 +215,7 @@ impl InstanceSupervisor {
                 key.clone(),
                 RunningInstanceEntry {
                     pid: None,
+                    instance_path: req.profile.instance_path.clone(),
                     started_at: Instant::now(),
                     stop_signal: cancel.clone(),
                     logs: Arc::clone(&logs_buf),
@@ -256,7 +258,18 @@ impl InstanceSupervisor {
             return Err(ThkError::Cancelled);
         }
         tokio::fs::create_dir_all(&req.profile.instance_path).await?;
-        sweep_stale_instance_launch_artifacts(&req.profile.instance_path);
+        let has_sibling_session_in_dir = {
+            let norm_self = normalize_instance_dir_key(&req.profile.instance_path);
+            let guard = self.running.read().unwrap_or_else(|e| e.into_inner());
+            guard.iter().any(|(k, e)| {
+                k != &key && normalize_instance_dir_key(&e.instance_path) == norm_self
+            })
+        };
+        let sweep_dir = req.profile.instance_path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            sweep_stale_instance_launch_artifacts(&sweep_dir, !has_sibling_session_in_dir);
+        })
+        .await;
 
         let host_ram_mb = thk_core::detect_host_total_ram_mb();
         let clamped_ram_mb = thk_core::clamp_client_ram_mb(req.profile.ram_mb, host_ram_mb);
@@ -601,6 +614,7 @@ impl InstanceSupervisor {
         if cfg!(target_os = "android") {
             let running_ref = Arc::clone(&self.running);
             let key_for_cb = key.clone();
+            let inst_for_cb = req.profile.instance_path.clone();
             let cancel_for_cb = cancel.clone();
             let logs_for_cb = Arc::clone(&logs_buf);
             let mut ygg_opt = yggdrasil_handle;
@@ -640,6 +654,7 @@ impl InstanceSupervisor {
                             key_for_cb,
                             RunningInstanceEntry {
                                 pid: (pid > 0).then_some(pid),
+                                instance_path: inst_for_cb,
                                 started_at,
                                 stop_signal: cancel_for_cb,
                                 logs: logs_for_cb,
@@ -712,11 +727,20 @@ impl InstanceSupervisor {
             host_ram_mb,
         );
 
+        if cancel.is_cancelled() {
+            return Err(ThkError::Cancelled);
+        }
+
         let (launch_args, mut argfile_guard) = prepare_command_args_with_argfile(
             &full_args,
             java_install.major_version,
             &req.profile.instance_path,
         )?;
+
+        if cancel.is_cancelled() {
+            argfile_guard.cleanup_now().await;
+            return Err(ThkError::Cancelled);
+        }
 
         let mut cmd = Command::new(&java_install.path);
         thk_java::configure_tokio_java_command_env(
@@ -761,6 +785,7 @@ impl InstanceSupervisor {
                     key.clone(),
                     RunningInstanceEntry {
                         pid: child.id(),
+                        instance_path: req.profile.instance_path.clone(),
                         started_at,
                         stop_signal: cancel.clone(),
                         logs: Arc::clone(&logs_buf),
@@ -900,7 +925,17 @@ impl Drop for LaunchArgfilesGuard {
     }
 }
 
-fn sweep_stale_instance_launch_artifacts(instance_dir: &Path) {
+fn normalize_instance_dir_key(path: &Path) -> String {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let s = resolved.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+fn sweep_stale_instance_launch_artifacts(instance_dir: &Path, sweep_natives: bool) {
     let Ok(entries) = std::fs::read_dir(instance_dir) else {
         return;
     };
@@ -909,9 +944,12 @@ fn sweep_stale_instance_launch_artifacts(instance_dir: &Path) {
         let fname = entry.file_name();
         let name = fname.to_string_lossy();
         let path = entry.path();
-        if name.starts_with(".thk-natives-") && path.is_dir() {
+        if sweep_natives && name.starts_with(".thk-natives-") && path.is_dir() {
             let _ = std::fs::remove_dir_all(&path);
-        } else if name.starts_with(".thk-launch-") && name.ends_with(".args") && path.is_file() {
+        } else if (name.starts_with(".thk-launch-")
+            && (name.ends_with(".args") || name.ends_with(".jar")))
+            && path.is_file()
+        {
             let is_stale = stale_cutoff.is_none_or(|cutoff| {
                 entry
                     .metadata()
@@ -1042,6 +1080,90 @@ fn resolve_ascii_argfile_dir(instance_dir: &Path) -> PathBuf {
     instance_dir.to_path_buf()
 }
 
+fn encode_jar_manifest_file_uri(entry: &str, instance_dir: &Path) -> String {
+    let path = Path::new(entry);
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        instance_dir.join(path)
+    };
+    let raw = abs.to_string_lossy().replace('\\', "/");
+    let trimmed = raw.strip_prefix("//?/").unwrap_or(&raw);
+    let with_leading_slash = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    };
+    let mut encoded = String::with_capacity(with_leading_slash.len() + 16);
+    encoded.push_str("file://");
+    for &b in with_leading_slash.as_bytes() {
+        let unreserved_or_sep =
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b':');
+        if unreserved_or_sep {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    encoded
+}
+
+fn write_classpath_manifest_jar(
+    classpath: &str,
+    instance_dir: &Path,
+    argfile_dir: &Path,
+) -> ThkResult<PathBuf> {
+    use std::io::Write;
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let uris: Vec<String> = classpath
+        .split(sep)
+        .filter(|s| !s.trim().is_empty())
+        .map(|entry| encode_jar_manifest_file_uri(entry, instance_dir))
+        .collect();
+    let full_header = format!(
+        "Manifest-Version: 1.0\r\nClass-Path: {}\r\n",
+        uris.join(" ")
+    );
+
+    let mut wrapped = Vec::with_capacity(full_header.len() + 128);
+    for raw_line in full_header.split("\r\n") {
+        if raw_line.is_empty() {
+            continue;
+        }
+        let bytes = raw_line.as_bytes();
+        if bytes.len() <= 70 {
+            wrapped.extend_from_slice(bytes);
+            wrapped.extend_from_slice(b"\r\n");
+        } else {
+            wrapped.extend_from_slice(&bytes[..70]);
+            wrapped.extend_from_slice(b"\r\n");
+            let mut pos = 70;
+            while pos < bytes.len() {
+                let take = (bytes.len() - pos).min(69);
+                wrapped.push(b' ');
+                wrapped.extend_from_slice(&bytes[pos..pos + take]);
+                wrapped.extend_from_slice(b"\r\n");
+                pos += take;
+            }
+        }
+    }
+    wrapped.extend_from_slice(b"\r\n");
+
+    let jar_path = argfile_dir.join(format!(".thk-launch-cp-{}.jar", uuid::Uuid::new_v4()));
+    let file = std::fs::File::create(&jar_path)?;
+    let mut zip = zip::ZipWriter::new(file);
+    let opts =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("META-INF/MANIFEST.MF", opts)
+        .map_err(|e| ThkError::Process(format!("Failed creating classpath manifest JAR: {e}")))?;
+    zip.write_all(&wrapped)?;
+    let mut inner = zip
+        .finish()
+        .map_err(|e| ThkError::Process(format!("Failed finalizing classpath manifest JAR: {e}")))?;
+    inner.flush()?;
+    Ok(jar_path)
+}
+
 fn prepare_command_args_with_argfile(
     full_args: &[String],
     java_major: u32,
@@ -1053,23 +1175,38 @@ fn prepare_command_args_with_argfile(
         return Ok((full_args.to_vec(), LaunchArgfilesGuard::new(Vec::new())));
     }
 
+    let argfile_dir = resolve_ascii_argfile_dir(instance_dir);
+    let can_use_ascii_argfile = argfile_dir.to_string_lossy().is_ascii();
+    let mut created_files = Vec::new();
     let mut normalized = full_args.to_vec();
+
     for idx in 0..normalized.len().saturating_sub(1) {
-        if (normalized[idx] == "-cp" || normalized[idx] == "-classpath")
-            && !normalized[idx + 1].is_ascii()
-        {
+        let is_cp = normalized[idx] == "-cp" || normalized[idx] == "-classpath";
+        let is_mp = normalized[idx] == "-p" || normalized[idx] == "--module-path";
+        if (is_cp || is_mp) && !normalized[idx + 1].is_ascii() {
             normalized[idx + 1] =
                 relativize_classpath_entries_if_ascii(&normalized[idx + 1], instance_dir);
+            if cfg!(windows)
+                && is_cp
+                && can_use_ascii_argfile
+                && !normalized[idx + 1].is_ascii()
+                && normalized[idx + 1].len() > 8_000
+            {
+                if let Ok(cp_jar) =
+                    write_classpath_manifest_jar(&normalized[idx + 1], instance_dir, &argfile_dir)
+                {
+                    normalized[idx + 1] = cp_jar.display().to_string();
+                    created_files.push(cp_jar);
+                }
+            }
         }
     }
 
-    let argfile_dir = resolve_ascii_argfile_dir(instance_dir);
-    if !argfile_dir.to_string_lossy().is_ascii() {
-        return Ok((normalized, LaunchArgfilesGuard::new(Vec::new())));
+    if !can_use_ascii_argfile {
+        return Ok((normalized, LaunchArgfilesGuard::new(created_files)));
     }
 
     let mut final_cmd_args = Vec::new();
-    let mut created_files = Vec::new();
     let mut ascii_batch: Vec<String> = Vec::new();
 
     let flush_batch = |batch: &mut Vec<String>,
@@ -1296,7 +1433,12 @@ pub(crate) fn default_client_jvm_flags_for_vendor(
     if !has_flag("SoftRefLRUPolicyMSPerMB") {
         flags.push("-XX:SoftRefLRUPolicyMSPerMB=0".to_string());
     }
-    if java_major >= 25 && !has_flag("UseCompactObjectHeaders") {
+    if java_major >= 25
+        && !has_flag("UseCompactObjectHeaders")
+        && !user_tokens
+            .iter()
+            .any(|t| t == "-XX:-UseCompressedClassPointers")
+    {
         flags.push("-XX:+UseCompactObjectHeaders".to_string());
     }
     flags
@@ -1360,14 +1502,16 @@ pub(crate) fn compute_multicore_boot_plan_for_host(
 }
 
 pub(crate) fn compute_initial_heap_mb(ram_mb: u32, java_major: u32, multicore_boost: bool) -> u32 {
-    let ram_mb = ram_mb.max(1024);
-    if multicore_boost && java_major >= 17 && !cfg!(target_os = "android") && ram_mb >= 4096 {
-        (ram_mb / 2).min(2048)
-    } else if ram_mb >= 2048 {
-        1024
-    } else {
-        512
-    }
+    let ram_mb = ram_mb.max(thk_core::models::MIN_MANAGED_JVM_RAM_MB);
+    let target =
+        if multicore_boost && java_major >= 17 && !cfg!(target_os = "android") && ram_mb >= 4096 {
+            (ram_mb / 2).min(2048)
+        } else if ram_mb >= 2048 {
+            1024
+        } else {
+            512
+        };
+    target.min(ram_mb)
 }
 
 pub(crate) fn compute_initial_heap_mb_for_host(
@@ -1376,12 +1520,14 @@ pub(crate) fn compute_initial_heap_mb_for_host(
     java_major: u32,
     multicore_boost: bool,
 ) -> u32 {
-    let base = compute_initial_heap_mb(ram_mb, java_major, multicore_boost);
-    match host_ram_mb {
+    let capped_ram = ram_mb.max(thk_core::models::MIN_MANAGED_JVM_RAM_MB);
+    let base = compute_initial_heap_mb(capped_ram, java_major, multicore_boost);
+    let scaled = match host_ram_mb {
         Some(h) if h <= 8192 => base.min(1024),
         Some(h) if h <= 12288 => base.min(1536),
         _ => base,
-    }
+    };
+    scaled.min(capped_ram)
 }
 
 #[cfg(test)]
@@ -1449,10 +1595,8 @@ pub(crate) fn multicore_boot_booster_jvm_flags_for_vendor(
             flags.push("-XX:+PerfDisableSharedMem".to_string());
         }
         if !has_custom_gc {
-            if !has_flag("ParallelGCThreads") {
+            if !has_flag("ParallelGCThreads") && !has_flag("ConcGCThreads") {
                 flags.push(format!("-XX:ParallelGCThreads={}", plan.parallel_gc));
-            }
-            if !has_flag("ConcGCThreads") {
                 flags.push(format!("-XX:ConcGCThreads={}", plan.conc_gc));
             }
             if !has_flag("G1ConcRefinementThreads") {
@@ -1524,13 +1668,14 @@ pub(crate) fn build_full_jvm_and_game_args_for_vendor(
     }
     let classpath_str = cp_entries.join(cp_sep);
 
-    let ram_mb = profile.ram_mb.max(1024);
+    let ram_mb = profile.ram_mb.max(thk_core::models::MIN_MANAGED_JVM_RAM_MB);
     let xms_mb = compute_initial_heap_mb_for_host(
         ram_mb,
         host_ram_mb,
         java_major,
         profile.multicore_boot_booster,
-    );
+    )
+    .min(ram_mb);
     let mut args = vec![format!("-Xmx{ram_mb}M"), format!("-Xms{xms_mb}M")];
     let user_tokens = split_jvm_args_quoted(&profile.jvm_args);
     if java_major > 0 {
@@ -2039,6 +2184,16 @@ mod tests {
         assert_eq!(compute_initial_heap_mb(5120, 25, false), 1024);
         assert_eq!(compute_initial_heap_mb(2048, 25, true), 1024);
         assert_eq!(compute_initial_heap_mb(1024, 25, true), 512);
+        assert_eq!(compute_initial_heap_mb(512, 25, true), 512);
+
+        let no_compressed_cls =
+            default_client_jvm_flags(25, 4096, "-XX:-UseCompressedClassPointers");
+        assert!(!no_compressed_cls
+            .iter()
+            .any(|f| f.contains("UseCompactObjectHeaders")));
+
+        let custom_par_gc = multicore_boot_booster_jvm_flags(25, 8, "-XX:ParallelGCThreads=2");
+        assert!(!custom_par_gc.iter().any(|f| f.contains("ConcGCThreads")));
 
         // Constrained-RAM laptops with high core counts must throttle JIT/GC threads and Xms
         let plan_8g = compute_multicore_boot_plan_for_host(16, Some(8192), 5120);

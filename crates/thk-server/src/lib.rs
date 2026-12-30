@@ -230,6 +230,24 @@ mod tests {
         assert_ne!(wl[0].uuid, "00000000-0000-0000-0000-000000000000");
         assert_eq!(wl[0].uuid, offline_player_uuid("TriHienKun"));
 
+        assert!(delete_server_entries(&tmp, &["".to_string()]).is_err());
+        assert!(delete_server_entries(&tmp, &[".".to_string()]).is_err());
+        assert!(delete_server_entries(&tmp, &["/".to_string()]).is_err());
+        assert!(tmp.join("eula.txt").is_file());
+
+        std::fs::write(tmp.join("whitelist.json"), b"{malformed-json").unwrap();
+        assert!(read_whitelist(&tmp).is_err());
+        assert!(upsert_whitelist_player(&tmp, "AnotherPlayer", "").is_err());
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("whitelist.json")).unwrap(),
+            "{malformed-json"
+        );
+
+        std::fs::write(tmp.join("ops.json"), b"   \n  ").unwrap();
+        assert!(read_ops(&tmp).unwrap().is_empty());
+        std::fs::write(tmp.join("ops.json"), b"[invalid").unwrap();
+        assert!(read_ops(&tmp).is_err());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

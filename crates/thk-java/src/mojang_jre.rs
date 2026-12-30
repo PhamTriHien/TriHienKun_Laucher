@@ -1,4 +1,7 @@
-use crate::distros::{ensure_android_openjdk_java, ensure_fallback_distro_java};
+use crate::distros::{
+    acquire_runtime_install_lock, ensure_android_openjdk_java, ensure_fallback_distro_java,
+    java_major_satisfies_requirement,
+};
 use crate::scanner::{
     find_java_executable_in_dir, probe_java_binary, scan_java_installations, JavaInstallation,
 };
@@ -192,14 +195,23 @@ where
     }
 
     let target_dir = SafePath::resolve_child(runtimes_dir, &spec.component)?;
-    if has_complete_mojang_jre_marker(&target_dir) {
-        if let Some(existing_bin) = find_java_executable_in_dir(&target_dir, 4) {
-            if let Ok(info) = probe_java_binary(&existing_bin, true) {
-                if info.major_version >= spec.major_version {
-                    return Ok(info);
-                }
-            }
+    let install_guard = acquire_runtime_install_lock(&target_dir).await;
+    if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        return Err(ThkError::Cancelled);
+    }
+    let existing_check_dir = target_dir.clone();
+    let req_major_check = spec.major_version;
+    if let Ok(Some(info)) = tokio::task::spawn_blocking(move || {
+        if !has_complete_mojang_jre_marker(&existing_check_dir) {
+            return None;
         }
+        let existing_bin = find_java_executable_in_dir(&existing_check_dir, 4)?;
+        let info = probe_java_binary(&existing_bin, true).ok()?;
+        java_major_satisfies_requirement(info.major_version, req_major_check).then_some(info)
+    })
+    .await
+    {
+        return Ok(info);
     }
 
     let progress_cb = std::sync::Arc::new(on_progress);
@@ -207,7 +219,7 @@ where
         let cb = std::sync::Arc::clone(&progress_cb);
         move |p| cb(p)
     };
-    match install_mojang_java_staged(
+    let staged_res = install_mojang_java_staged(
         downloader,
         runtimes_dir,
         &target_dir,
@@ -215,8 +227,10 @@ where
         cancel.clone(),
         mojang_cb,
     )
-    .await
-    {
+    .await;
+    drop(install_guard);
+
+    match staged_res {
         Ok(inst) => Ok(inst),
         Err(ThkError::Cancelled) => Err(ThkError::Cancelled),
         Err(mojang_err) => {
@@ -235,7 +249,8 @@ where
             if let Ok(Some(installed)) = tokio::task::spawn_blocking(move || {
                 let mut list = scan_java_installations(&runtimes_owned);
                 list.sort_by_key(|j| (j.major_version != req_major, j.major_version));
-                list.into_iter().find(|j| j.major_version >= req_major)
+                list.into_iter()
+                    .find(|j| java_major_satisfies_requirement(j.major_version, req_major))
             })
             .await
             {
@@ -373,14 +388,28 @@ where
         return Err(ThkError::Cancelled);
     }
 
-    let staged_bin = find_java_executable_in_dir(&staging_dir, 4).ok_or_else(|| {
-        ThkError::Java(format!(
-            "Java binary not found after downloading Mojang component '{}'",
-            spec.component
-        ))
-    })?;
-    let staged_probe = probe_java_binary(&staged_bin, true)?;
-    if staged_probe.major_version < spec.major_version {
+    let staging_probe_dir = staging_dir.clone();
+    let comp_label = spec.component.clone();
+    let (rel_bin, mut staged_probe) =
+        tokio::task::spawn_blocking(move || -> ThkResult<(PathBuf, JavaInstallation)> {
+            let staged_bin =
+                find_java_executable_in_dir(&staging_probe_dir, 4).ok_or_else(|| {
+                    ThkError::Java(format!(
+                        "Java binary not found after downloading Mojang component '{comp_label}'"
+                    ))
+                })?;
+            let rel = staged_bin
+                .strip_prefix(&staging_probe_dir)
+                .map(Path::to_path_buf)
+                .map_err(|_| {
+                    ThkError::Java("Staged Mojang Java binary escaped staging directory".into())
+                })?;
+            let probe = probe_java_binary(&staged_bin, true)?;
+            Ok((rel, probe))
+        })
+        .await
+        .map_err(|e| ThkError::Java(format!("Mojang Java probe worker failed: {e}")))??;
+    if !java_major_satisfies_requirement(staged_probe.major_version, spec.major_version) {
         return Err(ThkError::Java(format!(
             "Mojang component '{}' provides Java {}, but Java {} is required",
             spec.component, staged_probe.major_version, spec.major_version
@@ -415,20 +444,15 @@ where
         let _ = tokio::fs::remove_dir_all(&bkp).await;
     }
 
-    let java_bin = find_java_executable_in_dir(target_dir, 4).ok_or_else(|| {
-        ThkError::Java(format!(
+    let java_bin = target_dir.join(rel_bin);
+    if !java_bin.is_file() {
+        return Err(ThkError::Java(format!(
             "Java binary not found inside installed Mojang component '{}'",
             spec.component
-        ))
-    })?;
-    let installation = probe_java_binary(&java_bin, true)?;
-    if installation.major_version < spec.major_version {
-        return Err(ThkError::Java(format!(
-            "Mojang component '{}' provides Java {}, but Java {} is required",
-            spec.component, installation.major_version, spec.major_version
         )));
     }
-    Ok(installation)
+    staged_probe.path = java_bin;
+    Ok(staged_probe)
 }
 
 fn mojang_platform_key() -> &'static str {

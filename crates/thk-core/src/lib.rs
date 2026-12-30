@@ -57,6 +57,25 @@ mod tests {
         assert!(SafePath::validate_single_name("../world").is_err());
         assert!(SafePath::validate_single_name("a/b").is_err());
 
+        let outside_nonexistent = temp
+            .parent()
+            .unwrap()
+            .join(format!("thk-outside-missing-{}", Uuid::new_v4()));
+        let dangling_link = temp.join("dangling_escape");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_nonexistent, &dangling_link).unwrap();
+            assert!(SafePath::resolve_child(&temp, "dangling_escape").is_err());
+            assert!(SafePath::resolve_child(&temp, "dangling_escape/payload.bin").is_err());
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&outside_nonexistent, &dangling_link).is_ok() {
+                assert!(SafePath::resolve_child(&temp, "dangling_escape").is_err());
+                assert!(SafePath::resolve_child(&temp, "dangling_escape/payload.bin").is_err());
+            }
+        }
+
         let _ = std::fs::remove_dir_all(&temp);
     }
 

@@ -60,7 +60,7 @@ where
     }
     let path = SafePath::resolve_child(dest_dir, format!(".thk-install-{}", uuid::Uuid::new_v4()))?;
     std::fs::create_dir(&path)?;
-    let mut staging = StagingDirectory {
+    let staging = StagingDirectory {
         path,
         preserve: false,
     };
@@ -88,12 +88,22 @@ where
     if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
         return Err(ThkError::Cancelled);
     }
-    // No await within the commit: cancellation cannot drop a half-applied file transaction.
-    let _lock = COMMIT_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-    if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
-        return Err(ThkError::Cancelled);
-    }
-    commit_batch(db, dest_dir, &mut staging, &mut records)
+    let db_owned = db.clone();
+    let dest_owned = dest_dir.to_path_buf();
+    let cancel_for_commit = cancel;
+    tokio::task::spawn_blocking(move || {
+        let mut staging = staging;
+        let _lock = COMMIT_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        if cancel_for_commit
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(ThkError::Cancelled);
+        }
+        commit_batch(&db_owned, &dest_owned, &mut staging, &mut records)
+    })
+    .await
+    .map_err(|e| ThkError::Process(format!("Content commit worker failed: {e}")))?
 }
 
 fn commit_batch(
@@ -193,14 +203,18 @@ fn commit_batch(
         }
         for (index, dest) in destinations.iter().enumerate() {
             let source = staging.path.join(index.to_string());
-            let mut input = std::fs::File::open(source)?;
-            let mut output = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(dest)?;
-            installed.push(dest.clone());
-            std::io::copy(&mut input, &mut output)?;
-            output.sync_all()?;
+            if std::fs::hard_link(&source, dest).is_ok() {
+                installed.push(dest.clone());
+            } else {
+                let mut input = std::fs::File::open(source)?;
+                let mut output = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(dest)?;
+                installed.push(dest.clone());
+                std::io::copy(&mut input, &mut output)?;
+                output.sync_all()?;
+            }
         }
         db.commit_installed_content(records)
     })();

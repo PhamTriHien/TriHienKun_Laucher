@@ -177,14 +177,16 @@ async fn open_ftp_session(
     };
     tokio::select! {
         _ = cancel.cancelled() => return Err(ThkError::Cancelled),
-        res = ftp.login(username, token) => {
-            res.map_err(|e| ThkError::Auth(format!("FTP mod sync login rejected: {e}")))?
+        res = timeout(connect_timeout, ftp.login(username, token)) => {
+            res.map_err(|_| ThkError::Process("FTP mod sync login timed out.".into()))?
+                .map_err(|e| ThkError::Auth(format!("FTP mod sync login rejected: {e}")))?
         }
     };
     tokio::select! {
         _ = cancel.cancelled() => return Err(ThkError::Cancelled),
-        res = ftp.transfer_type(FileType::Binary) => {
-            res.map_err(|e| ThkError::Process(format!("Failed setting FTP binary mode: {e}")))?
+        res = timeout(connect_timeout, ftp.transfer_type(FileType::Binary)) => {
+            res.map_err(|_| ThkError::Process("Timed out setting FTP binary mode.".into()))?
+                .map_err(|e| ThkError::Process(format!("Failed setting FTP binary mode: {e}")))?
         }
     };
     ftp.set_mode(Mode::ExtendedPassive);
@@ -207,8 +209,9 @@ async fn fetch_remote_manifest(
 
     let mut stream = tokio::select! {
         _ = cancel.cancelled() => return Err(ThkError::Cancelled),
-        res = ftp.retr_as_stream(MANIFEST_FILE_NAME) => {
-            res.map_err(|e| ThkError::Process(format!("Failed reading remote mod manifest: {e}")))?
+        res = timeout(Duration::from_secs(20), ftp.retr_as_stream(MANIFEST_FILE_NAME)) => {
+            res.map_err(|_| ThkError::Process("Timed out opening remote mod manifest.".into()))?
+                .map_err(|e| ThkError::Process(format!("Failed reading remote mod manifest: {e}")))?
         }
     };
 
@@ -234,11 +237,12 @@ async fn fetch_remote_manifest(
     }
     tokio::select! {
         _ = cancel.cancelled() => return Err(ThkError::Cancelled),
-        res = stream.finish() => {
-            res.map_err(|e| ThkError::Process(format!("Failed finishing manifest transfer: {e}")))?
+        res = timeout(Duration::from_secs(20), stream.finish()) => {
+            res.map_err(|_| ThkError::Process("Timed out finishing manifest transfer.".into()))?
+                .map_err(|e| ThkError::Process(format!("Failed finishing manifest transfer: {e}")))?
         }
     };
-    let _ = ftp.quit().await;
+    let _ = timeout(Duration::from_secs(3), ftp.quit()).await;
 
     let manifest: ModSyncManifest = serde_json::from_slice(&raw)
         .map_err(|e| ThkError::InvalidInput(format!("Invalid remote mod manifest JSON: {e}")))?;
@@ -690,7 +694,7 @@ where
                 }
 
                 if let Some(mut ftp) = ftp_opt {
-                    let _ = ftp.quit().await;
+                    let _ = timeout(Duration::from_secs(3), ftp.quit()).await;
                 }
             }));
         }
@@ -768,6 +772,26 @@ async fn set_first_error(slot: &AsyncMutex<Option<ThkError>>, err: ThkError) {
     }
 }
 
+pub(crate) fn staging_part_filename(file_name: &str, sha256: &str) -> String {
+    let digest = thk_core::hash::sha256_bytes(format!("{file_name}:{sha256}").as_bytes());
+    format!("{}.part", &digest[..24])
+}
+
+fn saturating_sub_atomic(atom: &AtomicU64, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let mut cur = atom.load(Ordering::Acquire);
+    while let Err(actual) = atom.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(delta),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        cur = actual;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_single_mod_via_ftp<F>(
     ftp: &mut AsyncRustlsFtpStream,
@@ -783,7 +807,7 @@ async fn download_single_mod_via_ftp<F>(
 where
     F: Fn(bool),
 {
-    let safe_part_name = format!("{}.part", &entry.sha256[..16.min(entry.sha256.len())]);
+    let safe_part_name = staging_part_filename(&entry.file_name, &entry.sha256);
     let part_path = SafePath::resolve_child(staging_dir, &safe_part_name)?;
 
     let existing_len = match tokio::fs::metadata(&part_path).await {
@@ -816,96 +840,119 @@ where
         _ => 0,
     };
 
-    let mut file = if resume_offset > 0 {
-        let offset_usize = usize::try_from(resume_offset)
-            .map_err(|_| ThkError::InvalidInput("Resume offset exceeds address space".into()))?;
-        ftp.resume_transfer(offset_usize)
-            .await
-            .map_err(|e| ThkError::Process(format!("FTP REST failed: {e}")))?;
-        downloaded_bytes.fetch_add(resume_offset, Ordering::Relaxed);
-        tokio::fs::OpenOptions::new()
-            .write(true)
-            .append(true)
-            .open(&part_path)
-            .await?
-    } else {
-        tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&part_path)
-            .await?
-    };
+    let mut bytes_added_this_attempt = 0u64;
+    let attempt_res: ThkResult<PathBuf> = async {
+        let (_, ctrl_idle_timeout) = controller.current_timeouts();
+        let cmd_timeout = ctrl_idle_timeout.max(Duration::from_secs(20));
 
-    let mut stream = tokio::select! {
-        _ = cancel.cancelled() => return Err(ThkError::Cancelled),
-        res = ftp.retr_as_stream(&entry.file_name) => {
-            res.map_err(|e| ThkError::Process(format!("FTP RETR '{}' failed: {e}", entry.file_name)))?
-        }
-    };
+        let mut file = if resume_offset > 0 {
+            let offset_usize = usize::try_from(resume_offset).map_err(|_| {
+                ThkError::InvalidInput("Resume offset exceeds address space".into())
+            })?;
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(ThkError::Cancelled),
+                res = timeout(cmd_timeout, ftp.resume_transfer(offset_usize)) => {
+                    res.map_err(|_| ThkError::Process("FTP REST timed out.".into()))?
+                        .map_err(|e| ThkError::Process(format!("FTP REST failed: {e}")))?
+                }
+            };
+            downloaded_bytes.fetch_add(resume_offset, Ordering::Relaxed);
+            bytes_added_this_attempt = bytes_added_this_attempt.saturating_add(resume_offset);
+            tokio::fs::OpenOptions::new()
+                .write(true)
+                .append(true)
+                .open(&part_path)
+                .await?
+        } else {
+            tokio::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&part_path)
+                .await?
+        };
 
-    let mut buf = vec![0u8; 512 * 1024];
-    let mut received_this_file = resume_offset;
-
-    loop {
-        if cancel.is_cancelled() {
-            return Err(ThkError::Cancelled);
-        }
-        let chunk_cap = controller.current_chunk_size().min(buf.len());
-        let (_, read_idle_timeout) = controller.current_timeouts();
-        let n = tokio::select! {
+        let mut stream = tokio::select! {
             _ = cancel.cancelled() => return Err(ThkError::Cancelled),
-            res = timeout(read_idle_timeout, stream.read(&mut buf[..chunk_cap])) => {
-                res.map_err(|_| ThkError::Process(format!("Timed out receiving {}", entry.file_name)))?
-                    .map_err(|e| ThkError::Process(format!("Read error on {}: {e}", entry.file_name)))?
+            res = timeout(cmd_timeout, ftp.retr_as_stream(&entry.file_name)) => {
+                res.map_err(|_| ThkError::Process(format!("FTP RETR '{}' timed out", entry.file_name)))?
+                    .map_err(|e| ThkError::Process(format!("FTP RETR '{}' failed: {e}", entry.file_name)))?
             }
         };
-        if n == 0 {
-            break;
+
+        let mut buf = vec![0u8; 512 * 1024];
+        let mut received_this_file = resume_offset;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(ThkError::Cancelled);
+            }
+            let chunk_cap = controller.current_chunk_size().min(buf.len());
+            let (_, read_idle_timeout) = controller.current_timeouts();
+            let n = tokio::select! {
+                _ = cancel.cancelled() => return Err(ThkError::Cancelled),
+                res = timeout(read_idle_timeout, stream.read(&mut buf[..chunk_cap])) => {
+                    res.map_err(|_| ThkError::Process(format!("Timed out receiving {}", entry.file_name)))?
+                        .map_err(|e| ThkError::Process(format!("Read error on {}: {e}", entry.file_name)))?
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            limiter.acquire(n, cancel).await?;
+            file.write_all(&buf[..n]).await?;
+            received_this_file = received_this_file.saturating_add(n as u64);
+            downloaded_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            bytes_added_this_attempt = bytes_added_this_attempt.saturating_add(n as u64);
+            controller.notify_bytes(n as u64, remaining_files.load(Ordering::Acquire));
+            on_tick(false);
         }
-        limiter.acquire(n, cancel).await?;
-        file.write_all(&buf[..n]).await?;
-        received_this_file = received_this_file.saturating_add(n as u64);
-        downloaded_bytes.fetch_add(n as u64, Ordering::Relaxed);
-        controller.notify_bytes(n as u64, remaining_files.load(Ordering::Acquire));
-        on_tick(false);
-    }
 
-    file.flush().await?;
-    file.sync_all().await?;
-    drop(file);
+        file.flush().await?;
+        file.sync_all().await?;
+        drop(file);
 
-    tokio::select! {
-        _ = cancel.cancelled() => return Err(ThkError::Cancelled),
-        res = stream.finish() => {
-            res.map_err(|e| ThkError::Process(format!("FTP finish error on '{}': {e}", entry.file_name)))?
+        let (_, finish_idle) = controller.current_timeouts();
+        let finish_timeout = finish_idle.max(Duration::from_secs(20));
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(ThkError::Cancelled),
+            res = timeout(finish_timeout, stream.finish()) => {
+                res.map_err(|_| ThkError::Process(format!("FTP finish timed out on '{}'", entry.file_name)))?
+                    .map_err(|e| ThkError::Process(format!("FTP finish error on '{}': {e}", entry.file_name)))?
+            }
+        };
+
+        if received_this_file != entry.size {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(ThkError::Process(format!(
+                "Size mismatch for {}: expected {} bytes, got {} bytes",
+                entry.file_name, entry.size, received_this_file
+            )));
         }
-    };
 
-    if received_this_file != entry.size {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(ThkError::Process(format!(
-            "Size mismatch for {}: expected {} bytes, got {} bytes",
-            entry.file_name, entry.size, received_this_file
-        )));
+        let check_path = part_path.clone();
+        let expected_sha = entry.sha256.clone();
+        let actual_sha = tokio::task::spawn_blocking(move || sha256_file(&check_path))
+            .await
+            .map_err(|e| ThkError::Process(format!("Hash task failed: {e}")))??;
+        if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(ThkError::HashMismatch {
+                file: entry.file_name.clone(),
+                expected: expected_sha,
+                actual: actual_sha,
+            });
+        }
+
+        on_tick(true);
+        Ok(part_path)
     }
+    .await;
 
-    let check_path = part_path.clone();
-    let expected_sha = entry.sha256.clone();
-    let actual_sha = tokio::task::spawn_blocking(move || sha256_file(&check_path))
-        .await
-        .map_err(|e| ThkError::Process(format!("Hash task failed: {e}")))??;
-    if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(ThkError::HashMismatch {
-            file: entry.file_name.clone(),
-            expected: expected_sha,
-            actual: actual_sha,
-        });
+    if attempt_res.is_err() {
+        saturating_sub_atomic(downloaded_bytes, bytes_added_this_attempt);
     }
-
-    on_tick(true);
-    Ok(part_path)
+    attempt_res
 }
 
 fn sweep_stale_ftpsync_staging_dirs(mods_dir: &Path) {

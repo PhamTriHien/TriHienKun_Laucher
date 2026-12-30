@@ -116,6 +116,26 @@ pub(crate) fn bounded_wrap_label(ui: &mut egui::Ui, rich: RichText, max_w: f32) 
     ui.add(egui::Label::new(galley))
 }
 
+pub(crate) fn should_render_3d_viewport(
+    app: &LauncherAppState,
+    ctx: &egui::Context,
+    section: ActiveSection,
+) -> bool {
+    if app.mobile_game.screen_open && !app.mobile_game.hub_visible_over_game {
+        return false;
+    }
+    let game_running = !app.instance_supervisor.running_keys().is_empty();
+    let window_focused = ctx.input(|i| i.focused);
+    if game_running && !window_focused {
+        return false;
+    }
+    match section {
+        ActiveSection::Accounts => true,
+        ActiveSection::Home => !app.settings.low_ram_mode && !game_running,
+        ActiveSection::Modpacks | ActiveSection::Servers => false,
+    }
+}
+
 pub fn render_root_ui(
     app: &mut LauncherAppState,
     ui: &mut egui::Ui,
@@ -142,7 +162,6 @@ pub fn render_root_ui(
         if let Some(vp) = app.accounts.skin_viewport.as_mut() {
             vp.release_offscreen_target(render_state);
         }
-        app.accounts.loaded_viewport_key.clear();
         mobile_game::render_mobile_game_screen(app, ui);
         modals::render_all_modals(app, ui.ctx());
         render_toast_overlay(app, ui.ctx(), false, false);
@@ -150,16 +169,24 @@ pub fn render_root_ui(
     }
 
     let game_running = !app.instance_supervisor.running_keys().is_empty();
-    let window_focused = ui.ctx().input(|i| i.focused);
-    if (game_running && !window_focused)
-        || (app.section != ActiveSection::Accounts
-            && (app.settings.low_ram_mode || game_running || app.section != ActiveSection::Home))
-    {
+    let allow_3d_main = should_render_3d_viewport(app, ui.ctx(), app.section);
+    let allow_3d_secondary = {
+        #[cfg(not(target_os = "android"))]
+        {
+            app.detached.secondary_workspace_open
+                && should_render_3d_viewport(app, ui.ctx(), app.detached.secondary_section)
+        }
+        #[cfg(target_os = "android")]
+        {
+            false
+        }
+    };
+    if !allow_3d_main && !allow_3d_secondary {
         if let Some(vp) = app.accounts.skin_viewport.as_mut() {
             vp.release_offscreen_target(render_state);
         }
-        app.accounts.loaded_viewport_key.clear();
     }
+    let main_render_state = if allow_3d_main { render_state } else { None };
 
     let compact_portrait = is_compact_portrait(ui.max_rect());
     if compact_portrait {
@@ -251,10 +278,12 @@ pub fn render_root_ui(
             }
 
             match app.section {
-                ActiveSection::Home => home::render_home_view(app, ui, render_state),
+                ActiveSection::Home => home::render_home_view(app, ui, main_render_state),
                 ActiveSection::Modpacks => modpacks::render_modpacks_view(app, ui),
                 ActiveSection::Servers => servers::render_servers_view(app, ui),
-                ActiveSection::Accounts => accounts::render_accounts_view(app, ui, render_state),
+                ActiveSection::Accounts => {
+                    accounts::render_accounts_view(app, ui, main_render_state)
+                }
             }
         });
 
@@ -1201,10 +1230,13 @@ pub fn render_detached_viewports(
             } else {
                 Margin::symmetric(16, 12)
             };
-            let sec_rs = if matches!(app.section, ActiveSection::Home | ActiveSection::Accounts) {
-                None
-            } else {
+            let allow_3d_main = should_render_3d_viewport(app, ctx, app.section);
+            let allow_3d_sec =
+                should_render_3d_viewport(app, ui.ctx(), app.detached.secondary_section);
+            let sec_rs = if allow_3d_sec && !allow_3d_main {
                 render_state
+            } else {
+                None
             };
 
             egui::CentralPanel::default()

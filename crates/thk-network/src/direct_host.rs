@@ -372,6 +372,44 @@ fn shared_probe_http_client() -> Option<reqwest::Client> {
         .clone()
 }
 
+fn shared_upnp_http_client() -> Option<reqwest::Client> {
+    static UPNP_CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    UPNP_CLIENT
+        .get_or_init(|| {
+            configure_reqwest_client_builder(
+                reqwest::Client::builder()
+                    .user_agent(USER_AGENT)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_millis(2500))
+                    .pool_max_idle_per_host(2)
+                    .pool_idle_timeout(Duration::from_secs(15)),
+            )
+            .build()
+            .ok()
+        })
+        .clone()
+}
+
+async fn read_limited_text(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(format!("HTTP response exceeds {max_bytes} byte limit"));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("HTTP response exceeds {max_bytes} byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 pub async fn fetch_public_ipv4_address() -> Option<Ipv4Addr> {
     let client = shared_probe_http_client()?;
 
@@ -382,7 +420,7 @@ pub async fn fetch_public_ipv4_address() -> Option<Ipv4Addr> {
     ] {
         if let Ok(resp) = client.get(endpoint).send().await {
             if resp.status().is_success() {
-                if let Ok(text) = resp.text().await {
+                if let Ok(text) = read_limited_text(resp, 4096).await {
                     if let Ok(ip) = text.trim().parse::<Ipv4Addr>() {
                         if !is_cgnat_or_non_public_ipv4(ip) {
                             return Some(ip);
@@ -437,7 +475,9 @@ pub fn format_lan_announcement(motd: &str, port: u16) -> String {
 struct ActiveUpnpLease {
     control_url: String,
     service_type: String,
+    internal_port: u16,
     external_port: u16,
+    lease_secs: u32,
 }
 
 fn is_private_lan_gateway_ip(ip: IpAddr) -> bool {
@@ -641,7 +681,9 @@ async fn send_soap_action(
         .await
         .map_err(|e| e.to_string())?;
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    let text = read_limited_text(resp, 256 * 1024)
+        .await
+        .unwrap_or_default();
     if !status.is_success() {
         let fault = extract_xml_tag_value(&text, "errorDescription")
             .or_else(|| extract_xml_tag_value(&text, "faultstring"))
@@ -655,14 +697,12 @@ async fn discover_and_map_upnp_port(
     local_lan_ip: Ipv4Addr,
     internal_port: u16,
     external_port: u16,
-) -> (UpnpPortStatus, Option<ActiveUpnpLease>) {
+    active_lease_slot: Arc<tokio::sync::Mutex<Option<ActiveUpnpLease>>>,
+) -> UpnpPortStatus {
     let sock = match UdpSocket::bind(SocketAddrV4::new(local_lan_ip, 0)).await {
         Ok(s) => s,
         Err(e) => {
-            return (
-                UpnpPortStatus::Unavailable(format!("UDP bind failed: {e}")),
-                None,
-            );
+            return UpnpPortStatus::Unavailable(format!("UDP bind failed: {e}"));
         }
     };
 
@@ -698,17 +738,11 @@ async fn discover_and_map_upnp_port(
     }
 
     if locations.is_empty() {
-        return (
-            UpnpPortStatus::Unavailable("Modem tắt UPnP hoặc không phản hồi SSDP".to_string()),
-            None,
-        );
+        return UpnpPortStatus::Unavailable("Modem tắt UPnP hoặc không phản hồi SSDP".to_string());
     }
 
-    let Some(http) = shared_probe_http_client() else {
-        return (
-            UpnpPortStatus::Unavailable("HTTP client init failed".to_string()),
-            None,
-        );
+    let Some(http) = shared_upnp_http_client() else {
+        return UpnpPortStatus::Unavailable("HTTP client init failed".to_string());
     };
 
     let mut last_err = "Không tìm thấy dịch vụ WAN trên Modem".to_string();
@@ -719,7 +753,7 @@ async fn discover_and_map_upnp_port(
         if !desc_resp.status().is_success() {
             continue;
         }
-        let Ok(xml_body) = desc_resp.text().await else {
+        let Ok(xml_body) = read_limited_text(desc_resp, 256 * 1024).await else {
             continue;
         };
         let Some((gateway_label, service_type, control_url)) =
@@ -741,6 +775,7 @@ async fn discover_and_map_upnp_port(
             )
         };
 
+        let mut effective_lease_secs = 3600u32;
         let mut add_res = send_soap_action(
             &http,
             &control_url,
@@ -750,6 +785,7 @@ async fn discover_and_map_upnp_port(
         )
         .await;
         if add_res.is_err() {
+            effective_lease_secs = 0;
             add_res = send_soap_action(
                 &http,
                 &control_url,
@@ -762,11 +798,13 @@ async fn discover_and_map_upnp_port(
 
         match add_res {
             Ok(_) => {
-                let lease = ActiveUpnpLease {
+                *active_lease_slot.lock().await = Some(ActiveUpnpLease {
                     control_url: control_url.clone(),
                     service_type: service_type.clone(),
+                    internal_port,
                     external_port,
-                };
+                    lease_secs: effective_lease_secs,
+                });
                 let wan_ip = send_soap_action(
                     &http,
                     &control_url,
@@ -781,40 +819,28 @@ async fn discover_and_map_upnp_port(
 
                 if let Some(ip) = wan_ip {
                     if is_cgnat_or_non_public_ipv4(ip) {
-                        return (
-                            UpnpPortStatus::CarrierGradeNat {
-                                wan_ip: ip,
-                                external_port,
-                            },
-                            Some(lease),
-                        );
-                    }
-                    return (
-                        UpnpPortStatus::Mapped {
-                            external_ip: ip,
+                        return UpnpPortStatus::CarrierGradeNat {
+                            wan_ip: ip,
                             external_port,
-                            gateway_label,
-                        },
-                        Some(lease),
-                    );
+                        };
+                    }
+                    return UpnpPortStatus::Mapped {
+                        external_ip: ip,
+                        external_port,
+                        gateway_label,
+                    };
                 }
 
                 if let Some(pub_ip) = fetch_public_ipv4_address().await {
-                    return (
-                        UpnpPortStatus::Mapped {
-                            external_ip: pub_ip,
-                            external_port,
-                            gateway_label,
-                        },
-                        Some(lease),
-                    );
+                    return UpnpPortStatus::Mapped {
+                        external_ip: pub_ip,
+                        external_port,
+                        gateway_label,
+                    };
                 }
 
-                return (
-                    UpnpPortStatus::Unavailable(
-                        "Đã gửi lệnh mở cổng nhưng không đọc được IP WAN".to_string(),
-                    ),
-                    Some(lease),
+                return UpnpPortStatus::Unavailable(
+                    "Đã gửi lệnh mở cổng nhưng không đọc được IP WAN".to_string(),
                 );
             }
             Err(err) => {
@@ -823,11 +849,11 @@ async fn discover_and_map_upnp_port(
         }
     }
 
-    (UpnpPortStatus::Unavailable(last_err), None)
+    UpnpPortStatus::Unavailable(last_err)
 }
 
 async fn release_upnp_lease(lease: ActiveUpnpLease) {
-    let Some(http) = shared_probe_http_client() else {
+    let Some(http) = shared_upnp_http_client() else {
         return;
     };
     let body = format!(
@@ -919,6 +945,7 @@ fn spawn_tcp_bridge_worker(
     events_tx: Option<mpsc::UnboundedSender<DirectHostStatus>>,
 ) {
     tokio::spawn(async move {
+        let accept_sem = Arc::new(tokio::sync::Semaphore::new(128));
         loop {
             let accepted = tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -928,6 +955,10 @@ fn spawn_tcp_bridge_worker(
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             };
+            let Ok(permit) = accept_sem.clone().try_acquire_owned() else {
+                drop(inbound);
+                continue;
+            };
             let _ = inbound.set_nodelay(true);
             let child_cancel = cancel.clone();
             let counter = Arc::clone(&active_clients);
@@ -935,6 +966,7 @@ fn spawn_tcp_bridge_worker(
             let tx_ref = events_tx.clone();
 
             tokio::spawn(async move {
+                let _permit = permit;
                 let target_v4 =
                     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, local_target_port));
                 let Ok(Ok(mut outbound)) =
@@ -1238,20 +1270,19 @@ pub async fn start_direct_port_host(
     let try_upnp = config.try_upnp;
 
     tokio::spawn(async move {
-        let mut active_lease: Option<ActiveUpnpLease> = None;
+        let active_lease_slot: Arc<tokio::sync::Mutex<Option<ActiveUpnpLease>>> =
+            Arc::new(tokio::sync::Mutex::new(None));
 
         let pub_v4_fut = fetch_public_ipv4_address();
-        let upnp_fut = async {
+        let lease_slot_probe = Arc::clone(&active_lease_slot);
+        let upnp_fut = async move {
             if !try_upnp {
-                return (UpnpPortStatus::Disabled, None);
+                return UpnpPortStatus::Disabled;
             }
             let Some(lan_ip) = primary_for_upnp else {
-                return (
-                    UpnpPortStatus::Unavailable("Chưa có IPv4 mạng LAN nội bộ".to_string()),
-                    None,
-                );
+                return UpnpPortStatus::Unavailable("Chưa có IPv4 mạng LAN nội bộ".to_string());
             };
-            discover_and_map_upnp_port(lan_ip, host_port, host_port).await
+            discover_and_map_upnp_port(lan_ip, host_port, host_port, lease_slot_probe).await
         };
 
         let probe_done = tokio::select! {
@@ -1259,8 +1290,7 @@ pub async fn start_direct_port_host(
             pair = async { tokio::join!(pub_v4_fut, upnp_fut) } => Some(pair),
         };
 
-        if let Some((pub_ip, (upnp_res, lease))) = probe_done {
-            active_lease = lease;
+        if let Some((pub_ip, upnp_res)) = probe_done {
             let resolved_pub_ep = match &upnp_res {
                 UpnpPortStatus::Mapped {
                     external_ip,
@@ -1283,10 +1313,47 @@ pub async fn start_direct_port_host(
                 let _ = tx.send(st);
             }
 
-            cancel_lifecycle.cancelled().await;
+            if let Some(lan_ip) = primary_for_upnp {
+                let mut renew_interval = tokio::time::interval(Duration::from_secs(2700));
+                renew_interval.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = cancel_lifecycle.cancelled() => break,
+                        _ = renew_interval.tick() => {
+                            let lease_opt = active_lease_slot.lock().await.clone();
+                            let Some(lease) = lease_opt.filter(|l| l.lease_secs > 0) else {
+                                continue;
+                            };
+                            if let Some(http) = shared_upnp_http_client() {
+                                let body = format!(
+                                    "<NewRemoteHost></NewRemoteHost>\
+                                     <NewExternalPort>{}</NewExternalPort>\
+                                     <NewProtocol>TCP</NewProtocol>\
+                                     <NewInternalPort>{}</NewInternalPort>\
+                                     <NewInternalClient>{lan_ip}</NewInternalClient>\
+                                     <NewEnabled>1</NewEnabled>\
+                                     <NewPortMappingDescription>TriHienKun Minecraft</NewPortMappingDescription>\
+                                     <NewLeaseDuration>{}</NewLeaseDuration>",
+                                    lease.external_port, lease.internal_port, lease.lease_secs
+                                );
+                                let _ = send_soap_action(
+                                    &http,
+                                    &lease.control_url,
+                                    &lease.service_type,
+                                    "AddPortMapping",
+                                    &body,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+            } else {
+                cancel_lifecycle.cancelled().await;
+            }
         }
 
-        if let Some(lease) = active_lease {
+        if let Some(lease) = active_lease_slot.lock().await.take() {
             release_upnp_lease(lease).await;
         }
 

@@ -77,7 +77,8 @@ impl VirtualPortHostHandle {
         if self.stopped.load(Ordering::SeqCst) {
             return;
         }
-        let notified = self.stopped_notify.notified();
+        let mut notified = std::pin::pin!(self.stopped_notify.notified());
+        notified.as_mut().enable();
         if self.stopped.load(Ordering::SeqCst) {
             return;
         }
@@ -129,7 +130,8 @@ impl VirtualPortClientHandle {
         if self.stopped.load(Ordering::SeqCst) {
             return;
         }
-        let notified = self.stopped_notify.notified();
+        let mut notified = std::pin::pin!(self.stopped_notify.notified());
+        notified.as_mut().enable();
         if self.stopped.load(Ordering::SeqCst) {
             return;
         }
@@ -400,13 +402,13 @@ async fn bridge_tcp_and_quic(
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
     let half_abort = cancel.child_token();
     let had_error = Arc::new(AtomicBool::new(false));
-    let to_tcp_done = Arc::new(Notify::new());
-    let to_quic_done = Arc::new(Notify::new());
+    let to_tcp_done = CancellationToken::new();
+    let to_quic_done = CancellationToken::new();
 
     let abort_a = half_abort.clone();
     let err_a = Arc::clone(&had_error);
-    let done_a = Arc::clone(&to_tcp_done);
-    let peer_done_a = Arc::clone(&to_quic_done);
+    let done_a = to_tcp_done.clone();
+    let peer_done_a = to_quic_done.clone();
     let to_tcp = async move {
         let res = {
             let mut copy_fut = std::pin::pin!(tokio::io::copy(&mut quic_recv, &mut tcp_write));
@@ -414,7 +416,7 @@ async fn bridge_tcp_and_quic(
                 _ = abort_a.cancelled() => Ok(0),
                 r = &mut copy_fut => r,
                 _ = async {
-                    peer_done_a.notified().await;
+                    peer_done_a.cancelled().await;
                     tokio::time::sleep(HALF_CLOSE_DRAIN_TIMEOUT).await;
                 } => {
                     abort_a.cancel();
@@ -428,14 +430,14 @@ async fn bridge_tcp_and_quic(
             let _ = quic_recv.stop(1u32.into());
             abort_a.cancel();
         }
-        done_a.notify_waiters();
+        done_a.cancel();
         res
     };
 
     let abort_b = half_abort.clone();
     let err_b = Arc::clone(&had_error);
-    let done_b = Arc::clone(&to_quic_done);
-    let peer_done_b = Arc::clone(&to_tcp_done);
+    let done_b = to_quic_done;
+    let peer_done_b = to_tcp_done;
     let to_quic = async move {
         let res = {
             let mut copy_fut = std::pin::pin!(tokio::io::copy(&mut tcp_read, &mut quic_send));
@@ -443,7 +445,7 @@ async fn bridge_tcp_and_quic(
                 _ = abort_b.cancelled() => Ok(0),
                 r = &mut copy_fut => r,
                 _ = async {
-                    peer_done_b.notified().await;
+                    peer_done_b.cancelled().await;
                     tokio::time::sleep(HALF_CLOSE_DRAIN_TIMEOUT).await;
                 } => {
                     abort_b.cancel();
@@ -458,7 +460,7 @@ async fn bridge_tcp_and_quic(
         } else {
             let _ = quic_send.finish();
         }
-        done_b.notify_waiters();
+        done_b.cancel();
         res
     };
 
@@ -925,6 +927,7 @@ async fn start_virtual_port_host_inner_with_budget(
 
     tokio::spawn(async move {
         let _cancel_guard = cancel_task.clone().drop_guard();
+        let guest_conns_sem = Arc::new(tokio::sync::Semaphore::new(64));
         let guest_streams_sem = Arc::new(tokio::sync::Semaphore::new(64));
         loop {
             let incoming_opt = tokio::select! {
@@ -934,6 +937,10 @@ async fn start_virtual_port_host_inner_with_budget(
             let Some(incoming) = incoming_opt else {
                 break;
             };
+            let Ok(conn_permit) = guest_conns_sem.clone().try_acquire_owned() else {
+                drop(incoming);
+                continue;
+            };
             let conn_cancel = cancel_task.clone();
             let counter = Arc::clone(&active_streams);
             let st_ref = Arc::clone(&status_task);
@@ -942,6 +949,7 @@ async fn start_virtual_port_host_inner_with_budget(
             let streams_sem_conn = Arc::clone(&guest_streams_sem);
 
             tokio::spawn(async move {
+                let _conn_permit = conn_permit;
                 let conn = tokio::select! {
                     _ = conn_cancel.cancelled() => return,
                     res = timeout(Duration::from_secs(12), incoming) => {
@@ -1573,18 +1581,19 @@ async fn start_virtual_port_client_inner_with_hook(
         let tx_mon = events_tx.clone();
         tokio::spawn(async move {
             loop {
-                let notified = hub_mon.conn_notify.notified();
+                let mut notified = std::pin::pin!(hub_mon.conn_notify.notified());
+                notified.as_mut().enable();
                 let active_conn = { hub_mon.cached_conn.lock().await.clone() };
                 let Some(conn) = active_conn else {
                     tokio::select! {
                         _ = cancel_mon.cancelled() => break,
-                        _ = notified => continue,
+                        _ = &mut notified => continue,
                     }
                 };
                 let closed_id = conn.stable_id();
                 let reason = tokio::select! {
                     _ = cancel_mon.cancelled() => break,
-                    _ = notified => continue,
+                    _ = &mut notified => continue,
                     r = conn.closed() => r,
                 };
                 if cancel_mon.is_cancelled() {

@@ -729,6 +729,18 @@ fn verify_downloaded_jar_zip_magic(path: &Path, label: &str) -> ThkResult<()> {
     Ok(())
 }
 
+struct InstallerCleanupGuard {
+    installer_path: std::path::PathBuf,
+    installer_log_path: std::path::PathBuf,
+}
+
+impl Drop for InstallerCleanupGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.installer_path);
+        let _ = std::fs::remove_file(&self.installer_log_path);
+    }
+}
+
 async fn install_forge_server<F>(
     downloader: &DownloadManager,
     mc_version: &str,
@@ -740,6 +752,7 @@ async fn install_forge_server<F>(
 where
     F: Fn(DownloadProgress) + Send + Sync + 'static,
 {
+    let clean_mc = SafePath::validate_single_name(mc_version)?;
     let forge_ver = match preferred_loader_ver
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -747,16 +760,23 @@ where
         Some(req) => {
             let clean = SafePath::validate_single_name(req)?;
             clean
-                .strip_prefix(&format!("{mc_version}-"))
+                .strip_prefix(&format!("{clean_mc}-"))
                 .unwrap_or(clean)
                 .to_string()
         }
-        None => resolve_latest_forge_version(downloader, mc_version).await?,
+        None => {
+            let resolved = resolve_latest_forge_version(downloader, clean_mc).await?;
+            SafePath::validate_single_name(&resolved)?.to_string()
+        }
     };
-    let full_coord = format!("{mc_version}-{forge_ver}");
+    let full_coord = format!("{clean_mc}-{forge_ver}");
     let installer_name = format!("forge-{full_coord}-installer.jar");
     let installer_url = format!("{FORGE_MAVEN_BASE}/{full_coord}/{installer_name}");
     let installer_path = SafePath::resolve_child(server_dir, &installer_name)?;
+    let _installer_cleanup = InstallerCleanupGuard {
+        installer_path: installer_path.clone(),
+        installer_log_path: server_dir.join(format!("{installer_name}.log")),
+    };
 
     let mut task = DownloadTask::new(installer_url, installer_path.clone());
     task.force_overwrite = true;
@@ -764,7 +784,7 @@ where
         "https://bmclapi2.bangbang93.com/maven/net/minecraftforge/forge/{full_coord}/{installer_name}"
     ));
     if !forge_ver.contains('-') {
-        let branched = format!("{mc_version}-{forge_ver}-{mc_version}");
+        let branched = format!("{clean_mc}-{forge_ver}-{clean_mc}");
         let branched_name = format!("forge-{branched}-installer.jar");
         task.fallback_urls
             .push(format!("{FORGE_MAVEN_BASE}/{branched}/{branched_name}"));
@@ -782,12 +802,11 @@ where
         .await?;
 
     run_server_installer_jar(java_executable, server_dir, &installer_path, &*on_progress).await?;
-    let _ = tokio::fs::remove_file(&installer_path).await;
-    let _ = tokio::fs::remove_file(server_dir.join(format!("{installer_name}.log"))).await;
+    drop(_installer_cleanup);
 
     for coord in [
         full_coord.clone(),
-        format!("{mc_version}-{forge_ver}-{mc_version}"),
+        format!("{clean_mc}-{forge_ver}-{clean_mc}"),
     ] {
         let argfile_rel = format!(
             "libraries/net/minecraftforge/forge/{coord}/{}",
@@ -824,22 +843,26 @@ async fn install_neoforge_server<F>(
 where
     F: Fn(DownloadProgress) + Send + Sync + 'static,
 {
+    let clean_mc = SafePath::validate_single_name(mc_version)?;
     let (artifact_group_path, nf_ver) = match preferred_loader_ver
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         Some(req) => {
             let clean = SafePath::validate_single_name(req)?;
-            let grp = if mc_version == "1.20.1" {
+            let grp = if clean_mc == "1.20.1" {
                 "net/neoforged/forge"
             } else {
                 "net/neoforged/neoforge"
             };
             (grp, clean.to_string())
         }
-        None => resolve_latest_neoforge_version(downloader, mc_version).await?,
+        None => {
+            let (grp, resolved) = resolve_latest_neoforge_version(downloader, clean_mc).await?;
+            (grp, SafePath::validate_single_name(&resolved)?.to_string())
+        }
     };
-    let artifact_name = if mc_version == "1.20.1" {
+    let artifact_name = if clean_mc == "1.20.1" {
         "forge"
     } else {
         "neoforge"
@@ -848,6 +871,10 @@ where
     let installer_url =
         format!("{NEOFORGE_MAVEN_BASE}/{artifact_group_path}/{nf_ver}/{installer_name}");
     let installer_path = SafePath::resolve_child(server_dir, &installer_name)?;
+    let _installer_cleanup = InstallerCleanupGuard {
+        installer_path: installer_path.clone(),
+        installer_log_path: server_dir.join(format!("{installer_name}.log")),
+    };
 
     let mut task = DownloadTask::new(installer_url, installer_path.clone());
     task.force_overwrite = true;
@@ -861,8 +888,7 @@ where
         .await?;
 
     run_server_installer_jar(java_executable, server_dir, &installer_path, &*on_progress).await?;
-    let _ = tokio::fs::remove_file(&installer_path).await;
-    let _ = tokio::fs::remove_file(server_dir.join(format!("{installer_name}.log"))).await;
+    drop(_installer_cleanup);
 
     let argfile_rel = format!(
         "libraries/{artifact_group_path}/{nf_ver}/{}",

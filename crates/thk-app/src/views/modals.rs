@@ -30,7 +30,29 @@ use thk_mods::{
 };
 use thk_network::{VirtualPortClientStatus, VirtualPortHostStatus};
 
+fn track_debounced_slider(resp: &egui::Response, slider_dirty: &mut bool) -> bool {
+    let mut commit_now = false;
+    if resp.changed() {
+        if resp.dragged() {
+            *slider_dirty = true;
+        } else {
+            *slider_dirty = false;
+            commit_now = true;
+        }
+    }
+    if resp.drag_stopped() {
+        *slider_dirty = false;
+        commit_now = true;
+    }
+    commit_now
+}
+
 pub fn render_all_modals(app: &mut LauncherAppState, ctx: &egui::Context) {
+    if app.show_close_confirm_modal {
+        render_close_confirm_modal(app, ctx);
+        return;
+    }
+
     if !app.settings.setup_completed {
         render_initial_setup_modal(app, ctx);
         return;
@@ -73,9 +95,6 @@ pub fn render_all_modals(app: &mut LauncherAppState, ctx: &egui::Context) {
     }
     if app.git_pack_modal.as_ref().is_some_and(|m| !m.minimized) {
         crate::views::git_pack::render_git_pack_modal(app, ctx);
-    }
-    if app.show_close_confirm_modal {
-        render_close_confirm_modal(app, ctx);
     }
     if app.servers.confirm_regen_room_server_id.is_some() {
         render_server_regen_room_confirm_modal(app, ctx);
@@ -197,24 +216,22 @@ fn render_initial_setup_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                 )
                                 .strong(),
                             );
-                            if ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut app.settings.default_ram_mb,
-                                        1024..=max_client_ram,
-                                    )
-                                    .step_by(512.0)
-                                    .suffix(" MB"),
+                            let ram_resp = ui.add(
+                                egui::Slider::new(
+                                    &mut app.settings.default_ram_mb,
+                                    1024..=max_client_ram,
                                 )
-                                .changed()
-                            {
-                                changed = true;
-                            }
+                                .step_by(512.0)
+                                .suffix(" MB"),
+                            );
+                            changed |=
+                                track_debounced_slider(&ram_resp, &mut app.settings_slider_dirty);
                         });
                     },
                 );
 
                 if changed {
+                    app.settings_slider_dirty = false;
                     app.persist_settings();
                 }
 
@@ -2669,7 +2686,10 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                         .step_by(5.0)
                                         .suffix("%"),
                                     );
-                                    changed |= scale_resp.changed();
+                                    changed |= track_debounced_slider(
+                                        &scale_resp,
+                                        &mut app.settings_slider_dirty,
+                                    );
                                     scale_resp.labelled_by(scale_lbl.id);
                                 });
                             },
@@ -2694,28 +2714,30 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                             );
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(app.i18n.tr("RAM mặc định:", "Default RAM:"));
-                                changed |= ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut app.settings.default_ram_mb,
-                                            1024..=16384,
-                                        )
-                                        .step_by(512.0)
-                                        .suffix(" MB"),
+                                let ram_resp = ui.add(
+                                    egui::Slider::new(
+                                        &mut app.settings.default_ram_mb,
+                                        1024..=16384,
                                     )
-                                    .changed();
+                                    .step_by(512.0)
+                                    .suffix(" MB"),
+                                );
+                                changed |= track_debounced_slider(
+                                    &ram_resp,
+                                    &mut app.settings_slider_dirty,
+                                );
                             });
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(app.i18n.tr(
                                     "Số luồng tải song song:",
                                     "Max Concurrent Downloads:",
                                 ));
-                                changed |= ui
-                                    .add(egui::Slider::new(
-                                        &mut app.settings.max_concurrent_downloads,
-                                        2..=32,
-                                    ))
-                                    .changed();
+                                let dl_resp = ui.add(egui::Slider::new(
+                                    &mut app.settings.max_concurrent_downloads,
+                                    2..=32,
+                                ));
+                                changed |=
+                                    track_debounced_slider(&dl_resp, &mut app.settings_slider_dirty);
                             });
 
                             changed |= java_runtime_mode_selector(
@@ -2816,12 +2838,17 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                                     ui.label(
                                         app.i18n.tr("Âm lượng nhạc nền:", "Music Volume:"),
                                     );
-                                    changed |= ui
-                                        .add(egui::Slider::new(
-                                            &mut app.settings.music_volume,
-                                            0.05..=1.0,
-                                        ))
-                                        .changed();
+                                    let vol_resp = ui.add(egui::Slider::new(
+                                        &mut app.settings.music_volume,
+                                        0.05..=1.0,
+                                    ));
+                                    if vol_resp.changed() && vol_resp.dragged() {
+                                        app.sync_bgm_playback();
+                                    }
+                                    changed |= track_debounced_slider(
+                                        &vol_resp,
+                                        &mut app.settings_slider_dirty,
+                                    );
                                     if secondary_icon_button(
                                         ui,
                                         VectorIcon::Folder,
@@ -3483,6 +3510,7 @@ fn render_settings_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                 });
 
             if changed {
+                app.settings_slider_dirty = false;
                 app.persist_settings();
             }
         });
@@ -3544,6 +3572,8 @@ fn render_close_confirm_modal(app: &mut LauncherAppState, ctx: &egui::Context) {
                             app.persist_settings();
                         }
                         app.show_close_confirm_modal = false;
+                        app.is_hidden_to_tray = true;
+                        app.pause_music_for_background();
                         app.pending_memory_trim = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                     }

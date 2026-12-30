@@ -486,6 +486,22 @@ fn select_platform_asset(assets: &[GithubReleaseAsset]) -> Option<&GithubRelease
     assets.iter().find(|asset| asset.name == expected)
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn format_windows_elevated_update_command(
+    ps_exe: &Path,
+    script_path: &Path,
+    config_path: &Path,
+) -> String {
+    let esc_ps = |p: &Path| p.to_string_lossy().replace('\'', "''");
+    let esc_arg = |p: &Path| p.to_string_lossy().replace('"', "\\\"").replace('\'', "''");
+    format!(
+        "$ErrorActionPreference = 'Stop'; Start-Process -FilePath '{}' -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','\"{}\"','-ConfigPath','\"{}\"')",
+        esc_ps(ps_exe),
+        esc_arg(script_path),
+        esc_arg(config_path),
+    )
+}
+
 pub fn apply_downloaded_update(update: &VerifiedUpdate) -> ThkResult<bool> {
     let update_file = &update.path;
     if !update_file.is_file() {
@@ -540,13 +556,8 @@ pub fn apply_downloaded_update(update: &VerifiedUpdate) -> ThkResult<bool> {
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 let ps_exe = resolve_windows_powershell();
                 if needs_elevation {
-                    let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
-                    let elevate_cmd = format!(
-                        "$ErrorActionPreference = 'Stop'; Start-Process -FilePath '{}' -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','{}','-ConfigPath','{}')",
-                        esc(&ps_exe),
-                        esc(&script_path),
-                        esc(&config_path),
-                    );
+                    let elevate_cmd =
+                        format_windows_elevated_update_command(&ps_exe, &script_path, &config_path);
                     let out = std::process::Command::new(&ps_exe)
                         .env_remove("PSModulePath")
                         .args([

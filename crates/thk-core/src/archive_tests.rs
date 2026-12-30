@@ -291,3 +291,28 @@ fn tar_hardlinks_extract_cleanly_and_block_traversal() {
 
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn compress_paths_to_zip_excludes_output_archive_and_writes_atomically() {
+    let root = std::env::temp_dir().join(format!("thk-selfzip-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::write(root.join("server.properties"), b"motd=Hello").unwrap();
+    fs::write(root.join("config").join("app.toml"), b"port=25565").unwrap();
+
+    let out_zip = root.join("backup.zip");
+    fs::write(&out_zip, b"previous-backup-content").unwrap();
+
+    compress_paths_to_zip(&root, &[String::from(".")], &out_zip).unwrap();
+
+    let mut archive = ZipArchive::new(File::open(&out_zip).unwrap()).unwrap();
+    let mut names = Vec::new();
+    for idx in 0..archive.len() {
+        names.push(archive.by_index(idx).unwrap().name().unwrap().into_owned());
+    }
+    assert!(names.iter().any(|n| n == "server.properties"));
+    assert!(names.iter().any(|n| n == "config/app.toml"));
+    assert!(!names.iter().any(|n| n.contains("backup.zip")));
+    assert!(!names.iter().any(|n| n.ends_with(".tmp")));
+
+    fs::remove_dir_all(&root).unwrap();
+}

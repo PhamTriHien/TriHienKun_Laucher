@@ -275,6 +275,7 @@ pub enum AppAsyncEvent {
         items: Vec<LocalContentItem>,
     },
     InlineSearchCompleted {
+        seq: u64,
         append: bool,
         hits: Vec<ProjectSummary>,
         total_hits: usize,
@@ -323,7 +324,10 @@ pub enum AppAsyncEvent {
         result: Result<GameProfile, String>,
         cancelled: bool,
     },
-    GitPackManifestFetched(Result<(ResolvedGitModpackSource, GitModpackManifest), String>),
+    GitPackManifestFetched {
+        seq: u64,
+        result: Result<(ResolvedGitModpackSource, GitModpackManifest), String>,
+    },
     GitPackCustomDirPicked {
         is_server: bool,
         path: PathBuf,
@@ -397,6 +401,7 @@ pub enum AppAsyncEvent {
         live_cmd: Option<String>,
     },
     ServerAddonSearchCompleted {
+        seq: u64,
         append: bool,
         hits: Vec<ProjectSummary>,
         total_hits: usize,
@@ -455,7 +460,10 @@ pub enum AppAsyncEvent {
         distro: JavaDistroKind,
         packages: Vec<DistroReleasePackage>,
     },
-    UpdateCheckCompleted(Result<(UpdateCheckOutcome, Option<UpdateCheckCache>), String>),
+    UpdateCheckCompleted {
+        seq: u64,
+        result: Result<(UpdateCheckOutcome, Option<UpdateCheckCache>), String>,
+    },
     UpdateDownloaded {
         version: String,
         result: Result<VerifiedUpdate, String>,
@@ -733,6 +741,7 @@ pub struct HomeViewState {
     pub online_provider: ProviderSource,
     pub online_query: String,
     pub online_page: usize,
+    pub online_search_seq: u64,
     pub online_total_hits: usize,
     pub online_hits: Vec<ProjectSummary>,
     pub online_selected: Option<(ProjectDetail, Vec<ProjectVersion>)>,
@@ -774,6 +783,7 @@ impl Default for HomeViewState {
             online_provider: ProviderSource::Modrinth,
             online_query: String::new(),
             online_page: 0,
+            online_search_seq: 0,
             online_total_hits: 0,
             online_hits: Vec::new(),
             online_selected: None,
@@ -881,6 +891,7 @@ pub struct ModpacksViewState {
     pub texture_total_bytes: usize,
     pub pending_textures: HashSet<String>,
     pub failed_textures: HashSet<String>,
+    pub detail_normalized_md: Option<(String, Arc<str>)>,
     pub md_cache: CommonMarkCache,
 }
 
@@ -921,6 +932,7 @@ impl Default for ModpacksViewState {
             texture_total_bytes: 0,
             pending_textures: HashSet::new(),
             failed_textures: HashSet::new(),
+            detail_normalized_md: None,
             md_cache: CommonMarkCache::default(),
         }
     }
@@ -1076,6 +1088,7 @@ pub struct ServersViewState {
     pub addon_kind: ContentKind,
     pub addon_query: String,
     pub addon_page: usize,
+    pub addon_search_seq: u64,
     pub addon_total_hits: usize,
     pub addon_hits: Vec<ProjectSummary>,
     pub addon_selected: Option<(ProjectSummary, Vec<ProjectVersion>)>,
@@ -1142,6 +1155,7 @@ impl Default for ServersViewState {
             addon_kind: ContentKind::Plugin,
             addon_query: String::new(),
             addon_page: 0,
+            addon_search_seq: 0,
             addon_total_hits: 0,
             addon_hits: Vec::new(),
             addon_selected: None,
@@ -1171,6 +1185,7 @@ pub struct AccountsViewState {
     pub loopback_cancel: Option<CancellationToken>,
     pub skin_viewport: Option<SkinPreviewViewport>,
     pub loaded_viewport_key: String,
+    pub last_viewport_fast_key: String,
     pub last_back_mode_account_id: Option<String>,
     pub remote_tex_fetching: HashSet<String>,
     pub synced_profile_ids: HashSet<String>,
@@ -1193,6 +1208,7 @@ impl Default for AccountsViewState {
             loopback_cancel: None,
             skin_viewport: None,
             loaded_viewport_key: String::new(),
+            last_viewport_fast_key: String::new(),
             last_back_mode_account_id: None,
             remote_tex_fetching: HashSet::new(),
             synced_profile_ids: HashSet::new(),
@@ -1370,6 +1386,7 @@ pub struct MandatoryModpackUpdate {
 #[derive(Default)]
 pub struct UpdaterViewState {
     pub checking: bool,
+    pub check_seq: u64,
     pub downloading: bool,
     pub applying: bool,
     pub last_error: bool,
@@ -1447,6 +1464,7 @@ pub struct LauncherAppState {
     pub disk_pack_modal: Option<DiskPackImportModalState>,
     pub disk_pack_cancel: Option<CancellationToken>,
     pub git_pack_modal: Option<GitPackModalState>,
+    pub git_pack_fetch_seq: u64,
     pub git_pack_cancel: Option<CancellationToken>,
     pub git_pack_syncing_id: Option<String>,
     pub git_pack_sync_cancel: Option<CancellationToken>,
@@ -1467,7 +1485,10 @@ pub struct LauncherAppState {
     pub rpg_backdrop: crate::backdrop::RpgBackdropSlideshow,
     pub cached_dir_bytes: u64,
     pub pending_memory_trim: bool,
+    pub is_hidden_to_tray: bool,
     pub font_scale_drag_dirty: bool,
+    pub settings_slider_dirty: bool,
+    pub cached_custom_music_file: Option<PathBuf>,
 
     pub home: HomeViewState,
     pub modpacks: ModpacksViewState,
@@ -1540,11 +1561,12 @@ impl LauncherAppState {
             settings.max_concurrent_downloads
         };
         downloader.set_max_concurrency(effective_concurrency);
+        let cached_custom_music_file = resolve_custom_bgm_file(&paths);
         let audio = AudioEngine::start();
         audio.sync_music(
             settings.music_enabled && !settings.low_ram_mode,
             settings.music_volume,
-            resolve_custom_bgm_file(&paths),
+            cached_custom_music_file.clone(),
         );
 
         let discord_rpc = DiscordRpcService::start();
@@ -1566,20 +1588,94 @@ impl LauncherAppState {
         {
             let tx = ui_tx.clone();
             let ctx = egui_ctx.clone();
+            let rt_repaint = rt.clone();
             rt.spawn(async move {
+                let mut last_log_repaint = Instant::now()
+                    .checked_sub(Duration::from_millis(70))
+                    .unwrap_or_else(Instant::now);
+                let mut trailing_scheduled = false;
                 while let Some(ev) = launcher_rx.recv().await {
-                    let _ = tx.send(AppAsyncEvent::Launcher(ev));
-                    ctx.request_repaint();
+                    if matches!(ev, LauncherEvent::LogLine { .. }) {
+                        let mut burst_count = 1usize;
+                        let _ = tx.send(AppAsyncEvent::Launcher(ev));
+                        while let Ok(next_ev) = launcher_rx.try_recv() {
+                            if matches!(next_ev, LauncherEvent::LogLine { .. }) {
+                                burst_count += 1;
+                                if burst_count <= 512 {
+                                    let _ = tx.send(AppAsyncEvent::Launcher(next_ev));
+                                }
+                            } else {
+                                let _ = tx.send(AppAsyncEvent::Launcher(next_ev));
+                                ctx.request_repaint();
+                                last_log_repaint = Instant::now();
+                                trailing_scheduled = false;
+                                break;
+                            }
+                        }
+                        let now = Instant::now();
+                        if now.duration_since(last_log_repaint) >= Duration::from_millis(66) {
+                            last_log_repaint = now;
+                            trailing_scheduled = false;
+                            ctx.request_repaint();
+                        } else if !trailing_scheduled {
+                            trailing_scheduled = true;
+                            let ctx_trail = ctx.clone();
+                            rt_repaint.spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(66)).await;
+                                ctx_trail.request_repaint();
+                            });
+                        }
+                    } else {
+                        let _ = tx.send(AppAsyncEvent::Launcher(ev));
+                        ctx.request_repaint();
+                    }
                 }
             });
         }
         {
             let tx = ui_tx.clone();
             let ctx = egui_ctx.clone();
+            let rt_repaint = rt.clone();
             rt.spawn(async move {
+                let mut last_log_repaint = Instant::now()
+                    .checked_sub(Duration::from_millis(70))
+                    .unwrap_or_else(Instant::now);
+                let mut trailing_scheduled = false;
                 while let Some(ev) = server_rx.recv().await {
-                    let _ = tx.send(AppAsyncEvent::Server(ev));
-                    ctx.request_repaint();
+                    if matches!(ev, ServerSupervisorEvent::LogLine { .. }) {
+                        let mut burst_count = 1usize;
+                        let _ = tx.send(AppAsyncEvent::Server(ev));
+                        while let Ok(next_ev) = server_rx.try_recv() {
+                            if matches!(next_ev, ServerSupervisorEvent::LogLine { .. }) {
+                                burst_count += 1;
+                                if burst_count <= 512 {
+                                    let _ = tx.send(AppAsyncEvent::Server(next_ev));
+                                }
+                            } else {
+                                let _ = tx.send(AppAsyncEvent::Server(next_ev));
+                                ctx.request_repaint();
+                                last_log_repaint = Instant::now();
+                                trailing_scheduled = false;
+                                break;
+                            }
+                        }
+                        let now = Instant::now();
+                        if now.duration_since(last_log_repaint) >= Duration::from_millis(66) {
+                            last_log_repaint = now;
+                            trailing_scheduled = false;
+                            ctx.request_repaint();
+                        } else if !trailing_scheduled {
+                            trailing_scheduled = true;
+                            let ctx_trail = ctx.clone();
+                            rt_repaint.spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(66)).await;
+                                ctx_trail.request_repaint();
+                            });
+                        }
+                    } else {
+                        let _ = tx.send(AppAsyncEvent::Server(ev));
+                        ctx.request_repaint();
+                    }
                 }
             });
         }
@@ -1691,6 +1787,7 @@ impl LauncherAppState {
             disk_pack_modal: None,
             disk_pack_cancel: None,
             git_pack_modal: None,
+            git_pack_fetch_seq: 0,
             git_pack_cancel: None,
             git_pack_syncing_id: None,
             git_pack_sync_cancel: None,
@@ -1710,7 +1807,10 @@ impl LauncherAppState {
             rpg_backdrop: crate::backdrop::RpgBackdropSlideshow::new(),
             cached_dir_bytes: 0,
             pending_memory_trim: false,
+            is_hidden_to_tray: false,
             font_scale_drag_dirty: false,
+            settings_slider_dirty: false,
+            cached_custom_music_file,
             home: HomeViewState {
                 profiles,
                 selected_profile_id,
@@ -1978,6 +2078,8 @@ impl LauncherAppState {
     }
 
     pub fn invalidate_updater_state_for_repo_change(&mut self) {
+        self.updater.check_seq = self.updater.check_seq.wrapping_add(1);
+        self.updater.checking = false;
         if self.updater.downloading {
             self.cancel_app_update_download();
         }
@@ -2539,6 +2641,7 @@ impl LauncherAppState {
             vp.release_offscreen_target(render_state);
         }
         self.accounts.loaded_viewport_key.clear();
+        self.accounts.last_viewport_fast_key.clear();
         self.egui_ctx.forget_all_images();
         self.db.shrink_memory();
     }
@@ -2633,10 +2736,26 @@ impl LauncherAppState {
             return;
         }
         let lang = self.settings.language;
+        let scan_paths = self.paths.clone();
+        let extra_instances: Vec<PathBuf> = self
+            .home
+            .profiles
+            .iter()
+            .filter(|p| p.is_custom_path)
+            .map(|p| p.instance_path.clone())
+            .collect();
+        let extra_servers: Vec<PathBuf> = self
+            .servers
+            .servers
+            .iter()
+            .filter(|s| s.is_custom_dir)
+            .map(|s| s.server_dir.clone())
+            .collect();
+        let exe = std::env::current_exe().ok();
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
-            let (removed, failed) = tokio::task::spawn_blocking(move || {
+            let (removed, failed, remaining) = tokio::task::spawn_blocking(move || {
                 let mut ok_cnt = 0usize;
                 let mut err_cnt = 0usize;
                 for item in targets {
@@ -2653,11 +2772,21 @@ impl LauncherAppState {
                         err_cnt += 1;
                     }
                 }
-                (ok_cnt, err_cnt)
+                let remaining = scan_recovery_artifacts(
+                    &scan_paths,
+                    &extra_instances,
+                    &extra_servers,
+                    exe.as_deref(),
+                );
+                (ok_cnt, err_cnt, remaining)
             })
             .await
-            .unwrap_or((0, 1));
+            .unwrap_or((0, 1, Vec::new()));
 
+            let _ = tx.send(AppAsyncEvent::RecoveryArtifactsScanned {
+                artifacts: remaining,
+                notify_if_found: false,
+            });
             let (kind, text) = if failed == 0 {
                 (
                     ToastKind::Success,
@@ -2682,7 +2811,6 @@ impl LauncherAppState {
             let _ = tx.send(AppAsyncEvent::Toast { kind, text });
             ctx.request_repaint();
         });
-        self.refresh_recovery_artifacts(false);
     }
 
     pub fn sync_custom_background_texture(&mut self) {
@@ -2758,7 +2886,12 @@ impl LauncherAppState {
     }
 
     pub fn has_custom_music_file(&self) -> bool {
-        resolve_custom_bgm_file(&self.paths).is_some()
+        self.cached_custom_music_file.is_some()
+    }
+
+    pub fn pause_music_for_background(&self) {
+        self.audio
+            .sync_music(false, self.settings.music_volume, None);
     }
 
     pub fn sync_bgm_playback(&self) {
@@ -2768,7 +2901,7 @@ impl LauncherAppState {
         self.audio.sync_music(
             should_play,
             self.settings.music_volume,
-            resolve_custom_bgm_file(&self.paths),
+            self.cached_custom_music_file.clone(),
         );
     }
 
@@ -2814,6 +2947,7 @@ impl LauncherAppState {
                 let _ = std::fs::remove_file(p);
             }
         }
+        self.cached_custom_music_file = None;
         self.persist_settings();
     }
 
@@ -4119,6 +4253,8 @@ impl LauncherAppState {
             return;
         };
         self.home.online_page = page;
+        self.home.online_search_seq = self.home.online_search_seq.wrapping_add(1);
+        let seq = self.home.online_search_seq;
         if !append {
             self.home.online_hits.clear();
         }
@@ -4150,6 +4286,7 @@ impl LauncherAppState {
             match res {
                 Ok(res_page) => {
                     let _ = tx.send(AppAsyncEvent::InlineSearchCompleted {
+                        seq,
                         append,
                         hits: res_page.hits,
                         total_hits: res_page.total_hits,
@@ -4746,14 +4883,16 @@ impl LauncherAppState {
         m.fetching = true;
         m.error_msg = None;
 
+        self.git_pack_fetch_seq = self.git_pack_fetch_seq.wrapping_add(1);
+        let seq = self.git_pack_fetch_seq;
         let dl = self.downloader.clone();
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
-            let res = fetch_git_modpack_manifest(&dl, &repo_input, branch_opt.as_deref())
+            let result = fetch_git_modpack_manifest(&dl, &repo_input, branch_opt.as_deref())
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(AppAsyncEvent::GitPackManifestFetched(res));
+            let _ = tx.send(AppAsyncEvent::GitPackManifestFetched { seq, result });
             ctx.request_repaint();
         });
     }
@@ -5704,6 +5843,7 @@ impl LauncherAppState {
         self.modpacks.detail_seq += 1;
         let seq = self.modpacks.detail_seq;
         self.modpacks.selected = None;
+        self.modpacks.detail_normalized_md = None;
         self.modpacks.selected_preview = Some(summary.clone());
         self.modpacks.detail_loading = true;
         self.modpacks.lightbox_idx = None;
@@ -6329,8 +6469,19 @@ impl LauncherAppState {
             return None;
         }
         let cache_key = format!("{max_dim}:{trimmed}");
-        if let Some(tex) = self.modpacks.textures.get(&cache_key) {
-            return Some(tex.clone());
+        if let Some(tex) = self.modpacks.textures.get(&cache_key).cloned() {
+            if self.modpacks.texture_order.back() != Some(&cache_key) {
+                if let Some(pos) = self
+                    .modpacks
+                    .texture_order
+                    .iter()
+                    .position(|k| k == &cache_key)
+                {
+                    self.modpacks.texture_order.remove(pos);
+                }
+                self.modpacks.texture_order.push_back(cache_key);
+            }
+            return Some(tex);
         }
         if self.modpacks.pending_textures.contains(&cache_key)
             || self.modpacks.failed_textures.contains(&cache_key)
@@ -6399,8 +6550,19 @@ impl LauncherAppState {
         max_dim: u32,
     ) -> Option<egui::TextureHandle> {
         let cache_key = format!("local:{max_dim}:{}", path.display());
-        if let Some(tex) = self.modpacks.textures.get(&cache_key) {
-            return Some(tex.clone());
+        if let Some(tex) = self.modpacks.textures.get(&cache_key).cloned() {
+            if self.modpacks.texture_order.back() != Some(&cache_key) {
+                if let Some(pos) = self
+                    .modpacks
+                    .texture_order
+                    .iter()
+                    .position(|k| k == &cache_key)
+                {
+                    self.modpacks.texture_order.remove(pos);
+                }
+                self.modpacks.texture_order.push_back(cache_key);
+            }
+            return Some(tex);
         }
         if self.modpacks.pending_textures.contains(&cache_key)
             || self.modpacks.failed_textures.contains(&cache_key)
@@ -8498,6 +8660,8 @@ impl LauncherAppState {
             return;
         };
         self.servers.addon_page = page;
+        self.servers.addon_search_seq = self.servers.addon_search_seq.wrapping_add(1);
+        let seq = self.servers.addon_search_seq;
         if !append {
             self.servers.addon_selected = None;
         }
@@ -8542,6 +8706,7 @@ impl LauncherAppState {
             match res {
                 Ok(res_page) => {
                     let _ = tx.send(AppAsyncEvent::ServerAddonSearchCompleted {
+                        seq,
                         append,
                         hits: res_page.hits,
                         total_hits: res_page.total_hits,
@@ -9696,6 +9861,35 @@ impl LauncherAppState {
         let Some(acct) = self.selected_account().cloned() else {
             return;
         };
+        if self.accounts.loaded_viewport_key.is_empty() {
+            self.accounts.last_viewport_fast_key.clear();
+        }
+        if self.accounts.last_back_mode_account_id.as_deref() == Some(&acct.id) {
+            let cur_back = self
+                .accounts
+                .skin_viewport
+                .as_ref()
+                .map(|vp| vp.back_mode)
+                .unwrap_or(BackEquipmentMode::None);
+            let fast_key = format!(
+                "{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+                acct.id,
+                acct.skin_variant.as_str(),
+                cur_back,
+                acct.skin_url,
+                acct.cape_url,
+                acct.custom_skin_path,
+                acct.custom_cape_path,
+                acct.custom_elytra_path,
+                acct.custom_model_path,
+                acct.custom_model_engine,
+            );
+            if !self.accounts.last_viewport_fast_key.is_empty()
+                && self.accounts.last_viewport_fast_key == fast_key
+            {
+                return;
+            }
+        }
 
         if acct.account_type == AccountType::Microsoft
             && acct.skin_url.is_none()
@@ -9866,9 +10060,35 @@ impl LauncherAppState {
             acct.custom_model_engine
         );
         if self.accounts.loaded_viewport_key == key {
+            self.accounts.last_viewport_fast_key = format!(
+                "{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+                acct.id,
+                acct.skin_variant.as_str(),
+                back_mode,
+                acct.skin_url,
+                acct.cape_url,
+                acct.custom_skin_path,
+                acct.custom_cape_path,
+                acct.custom_elytra_path,
+                acct.custom_model_path,
+                acct.custom_model_engine,
+            );
             return;
         }
         self.accounts.loaded_viewport_key = key;
+        self.accounts.last_viewport_fast_key = format!(
+            "{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+            acct.id,
+            acct.skin_variant.as_str(),
+            back_mode,
+            acct.skin_url,
+            acct.cape_url,
+            acct.custom_skin_path,
+            acct.custom_cape_path,
+            acct.custom_elytra_path,
+            acct.custom_model_path,
+            acct.custom_model_engine,
+        );
 
         if let Some(vp) = self.accounts.skin_viewport.as_mut() {
             vp.variant = acct.skin_variant;
@@ -10491,6 +10711,8 @@ impl LauncherAppState {
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
         let cache = self.updater.check_cache.clone();
+        self.updater.check_seq = self.updater.check_seq.wrapping_add(1);
+        let seq = self.updater.check_seq;
         self.updater.checking = true;
         self.updater.last_error = false;
         self.updater.last_check_was_manual = manual;
@@ -10509,7 +10731,7 @@ impl LauncherAppState {
                 check_latest_release_cached(&dl, &repo, env!("CARGO_PKG_VERSION"), cache.as_ref())
                     .await
                     .map_err(|e| e.to_string());
-            let _ = tx.send(AppAsyncEvent::UpdateCheckCompleted(result));
+            let _ = tx.send(AppAsyncEvent::UpdateCheckCompleted { seq, result });
             ctx.request_repaint();
         });
     }
@@ -11593,24 +11815,27 @@ impl LauncherAppState {
                     }
                 }
                 AppAsyncEvent::InlineSearchCompleted {
+                    seq,
                     append,
                     hits,
                     total_hits,
                 } => {
-                    self.home.online_total_hits = total_hits;
-                    if append {
-                        for hit in hits {
-                            if !self
-                                .home
-                                .online_hits
-                                .iter()
-                                .any(|existing| existing.project_id == hit.project_id)
-                            {
-                                self.home.online_hits.push(hit);
+                    if seq == self.home.online_search_seq {
+                        self.home.online_total_hits = total_hits;
+                        if append {
+                            for hit in hits {
+                                if !self
+                                    .home
+                                    .online_hits
+                                    .iter()
+                                    .any(|existing| existing.project_id == hit.project_id)
+                                {
+                                    self.home.online_hits.push(hit);
+                                }
                             }
+                        } else {
+                            self.home.online_hits = hits;
                         }
-                    } else {
-                        self.home.online_hits = hits;
                     }
                 }
                 AppAsyncEvent::InlineProjectSelected { detail, versions } => {
@@ -11850,7 +12075,10 @@ impl LauncherAppState {
                         }
                     }
                 }
-                AppAsyncEvent::GitPackManifestFetched(res) => {
+                AppAsyncEvent::GitPackManifestFetched { seq, result: res } => {
+                    if seq != self.git_pack_fetch_seq {
+                        continue;
+                    }
                     if let Some(m) = self.git_pack_modal.as_mut() {
                         m.fetching = false;
                         match res {
@@ -12331,6 +12559,14 @@ impl LauncherAppState {
                                         self.modpacks.mc_version_filter.trim().to_string()
                                     };
                                 self.modpacks.detail_loader_filter = self.modpacks.loader_filter;
+                                let norm_md = Arc::<str>::from(
+                                    crate::views::modpacks::normalize_project_markdown(
+                                        &detail.body_markdown,
+                                        &detail.summary.summary,
+                                    ),
+                                );
+                                self.modpacks.detail_normalized_md =
+                                    Some((detail.summary.project_id.clone(), norm_md));
                                 self.modpacks.selected = Some((detail, versions));
                                 if open_install_after {
                                     self.open_modpack_install_modal(None);
@@ -12426,6 +12662,7 @@ impl LauncherAppState {
                                 let pid = profile.id.clone();
                                 self.modpacks.install_modal = None;
                                 self.modpacks.selected = None;
+                                self.modpacks.detail_normalized_md = None;
                                 self.modpacks.selected_preview = None;
                                 self.home.profiles = self.db.list_profiles().unwrap_or_default();
                                 self.section = ActiveSection::Home;
@@ -12444,6 +12681,7 @@ impl LauncherAppState {
                                 let sid = srv.id.clone();
                                 self.modpacks.install_modal = None;
                                 self.modpacks.selected = None;
+                                self.modpacks.detail_normalized_md = None;
                                 self.modpacks.selected_preview = None;
                                 self.servers.servers = self.db.list_servers().unwrap_or_default();
                                 self.section = ActiveSection::Servers;
@@ -12595,24 +12833,27 @@ impl LauncherAppState {
                     }
                 }
                 AppAsyncEvent::ServerAddonSearchCompleted {
+                    seq,
                     append,
                     hits,
                     total_hits,
                 } => {
-                    self.servers.addon_total_hits = total_hits;
-                    if append {
-                        for hit in hits {
-                            if !self
-                                .servers
-                                .addon_hits
-                                .iter()
-                                .any(|existing| existing.project_id == hit.project_id)
-                            {
-                                self.servers.addon_hits.push(hit);
+                    if seq == self.servers.addon_search_seq {
+                        self.servers.addon_total_hits = total_hits;
+                        if append {
+                            for hit in hits {
+                                if !self
+                                    .servers
+                                    .addon_hits
+                                    .iter()
+                                    .any(|existing| existing.project_id == hit.project_id)
+                                {
+                                    self.servers.addon_hits.push(hit);
+                                }
                             }
+                        } else {
+                            self.servers.addon_hits = hits;
                         }
-                    } else {
-                        self.servers.addon_hits = hits;
                     }
                 }
                 AppAsyncEvent::ServerAddonVersionsLoaded { summary, versions } => {
@@ -12735,22 +12976,26 @@ impl LauncherAppState {
                     }
                 }
                 AppAsyncEvent::ServerFtpTested { server_id, result } => {
-                    if self.servers.selected_server_id.as_deref() == Some(&server_id) {
-                        self.servers.ftp_testing = false;
-                        match result {
-                            Ok(pwd) => {
-                                let msg = if self.settings.language == Language::Vi {
-                                    format!("Kết nối thành công! Thư mục đích: {pwd}")
-                                } else {
-                                    format!("Connection verified! Remote directory: {pwd}")
-                                };
+                    self.servers.ftp_testing = false;
+                    let is_selected =
+                        self.servers.selected_server_id.as_deref() == Some(&server_id);
+                    match result {
+                        Ok(pwd) => {
+                            let msg = if self.settings.language == Language::Vi {
+                                format!("Kết nối thành công! Thư mục đích: {pwd}")
+                            } else {
+                                format!("Connection verified! Remote directory: {pwd}")
+                            };
+                            if is_selected {
                                 self.servers.ftp_last_status = Some((true, msg.clone()));
-                                self.push_toast(ToastKind::Success, msg);
                             }
-                            Err(err) => {
+                            self.push_toast(ToastKind::Success, msg);
+                        }
+                        Err(err) => {
+                            if is_selected {
                                 self.servers.ftp_last_status = Some((false, err.clone()));
-                                self.push_toast(ToastKind::Error, err);
                             }
+                            self.push_toast(ToastKind::Error, err);
                         }
                     }
                 }
@@ -12759,41 +13004,47 @@ impl LauncherAppState {
                     result,
                     cancelled,
                 } => {
-                    if self.servers.selected_server_id.as_deref() == Some(&server_id) {
-                        self.servers.ftp_deploying = false;
-                        self.servers.ftp_deploy_cancel = None;
-                        if cancelled {
-                            let msg = self
-                                .i18n
-                                .tr(
-                                    "Đã hủy tải dữ liệu lên Hosting.",
-                                    "Cancelled FTP deployment.",
-                                )
-                                .to_string();
+                    self.servers.ftp_deploying = false;
+                    self.servers.ftp_deploy_cancel = None;
+                    let is_selected =
+                        self.servers.selected_server_id.as_deref() == Some(&server_id);
+                    if cancelled {
+                        let msg = self
+                            .i18n
+                            .tr(
+                                "Đã hủy tải dữ liệu lên Hosting.",
+                                "Cancelled FTP deployment.",
+                            )
+                            .to_string();
+                        if is_selected {
                             self.servers.ftp_last_status = Some((false, msg.clone()));
-                            self.push_toast(ToastKind::Info, msg);
-                        } else {
-                            match result {
-                                Ok(sum) => {
-                                    let mb = sum.uploaded_bytes as f64 / (1024.0 * 1024.0);
-                                    let msg = if self.settings.language == Language::Vi {
-                                        format!(
-                                            "Đã đẩy {} tệp ({mb:.1} MB) lên {}!",
-                                            sum.uploaded_files, sum.remote_dir
-                                        )
-                                    } else {
-                                        format!(
-                                            "Deployed {} file(s) ({mb:.1} MB) to {}!",
-                                            sum.uploaded_files, sum.remote_dir
-                                        )
-                                    };
+                        }
+                        self.push_toast(ToastKind::Info, msg);
+                    } else {
+                        match result {
+                            Ok(sum) => {
+                                let mb = sum.uploaded_bytes as f64 / (1024.0 * 1024.0);
+                                let msg = if self.settings.language == Language::Vi {
+                                    format!(
+                                        "Đã đẩy {} tệp ({mb:.1} MB) lên {}!",
+                                        sum.uploaded_files, sum.remote_dir
+                                    )
+                                } else {
+                                    format!(
+                                        "Deployed {} file(s) ({mb:.1} MB) to {}!",
+                                        sum.uploaded_files, sum.remote_dir
+                                    )
+                                };
+                                if is_selected {
                                     self.servers.ftp_last_status = Some((true, msg.clone()));
-                                    self.push_toast(ToastKind::Success, msg);
                                 }
-                                Err(err) => {
+                                self.push_toast(ToastKind::Success, msg);
+                            }
+                            Err(err) => {
+                                if is_selected {
                                     self.servers.ftp_last_status = Some((false, err.clone()));
-                                    self.push_toast(ToastKind::Error, err);
                                 }
+                                self.push_toast(ToastKind::Error, err);
                             }
                         }
                     }
@@ -12939,7 +13190,10 @@ impl LauncherAppState {
                         self.java_modal.packages = packages;
                     }
                 }
-                AppAsyncEvent::UpdateCheckCompleted(res) => {
+                AppAsyncEvent::UpdateCheckCompleted { seq, result: res } => {
+                    if seq != self.updater.check_seq {
+                        continue;
+                    }
                     self.updater.checking = false;
                     match res {
                         Ok((UpdateCheckOutcome::Available(info), next_cache)) => {
@@ -13050,7 +13304,7 @@ impl LauncherAppState {
                         .updater
                         .available
                         .as_ref()
-                        .is_none_or(|cur| cur.version == version);
+                        .is_some_and(|cur| cur.version == version);
                     if !matches_current_target {
                         if let Ok(stale) = result {
                             let _ = std::fs::remove_file(&stale.path);
@@ -13293,6 +13547,7 @@ impl LauncherAppState {
                     );
                 }
                 AppAsyncEvent::CustomMusicSaved => {
+                    self.cached_custom_music_file = resolve_custom_bgm_file(&self.paths);
                     self.settings.music_enabled = true;
                     self.persist_settings();
                     self.push_toast(
@@ -13426,6 +13681,7 @@ impl LauncherAppState {
                 } else {
                     self.pending_memory_trim = true;
                     if self.settings.hide_launcher_on_launch {
+                        self.is_hidden_to_tray = true;
                         self.egui_ctx
                             .send_viewport_cmd(egui::ViewportCommand::Visible(false));
                     }
@@ -13458,10 +13714,12 @@ impl LauncherAppState {
                 } else if self.instance_supervisor.running_keys().is_empty() {
                     self.sync_custom_background_texture();
                     if self.settings.hide_launcher_on_launch {
+                        self.is_hidden_to_tray = false;
                         crate::tray::restore_and_focus_viewport(&self.egui_ctx);
                     }
                 }
                 if let Some(report) = crash_report {
+                    self.is_hidden_to_tray = false;
                     crate::tray::restore_and_focus_viewport(&self.egui_ctx);
                     self.crash_modal = Some((key.profile_id, report));
                     self.audio
@@ -13704,11 +13962,27 @@ impl LauncherAppState {
     }
 
     pub fn shutdown_all_background_services(&self) {
-        if let Some(ref tok) = self.updater.download_cancel {
+        for tok in [
+            self.updater.download_cancel.as_ref(),
+            self.mod_sync.client_cancel.as_ref(),
+            self.disk_pack_cancel.as_ref(),
+            self.git_pack_cancel.as_ref(),
+            self.git_pack_sync_cancel.as_ref(),
+            self.modpacks.install_cancel.as_ref(),
+            self.servers.new_draft.create_cancel.as_ref(),
+            self.servers.ftp_deploy_cancel.as_ref(),
+            self.accounts.device_cancel.as_ref(),
+            self.accounts.loopback_cancel.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             tok.cancel();
         }
-        if let Some(ref tok) = self.mod_sync.client_cancel {
-            tok.cancel();
+        for entry in self.active_tasks.values() {
+            if let Some(ref tok) = entry.cancel {
+                tok.cancel();
+            }
         }
         for handle in self.mod_sync.host_handles.values() {
             handle.stop();

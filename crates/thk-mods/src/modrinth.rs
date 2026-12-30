@@ -4,6 +4,7 @@ use crate::provider::{
     ProjectSummary, ProjectVersion, SearchPage, SearchQuery, VersionFile,
 };
 use chrono::Utc;
+use futures_util::StreamExt;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -420,6 +421,20 @@ where
         SafePath::resolve_child(&profile.instance_path, content_kind.instance_subdir())?;
     tokio::fs::create_dir_all(&dest_subdir).await?;
 
+    let existing_installed: HashMap<String, String> = db
+        .list_installed_content(&profile.id, content_kind)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| {
+            r.provider == ProviderSource::Modrinth
+                && (dest_subdir.join(&r.file_name).is_file()
+                    || dest_subdir
+                        .join(format!("{}.disabled", r.file_name))
+                        .is_file())
+        })
+        .map(|r| (r.project_id, r.version_id))
+        .collect();
+
     let mut queue = vec![(project_summary.clone(), version.clone())];
     let mut visited = HashMap::new();
     let mut tasks = Vec::new();
@@ -484,6 +499,15 @@ where
             for dep in &ver.dependencies {
                 if dep.relation != DependencyRelation::Required {
                     continue;
+                }
+                if let Some(installed_vid) = existing_installed.get(&dep.project_id) {
+                    if dep
+                        .version_id
+                        .as_ref()
+                        .is_none_or(|required| required == installed_vid)
+                    {
+                        continue;
+                    }
                 }
                 if let Some(selected) = visited.get(&dep.project_id) {
                     if dep
@@ -568,6 +592,44 @@ fn version_matches_profile(
     gv_ok && ldr_ok
 }
 
+fn scan_existing_fabric_mod_ids(mods_dir: &Path) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let Ok(entries) = std::fs::read_dir(mods_dir) else {
+        return ids;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !fname.ends_with(".jar") && !fname.ends_with(".jar.disabled") {
+            continue;
+        }
+        if let Ok(Some(raw)) = thk_core::archive::read_zip_entry_string(&path, "fabric.mod.json") {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(id) = val.get("id").and_then(|v| v.as_str()) {
+                    let clean = id.trim().to_ascii_lowercase();
+                    if !clean.is_empty() {
+                        ids.insert(clean.clone());
+                        ids.insert(clean.replace(['-', '_'], ""));
+                    }
+                }
+                if let Some(arr) = val.get("provides").and_then(|v| v.as_array()) {
+                    for p in arr.iter().filter_map(|v| v.as_str()) {
+                        let clean = p.trim().to_ascii_lowercase();
+                        if !clean.is_empty() {
+                            ids.insert(clean.clone());
+                            ids.insert(clean.replace(['-', '_'], ""));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
 pub async fn ensure_fabric_performance_mods<F>(
     downloader: &DownloadManager,
     db: &Database,
@@ -581,6 +643,9 @@ where
     if profile.loader != LoaderType::Fabric || !profile.auto_perf_mods {
         return Ok(0);
     }
+    if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        return Err(ThkError::Cancelled);
+    }
 
     let mods_dir = SafePath::resolve_child(&profile.instance_path, "mods")?;
     tokio::fs::create_dir_all(&mods_dir).await?;
@@ -591,31 +656,75 @@ where
         .map(|r| r.project_id)
         .collect();
 
+    let mods_dir_scan = mods_dir.clone();
+    let existing_fabric_ids =
+        tokio::task::spawn_blocking(move || scan_existing_fabric_mod_ids(&mods_dir_scan))
+            .await
+            .unwrap_or_default();
+
+    let candidate_ids: Vec<&'static str> = FABRIC_PERF_MOD_IDS
+        .into_iter()
+        .filter(|pid| {
+            !installed_projects.contains(*pid)
+                && !existing_fabric_ids.contains(&pid.to_ascii_lowercase())
+                && !existing_fabric_ids.contains(&pid.to_ascii_lowercase().replace(['-', '_'], ""))
+        })
+        .collect();
+    if candidate_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let summaries = get_modrinth_projects_batch(downloader, &candidate_ids)
+        .await
+        .unwrap_or_default();
+
+    let gv = profile.game_version.clone();
+    let dl_ref = downloader.clone();
+    let owned_candidate_ids: Vec<String> = candidate_ids.into_iter().map(str::to_string).collect();
+    let fetched_versions: Vec<(String, Option<ProjectVersion>)> =
+        futures_util::stream::iter(owned_candidate_ids.into_iter().map(|pid| {
+            let dl = dl_ref.clone();
+            let game_ver = gv.clone();
+            async move {
+                let mut versions =
+                    get_modrinth_versions(&dl, &pid, Some(&game_ver), Some(LoaderType::Fabric))
+                        .await
+                        .ok()?;
+                let chosen = versions
+                    .iter()
+                    .find(|v| v.release_channel == "release")
+                    .cloned()
+                    .or_else(|| versions.drain(..).next());
+                Some((pid, chosen))
+            }
+        }))
+        .buffer_unordered(4)
+        .filter_map(|opt| async move { opt })
+        .collect()
+        .await;
+
+    if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        return Err(ThkError::Cancelled);
+    }
+
     let mut tasks = Vec::new();
     let mut records = Vec::new();
 
-    for project_id in FABRIC_PERF_MOD_IDS {
-        if installed_projects.contains(project_id) {
+    for (project_id, ver_opt) in fetched_versions {
+        let Some(ver) = ver_opt else {
             continue;
+        };
+        let summary_opt = summaries
+            .get(&project_id)
+            .or_else(|| summaries.get(&ver.project_id));
+        if let Some(sum) = summary_opt {
+            let slug_norm = sum.slug.to_ascii_lowercase().replace(['-', '_'], "");
+            if existing_fabric_ids.contains(&sum.slug.to_ascii_lowercase())
+                || existing_fabric_ids.contains(&slug_norm)
+            {
+                continue;
+            }
         }
-        let Ok(mut versions) = get_modrinth_versions(
-            downloader,
-            project_id,
-            Some(&profile.game_version),
-            Some(LoaderType::Fabric),
-        )
-        .await
-        else {
-            continue;
-        };
-        let Some(ver) = versions
-            .iter()
-            .find(|v| v.release_channel == "release")
-            .cloned()
-            .or_else(|| versions.drain(..).next())
-        else {
-            continue;
-        };
         let Some(file) = ver
             .files
             .iter()
@@ -628,14 +737,17 @@ where
             continue;
         };
         let dest = SafePath::resolve_child(&mods_dir, clean_name)?;
-        if dest.exists() {
+        if dest.exists() || mods_dir.join(format!("{clean_name}.disabled")).exists() {
             continue;
         }
 
-        let title = get_modrinth_project(downloader, project_id)
-            .await
-            .map(|p| p.summary.title)
-            .unwrap_or_else(|_| project_id.to_string());
+        let title = summary_opt
+            .map(|s| s.title.clone())
+            .unwrap_or_else(|| project_id.to_string());
+        let icon_url = summary_opt.and_then(|s| s.icon_url.clone());
+        let canonical_pid = summary_opt
+            .map(|s| s.project_id.clone())
+            .unwrap_or_else(|| ver.project_id.clone());
 
         let mut task = DownloadTask::new(file.url.clone(), dest.clone());
         task.expected_sha1 = file.sha1.clone();
@@ -652,11 +764,11 @@ where
                 file_name: clean_name.to_string(),
                 sha1: file.sha1.clone().unwrap_or_default(),
                 provider: ProviderSource::Modrinth,
-                project_id: project_id.to_string(),
+                project_id: canonical_pid,
                 version_id: ver.id,
                 title,
                 version_number: ver.version_number,
-                icon_url: None,
+                icon_url,
                 enabled: true,
                 installed_at: Utc::now().timestamp(),
             },
@@ -693,13 +805,13 @@ struct MrpackIndex {
 }
 
 #[derive(Deserialize)]
-struct MrpackFileEntry {
+pub(crate) struct MrpackFileEntry {
     path: String,
     #[serde(default)]
     downloads: Vec<String>,
     hashes: Option<ModrinthHashes>,
-    #[serde(default)]
-    file_size: u64,
+    #[serde(default, rename = "fileSize", alias = "file_size")]
+    pub(crate) file_size: u64,
     env: Option<MrpackEnv>,
 }
 

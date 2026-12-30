@@ -269,6 +269,11 @@ fn collect_files_recursive(
             .strip_prefix(root_dir)
             .map_err(|_| ThkError::PathTraversal(path.clone()))?;
         let rel_unix = rel.to_string_lossy().replace('\\', "/");
+        if rel_unix.chars().any(|c| c.is_control()) {
+            return Err(ThkError::InvalidInput(format!(
+                "Deployable file path contains invalid control characters: {rel_unix:?}"
+            )));
+        }
 
         if cur_dir == root_dir && meta.is_dir() && excluded_roots.contains(&lower_name) {
             continue;
@@ -300,9 +305,40 @@ fn validate_ftp_credentials(config: &FtpDeployConfig) -> ThkResult<&str> {
     Ok(host)
 }
 
+async fn run_ftp_step<T, E, Fut>(
+    dur: Duration,
+    cancel: Option<&CancellationToken>,
+    timeout_msg: impl Into<String>,
+    err_map: impl FnOnce(E) -> ThkError,
+    fut: Fut,
+) -> ThkResult<T>
+where
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(ThkError::Cancelled);
+    }
+    match cancel {
+        Some(tok) => tokio::select! {
+            _ = tok.cancelled() => Err(ThkError::Cancelled),
+            res = timeout(dur, fut) => match res {
+                Ok(Ok(val)) => Ok(val),
+                Ok(Err(e)) => Err(err_map(e)),
+                Err(_) => Err(ThkError::Server(timeout_msg.into())),
+            },
+        },
+        None => match timeout(dur, fut).await {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(e)) => Err(err_map(e)),
+            Err(_) => Err(ThkError::Server(timeout_msg.into())),
+        },
+    }
+}
+
 async fn connect_authenticated_ftp(
     config: &FtpDeployConfig,
     password: &str,
+    cancel: Option<&CancellationToken>,
 ) -> ThkResult<AsyncRustlsFtpStream> {
     let host = validate_ftp_credentials(config)?;
     if password
@@ -314,11 +350,15 @@ async fn connect_authenticated_ftp(
         ));
     }
 
-    let addrs: Vec<SocketAddr> = timeout(Duration::from_secs(12), lookup_host((host, config.port)))
-        .await
-        .map_err(|_| ThkError::Server(format!("Timed out resolving FTP host '{host}'")))?
-        .map_err(|e| ThkError::Server(format!("Could not resolve FTP host '{host}': {e}")))?
-        .collect();
+    let addrs: Vec<SocketAddr> = run_ftp_step(
+        Duration::from_secs(12),
+        cancel,
+        format!("Timed out resolving FTP host '{host}'"),
+        |e| ThkError::Server(format!("Could not resolve FTP host '{host}': {e}")),
+        lookup_host((host, config.port)),
+    )
+    .await?
+    .collect();
 
     if addrs.is_empty() {
         return Err(ThkError::Server(format!(
@@ -329,7 +369,17 @@ async fn connect_authenticated_ftp(
     let mut connected: Option<(AsyncRustlsFtpStream, SocketAddr)> = None;
     let mut last_err = String::new();
     for addr in addrs {
-        match AsyncRustlsFtpStream::connect_timeout(addr, Duration::from_secs(15)).await {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(ThkError::Cancelled);
+        }
+        let conn_res = match cancel {
+            Some(tok) => tokio::select! {
+                _ = tok.cancelled() => return Err(ThkError::Cancelled),
+                res = AsyncRustlsFtpStream::connect_timeout(addr, Duration::from_secs(15)) => res,
+            },
+            None => AsyncRustlsFtpStream::connect_timeout(addr, Duration::from_secs(15)).await,
+        };
+        match conn_res {
             Ok(stream) => {
                 connected = Some((stream, addr));
                 break;
@@ -357,19 +407,33 @@ async fn connect_authenticated_ftp(
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = AsyncRustlsConnector::from(TlsConnector::from(Arc::new(tls_cfg)));
-        ftp = ftp
-            .into_secure(connector, host)
-            .await
-            .map_err(|e| ThkError::Server(format!("Explicit FTPS TLS handshake failed: {e}")))?;
+        ftp = run_ftp_step(
+            Duration::from_secs(20),
+            cancel,
+            "Explicit FTPS TLS handshake timed out",
+            |e| ThkError::Server(format!("Explicit FTPS TLS handshake failed: {e}")),
+            ftp.into_secure(connector, host),
+        )
+        .await?;
     }
 
-    ftp.login(config.username.trim(), password)
-        .await
-        .map_err(|e| ThkError::Server(format!("FTP authentication failed: {e}")))?;
+    run_ftp_step(
+        Duration::from_secs(20),
+        cancel,
+        "FTP authentication timed out",
+        |e| ThkError::Server(format!("FTP authentication failed: {e}")),
+        ftp.login(config.username.trim(), password),
+    )
+    .await?;
 
-    ftp.transfer_type(FileType::Binary)
-        .await
-        .map_err(|e| ThkError::Server(format!("Failed setting FTP binary mode: {e}")))?;
+    run_ftp_step(
+        Duration::from_secs(15),
+        cancel,
+        "Timed out setting FTP binary mode",
+        |e| ThkError::Server(format!("Failed setting FTP binary mode: {e}")),
+        ftp.transfer_type(FileType::Binary),
+    )
+    .await?;
 
     if peer_addr.is_ipv6() {
         ftp.set_mode(Mode::ExtendedPassive);
@@ -384,11 +448,16 @@ async fn connect_authenticated_ftp(
 async fn ensure_remote_dir_path(
     ftp: &mut AsyncRustlsFtpStream,
     remote_abs_dir: &str,
+    cancel: Option<&CancellationToken>,
 ) -> ThkResult<()> {
-    timeout(Duration::from_secs(30), ftp.cwd("/"))
-        .await
-        .map_err(|_| ThkError::Server("FTP CWD '/' timed out".into()))?
-        .map_err(|e| ThkError::Server(format!("FTP CWD '/' failed: {e}")))?;
+    run_ftp_step(
+        Duration::from_secs(30),
+        cancel,
+        "FTP CWD '/' timed out",
+        |e| ThkError::Server(format!("FTP CWD '/' failed: {e}")),
+        ftp.cwd("/"),
+    )
+    .await?;
     if remote_abs_dir == "/" {
         return Ok(());
     }
@@ -396,34 +465,47 @@ async fn ensure_remote_dir_path(
         if seg.is_empty() {
             continue;
         }
-        let cwd_ok = timeout(Duration::from_secs(30), ftp.cwd(seg))
-            .await
-            .is_ok_and(|r| r.is_ok());
+        let cwd_res = match cancel {
+            Some(tok) => tokio::select! {
+                _ = tok.cancelled() => return Err(ThkError::Cancelled),
+                res = timeout(Duration::from_secs(30), ftp.cwd(seg)) => res,
+            },
+            None => timeout(Duration::from_secs(30), ftp.cwd(seg)).await,
+        };
+        let cwd_ok = match cwd_res {
+            Ok(Ok(())) => true,
+            Ok(Err(_)) => false,
+            Err(_) => {
+                return Err(ThkError::Server(format!(
+                    "Timed out checking remote FTP directory '{seg}' in '{remote_abs_dir}'"
+                )));
+            }
+        };
         if !cwd_ok {
-            timeout(Duration::from_secs(30), ftp.mkdir(seg))
-                .await
-                .map_err(|_| {
-                    ThkError::Server(format!(
-                        "Timed out creating remote FTP directory '{seg}' in '{remote_abs_dir}'"
-                    ))
-                })?
-                .map_err(|e| {
+            run_ftp_step(
+                Duration::from_secs(30),
+                cancel,
+                format!("Timed out creating remote FTP directory '{seg}' in '{remote_abs_dir}'"),
+                |e| {
                     ThkError::Server(format!(
                         "Failed creating remote FTP directory '{seg}' in '{remote_abs_dir}': {e}"
                     ))
-                })?;
-            timeout(Duration::from_secs(30), ftp.cwd(seg))
-                .await
-                .map_err(|_| {
-                    ThkError::Server(format!(
-                        "Timed out entering remote FTP directory '{seg}' in '{remote_abs_dir}'"
-                    ))
-                })?
-                .map_err(|e| {
+                },
+                ftp.mkdir(seg),
+            )
+            .await?;
+            run_ftp_step(
+                Duration::from_secs(30),
+                cancel,
+                format!("Timed out entering remote FTP directory '{seg}' in '{remote_abs_dir}'"),
+                |e| {
                     ThkError::Server(format!(
                         "Failed entering remote FTP directory '{seg}' in '{remote_abs_dir}': {e}"
                     ))
-                })?;
+                },
+                ftp.cwd(seg),
+            )
+            .await?;
         }
     }
     Ok(())
@@ -431,10 +513,14 @@ async fn ensure_remote_dir_path(
 
 pub async fn test_ftp_connection(config: &FtpDeployConfig, password: &str) -> ThkResult<String> {
     let remote_dir = normalize_remote_ftp_dir(&config.remote_dir)?;
-    let mut ftp = connect_authenticated_ftp(config, password).await?;
-    ensure_remote_dir_path(&mut ftp, &remote_dir).await?;
-    let pwd = ftp.pwd().await.unwrap_or_else(|_| remote_dir.clone());
-    let _ = ftp.quit().await;
+    let mut ftp = connect_authenticated_ftp(config, password, None).await?;
+    ensure_remote_dir_path(&mut ftp, &remote_dir, None).await?;
+    let pwd = timeout(Duration::from_secs(15), ftp.pwd())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_else(|| remote_dir.clone());
+    let _ = timeout(Duration::from_secs(5), ftp.quit()).await;
     Ok(pwd)
 }
 
@@ -448,7 +534,8 @@ pub async fn deploy_server_via_ftp<F>(
 where
     F: Fn(DownloadProgress) + Send + Sync + 'static,
 {
-    if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+    let cancel_ref = cancel.as_ref();
+    if cancel_ref.is_some_and(CancellationToken::is_cancelled) {
         return Err(ThkError::Cancelled);
     }
 
@@ -470,8 +557,8 @@ where
     let total_files = files.len();
     let total_bytes: u64 = files.iter().map(|(_, _, sz)| *sz).sum();
 
-    let mut ftp = connect_authenticated_ftp(config, password).await?;
-    ensure_remote_dir_path(&mut ftp, &remote_base).await?;
+    let mut ftp = connect_authenticated_ftp(config, password, cancel_ref).await?;
+    ensure_remote_dir_path(&mut ftp, &remote_base, cancel_ref).await?;
 
     let mut current_remote_dir = remote_base.clone();
     let mut uploaded_bytes = 0u64;
@@ -479,8 +566,8 @@ where
     let mut chunk_buf = vec![0u8; 64 * 1024];
 
     for (idx, (local_path, rel_unix, _file_sz)) in files.iter().enumerate() {
-        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
-            let _ = ftp.quit().await;
+        if cancel_ref.is_some_and(CancellationToken::is_cancelled) {
+            let _ = timeout(Duration::from_secs(2), ftp.quit()).await;
             return Err(ThkError::Cancelled);
         }
 
@@ -500,36 +587,47 @@ where
         let mut last_file_err: Option<ThkError> = None;
 
         for attempt in 0..3u8 {
-            if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
-                let _ = ftp.quit().await;
+            if cancel_ref.is_some_and(CancellationToken::is_cancelled) {
+                let _ = timeout(Duration::from_secs(2), ftp.quit()).await;
                 return Err(ThkError::Cancelled);
             }
             if attempt > 0 {
-                ftp = connect_authenticated_ftp(config, password).await?;
+                ftp = connect_authenticated_ftp(config, password, cancel_ref).await?;
                 current_remote_dir.clear();
             }
             if current_remote_dir != target_remote_dir {
-                if let Err(err) = ensure_remote_dir_path(&mut ftp, &target_remote_dir).await {
-                    last_file_err = Some(err);
-                    continue;
+                match ensure_remote_dir_path(&mut ftp, &target_remote_dir, cancel_ref).await {
+                    Ok(()) => {
+                        current_remote_dir = target_remote_dir.clone();
+                    }
+                    Err(ThkError::Cancelled) => {
+                        let _ = timeout(Duration::from_secs(2), ftp.quit()).await;
+                        return Err(ThkError::Cancelled);
+                    }
+                    Err(err) => {
+                        last_file_err = Some(err);
+                        continue;
+                    }
                 }
-                current_remote_dir = target_remote_dir.clone();
             }
 
             let mut local_file = tokio::fs::File::open(local_path).await?;
-            let open_res = timeout(Duration::from_secs(45), ftp.put_with_stream(file_name)).await;
+            let open_res = run_ftp_step(
+                Duration::from_secs(45),
+                cancel_ref,
+                format!("FTP STOR '{rel_unix}' timed out opening data stream"),
+                |e| ThkError::Server(format!("FTP STOR '{rel_unix}' failed to open stream: {e}")),
+                ftp.put_with_stream(file_name),
+            )
+            .await;
             let mut data_stream = match open_res {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(e)) => {
-                    last_file_err = Some(ThkError::Server(format!(
-                        "FTP STOR '{rel_unix}' failed to open stream: {e}"
-                    )));
-                    continue;
+                Ok(stream) => stream,
+                Err(ThkError::Cancelled) => {
+                    let _ = timeout(Duration::from_secs(2), ftp.quit()).await;
+                    return Err(ThkError::Cancelled);
                 }
-                Err(_) => {
-                    last_file_err = Some(ThkError::Server(format!(
-                        "FTP STOR '{rel_unix}' timed out opening data stream"
-                    )));
+                Err(err) => {
+                    last_file_err = Some(err);
                     continue;
                 }
             };
@@ -538,7 +636,7 @@ where
             let mut stream_err: Option<ThkError> = None;
 
             loop {
-                if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                if cancel_ref.is_some_and(CancellationToken::is_cancelled) {
                     drop(data_stream);
                     return Err(ThkError::Cancelled);
                 }
@@ -546,23 +644,22 @@ where
                 if n == 0 {
                     break;
                 }
-                match timeout(
+                match run_ftp_step(
                     Duration::from_secs(60),
+                    cancel_ref,
+                    format!("FTP write timed out on '{rel_unix}'"),
+                    |e| ThkError::Server(format!("FTP write error on '{rel_unix}': {e}")),
                     data_stream.write_all(&chunk_buf[..n]),
                 )
                 .await
                 {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        stream_err = Some(ThkError::Server(format!(
-                            "FTP write error on '{rel_unix}': {e}"
-                        )));
-                        break;
+                    Ok(()) => {}
+                    Err(ThkError::Cancelled) => {
+                        drop(data_stream);
+                        return Err(ThkError::Cancelled);
                     }
-                    Err(_) => {
-                        stream_err = Some(ThkError::Server(format!(
-                            "FTP write timed out on '{rel_unix}'"
-                        )));
+                    Err(err) => {
+                        stream_err = Some(err);
                         break;
                     }
                 }
@@ -595,27 +692,31 @@ where
                 continue;
             }
 
-            match timeout(Duration::from_secs(60), data_stream.finish()).await {
-                Ok(Ok(())) => {
+            match run_ftp_step(
+                Duration::from_secs(60),
+                cancel_ref,
+                format!("FTP STOR '{rel_unix}' completion timed out"),
+                |e| ThkError::Server(format!("FTP STOR '{rel_unix}' completion failed: {e}")),
+                data_stream.finish(),
+            )
+            .await
+            {
+                Ok(()) => {
                     file_uploaded = true;
                     break;
                 }
-                Ok(Err(e)) => {
-                    uploaded_bytes = uploaded_bytes.saturating_sub(bytes_this_attempt);
-                    last_file_err = Some(ThkError::Server(format!(
-                        "FTP STOR '{rel_unix}' completion failed: {e}"
-                    )));
+                Err(ThkError::Cancelled) => {
+                    return Err(ThkError::Cancelled);
                 }
-                Err(_) => {
+                Err(err) => {
                     uploaded_bytes = uploaded_bytes.saturating_sub(bytes_this_attempt);
-                    last_file_err = Some(ThkError::Server(format!(
-                        "FTP STOR '{rel_unix}' completion timed out"
-                    )));
+                    last_file_err = Some(err);
                 }
             }
         }
 
         if !file_uploaded {
+            let _ = timeout(Duration::from_secs(2), ftp.quit()).await;
             return Err(last_file_err.unwrap_or_else(|| {
                 ThkError::Server(format!("FTP upload failed for '{rel_unix}'"))
             }));
@@ -633,7 +734,7 @@ where
         percent: 100.0,
     });
 
-    let _ = ftp.quit().await;
+    let _ = timeout(Duration::from_secs(5), ftp.quit()).await;
 
     Ok(FtpDeploySummary {
         uploaded_files: total_files,

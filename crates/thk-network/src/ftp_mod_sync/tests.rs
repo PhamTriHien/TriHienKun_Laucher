@@ -62,6 +62,14 @@ fn key_roundtrip_validation_and_constant_time_token_check() {
     );
     assert!(decode_mod_sync_key(&bomb_key).is_err());
 
+    let huge_encoded = format!("{MOD_SYNC_KEY_PREFIX}{}", "A".repeat(33 * 1024));
+    assert!(decode_mod_sync_key(&huge_encoded).is_err());
+
+    assert_ne!(
+        crate::ftp_mod_sync::client::staging_part_filename("mod-one.jar", "deadbeef0123456789"),
+        crate::ftp_mod_sync::client::staging_part_filename("mod-two.jar", "deadbeef0123456789"),
+    );
+
     assert!(constant_time_eq(b"secret-token-123", b"secret-token-123"));
     assert!(!constant_time_eq(b"secret-token-123", b"secret-token-124"));
     assert!(!constant_time_eq(b"short", b"longer-token"));
@@ -272,7 +280,10 @@ async fn direct_ftp_sync_end_to_end_incremental_toggle_resume_and_security() {
     let partial_dir = client_dir.join(".thk-ftpsync-directsync12");
     std::fs::create_dir_all(&partial_dir).unwrap();
     std::fs::write(
-        partial_dir.join(format!("{}.part", &beta_sha[..16])),
+        partial_dir.join(crate::ftp_mod_sync::client::staging_part_filename(
+            "beta-2.0.jar",
+            &beta_sha,
+        )),
         &beta[..90 * 1024],
     )
     .unwrap();

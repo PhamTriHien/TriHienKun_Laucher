@@ -670,6 +670,12 @@ mod tests {
         assert!(!ftb_srv_dir.join("mods").join("oculus.jar").exists());
         assert!(!ftb_srv_dir.join("shaderpacks").exists());
 
+        let mrpack_entry: modrinth::MrpackFileEntry = serde_json::from_str(
+            r#"{"path":"mods/sodium.jar","downloads":["https://cdn.modrinth.com/data/AANobbMI/versions/v1/sodium.jar"],"fileSize":1048576}"#,
+        )
+        .unwrap();
+        assert_eq!(mrpack_entry.file_size, 1_048_576);
+
         http_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }

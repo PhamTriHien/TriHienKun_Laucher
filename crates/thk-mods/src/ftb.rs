@@ -14,6 +14,7 @@ use crate::server_pack::{
 use chrono::{DateTime, Utc};
 use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use thk_core::hash::sha1_file;
 use thk_core::models::{
@@ -379,6 +380,46 @@ where
         None => (LoaderType::Forge, None),
     };
 
+    let cf_to_resolve: Vec<(u64, u64)> = {
+        let mut seen = HashSet::new();
+        let mut list = Vec::new();
+        for entry in &manifest.files {
+            if !entry.serveronly && entry.url.is_empty() {
+                if let Some(ref cf) = entry.curseforge {
+                    if seen.insert((cf.project, cf.file)) {
+                        list.push((cf.project, cf.file));
+                    }
+                }
+            }
+        }
+        list
+    };
+    type CfResolvedMap = HashMap<(u64, u64), ThkResult<(String, Option<String>)>>;
+    let pre_resolved_cf: CfResolvedMap = if cf_to_resolve.is_empty() {
+        HashMap::new()
+    } else {
+        let dl_clone = downloader.clone();
+        let key_owned = cf_api_key.map(ToString::to_string);
+        let cancel_clone = cancel.clone();
+        stream::iter(cf_to_resolve.into_iter().map(|(pid, fid)| {
+            let dl = dl_clone.clone();
+            let k = key_owned.clone();
+            let tok = cancel_clone.clone();
+            async move {
+                if tok.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                    return ((pid, fid), Err(ThkError::Cancelled));
+                }
+                let res = resolve_curseforge_file_download(&dl, pid, fid, k.as_deref())
+                    .await
+                    .map(|(u, _, s)| (u, s));
+                ((pid, fid), res)
+            }
+        }))
+        .buffer_unordered(8)
+        .collect()
+        .await
+    };
+
     let mut tasks = Vec::new();
     let mut tracked_files: Vec<(PathBuf, InstalledContentRecord)> = Vec::new();
     let now = Utc::now().timestamp();
@@ -411,17 +452,24 @@ where
         let (primary_url, expected_sha1) = if !entry.url.is_empty() {
             (entry.url, entry.sha1)
         } else if let Some(cf) = entry.curseforge {
-            match resolve_curseforge_file_download(downloader, cf.project, cf.file, cf_api_key)
-                .await
-            {
-                Ok((u, _, s)) => (u, entry.sha1.or(s)),
-                Err(ThkError::Cancelled) => return Err(ThkError::Cancelled),
-                Err(err) => {
+            match pre_resolved_cf.get(&(cf.project, cf.file)) {
+                Some(Ok((u, s))) => (u.clone(), entry.sha1.or_else(|| s.clone())),
+                Some(Err(ThkError::Cancelled)) => return Err(ThkError::Cancelled),
+                Some(Err(err)) => {
                     if entry.optional {
                         continue;
                     }
                     return Err(ThkError::Provider(format!(
                         "Failed resolving required FTB CurseForge file '{clean_fname}' (project {}, file {}): {err}",
+                        cf.project, cf.file
+                    )));
+                }
+                None => {
+                    if entry.optional {
+                        continue;
+                    }
+                    return Err(ThkError::Provider(format!(
+                        "Unresolved FTB CurseForge file '{clean_fname}' (project {}, file {})",
                         cf.project, cf.file
                     )));
                 }
@@ -608,6 +656,99 @@ where
 
     tokio::fs::create_dir_all(server_dir).await?;
 
+    let srv_cf_to_resolve: Vec<(u64, u64)> = {
+        let mut seen = HashSet::new();
+        let mut list = Vec::new();
+        for entry in &manifest.files {
+            if !entry.clientonly && entry.url.is_empty() {
+                if let Some(ref cf) = entry.curseforge {
+                    if seen.insert((cf.project, cf.file)) {
+                        list.push((cf.project, cf.file));
+                    }
+                }
+            }
+        }
+        list
+    };
+    enum FtbServerCfOutcome {
+        ClientOnly,
+        Download(String, Option<String>),
+        Failed(ThkError),
+    }
+    let pre_resolved_srv_cf: HashMap<(u64, u64), FtbServerCfOutcome> = if srv_cf_to_resolve
+        .is_empty()
+    {
+        HashMap::new()
+    } else {
+        use futures_util::stream::{self, StreamExt};
+        let dl_clone = downloader.clone();
+        let key_owned = cf_api_key.map(ToString::to_string);
+        let cancel_clone = cancel.clone();
+        stream::iter(srv_cf_to_resolve.into_iter().map(|(pid, fid)| {
+                let dl = dl_clone.clone();
+                let k = key_owned.clone();
+                let tok = cancel_clone.clone();
+                async move {
+                    if tok.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                        return ((pid, fid), FtbServerCfOutcome::Failed(ThkError::Cancelled));
+                    }
+                    let endpoint = format!("/mods/{pid}/files/{fid}");
+                    let meta_res: ThkResult<CfEnvelope<CfFile>> = tokio::select! {
+                        biased;
+                        _ = async {
+                            match tok.as_ref() {
+                                Some(t) => t.cancelled().await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => Err(ThkError::Cancelled),
+                        res = cf_get_json(&dl, &endpoint, k.as_deref()) => res,
+                    };
+                    let outcome = match meta_res {
+                        Ok(env) => {
+                            if is_cf_file_client_only(&env.data.game_versions) {
+                                FtbServerCfOutcome::ClientOnly
+                            } else {
+                                let sha1 = env
+                                    .data
+                                    .hashes
+                                    .iter()
+                                    .find(|h| h.algo == 1)
+                                    .map(|h| h.value.clone());
+                                let url = env.data.download_url.unwrap_or_else(|| {
+                                    build_curseforge_cdn_fallback_url(
+                                        env.data.id,
+                                        &env.data.file_name,
+                                    )
+                                });
+                                FtbServerCfOutcome::Download(url, sha1)
+                            }
+                        }
+                        Err(ThkError::Cancelled) => FtbServerCfOutcome::Failed(ThkError::Cancelled),
+                        Err(_) => {
+                            let dl_res = tokio::select! {
+                                biased;
+                                _ = async {
+                                    match tok.as_ref() {
+                                        Some(t) => t.cancelled().await,
+                                        None => std::future::pending::<()>().await,
+                                    }
+                                } => Err(ThkError::Cancelled),
+                                res = resolve_curseforge_file_download(&dl, pid, fid, k.as_deref()) => res,
+                            };
+                            match dl_res {
+                                Ok((u, _, s)) => FtbServerCfOutcome::Download(u, s),
+                                Err(e) => FtbServerCfOutcome::Failed(e),
+                            }
+                        }
+                    };
+                    ((pid, fid), outcome)
+                }
+            }))
+            .buffer_unordered(8)
+            .collect()
+            .await
+    };
+
     let mut tasks = Vec::new();
     let mut skipped_client = 0usize;
 
@@ -638,58 +779,34 @@ where
         let (primary_url, expected_sha1) = if !entry.url.is_empty() {
             (entry.url, entry.sha1)
         } else if let Some(cf) = entry.curseforge {
-            let endpoint = format!("/mods/{}/files/{}", cf.project, cf.file);
-            let meta_res: ThkResult<CfEnvelope<CfFile>> = tokio::select! {
-                biased;
-                _ = async {
-                    match cancel.as_ref() {
-                        Some(token) => token.cancelled().await,
-                        None => std::future::pending::<()>().await,
-                    }
-                } => return Err(ThkError::Cancelled),
-                res = cf_get_json(downloader, &endpoint, cf_api_key) => res,
-            };
-            match meta_res {
-                Ok(env) => {
-                    if is_cf_file_client_only(&env.data.game_versions) {
-                        skipped_client += 1;
+            match pre_resolved_srv_cf.get(&(cf.project, cf.file)) {
+                Some(FtbServerCfOutcome::ClientOnly) => {
+                    skipped_client += 1;
+                    continue;
+                }
+                Some(FtbServerCfOutcome::Download(u, s)) => {
+                    (u.clone(), entry.sha1.or_else(|| s.clone()))
+                }
+                Some(FtbServerCfOutcome::Failed(ThkError::Cancelled)) => {
+                    return Err(ThkError::Cancelled)
+                }
+                Some(FtbServerCfOutcome::Failed(err)) => {
+                    if entry.optional {
                         continue;
                     }
-                    let sha1 = env
-                        .data
-                        .hashes
-                        .iter()
-                        .find(|h| h.algo == 1)
-                        .map(|h| h.value.clone());
-                    let url = env.data.download_url.unwrap_or_else(|| {
-                        build_curseforge_cdn_fallback_url(env.data.id, &env.data.file_name)
-                    });
-                    (url, entry.sha1.or(sha1))
+                    return Err(ThkError::Provider(format!(
+                        "Failed resolving required FTB CurseForge file '{clean_fname}' (project {}, file {}): {err}",
+                        cf.project, cf.file
+                    )));
                 }
-                Err(_) => {
-                    let dl_res = tokio::select! {
-                        biased;
-                        _ = async {
-                            match cancel.as_ref() {
-                                Some(token) => token.cancelled().await,
-                                None => std::future::pending::<()>().await,
-                            }
-                        } => return Err(ThkError::Cancelled),
-                        res = resolve_curseforge_file_download(downloader, cf.project, cf.file, cf_api_key) => res,
-                    };
-                    match dl_res {
-                        Ok((u, _, s)) => (u, entry.sha1.or(s)),
-                        Err(ThkError::Cancelled) => return Err(ThkError::Cancelled),
-                        Err(err) => {
-                            if entry.optional {
-                                continue;
-                            }
-                            return Err(ThkError::Provider(format!(
-                                "Failed resolving required FTB CurseForge file '{clean_fname}' (project {}, file {}): {err}",
-                                cf.project, cf.file
-                            )));
-                        }
+                None => {
+                    if entry.optional {
+                        continue;
                     }
+                    return Err(ThkError::Provider(format!(
+                        "Unresolved FTB CurseForge file '{clean_fname}' (project {}, file {})",
+                        cf.project, cf.file
+                    )));
                 }
             }
         } else {

@@ -1010,8 +1010,13 @@ fn arclight_server_creation_chains_optimizations_after_jar_and_skips_on_jar_fail
         )],
     );
     rt.block_on(async {
-        for _ in 0..4 {
-            tokio::task::yield_now().await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            app.drain_async_events();
+            if app.busy_message.is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     });
     app.drain_async_events();
@@ -2020,5 +2025,95 @@ fn low_ram_host_defaults_and_game_launch_always_trim_launcher_memory() {
             app.pending_memory_trim,
             "launching Minecraft must trim launcher memory even when hide_launcher_on_launch is false"
         );
+    });
+}
+
+#[test]
+fn elevated_windows_update_command_quotes_paths_with_spaces_and_apostrophes() {
+    let ps = std::path::Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+    let script =
+        std::path::Path::new(r"C:\Users\Tri Hien's PC\AppData\Local\Temp\job 1\apply_update.ps1");
+    let cfg =
+        std::path::Path::new(r"C:\Users\Tri Hien's PC\AppData\Local\Temp\job 1\update_job.json");
+
+    let cmd = crate::updater::format_windows_elevated_update_command(ps, script, cfg);
+    assert!(
+        cmd.contains(
+            r#"'-File','"C:\Users\Tri Hien''s PC\AppData\Local\Temp\job 1\apply_update.ps1"'"#
+        ),
+        "elevated -File argument must wrap spaced path in double quotes: {cmd}"
+    );
+    assert!(
+        cmd.contains(
+            r#"'-ConfigPath','"C:\Users\Tri Hien''s PC\AppData\Local\Temp\job 1\update_job.json"'"#
+        ),
+        "elevated -ConfigPath argument must wrap spaced path in double quotes: {cmd}"
+    );
+}
+
+#[test]
+fn stale_update_download_is_discarded_when_available_release_is_cleared_and_close_modal_wins() {
+    use crate::state::ActiveSection;
+    use crate::views::should_render_3d_viewport;
+
+    with_test_state(|app, root| {
+        let ctx = egui::Context::default();
+        app.settings.low_ram_mode = false;
+        assert!(should_render_3d_viewport(app, &ctx, ActiveSection::Home));
+        assert!(should_render_3d_viewport(
+            app,
+            &ctx,
+            ActiveSection::Accounts
+        ));
+        assert!(!should_render_3d_viewport(
+            app,
+            &ctx,
+            ActiveSection::Modpacks
+        ));
+        assert!(!should_render_3d_viewport(
+            app,
+            &ctx,
+            ActiveSection::Servers
+        ));
+
+        app.settings.low_ram_mode = true;
+        assert!(!should_render_3d_viewport(app, &ctx, ActiveSection::Home));
+        assert!(should_render_3d_viewport(
+            app,
+            &ctx,
+            ActiveSection::Accounts
+        ));
+
+        let stale_bin = root.join("stale-update.exe");
+        std::fs::write(&stale_bin, b"stale-binary").unwrap();
+        let mut stale_verified = VerifiedUpdate::for_test(stale_bin.clone(), "00".repeat(32));
+        stale_verified.version = "1.0.99".into();
+        app.updater.available = None;
+        app.updater.downloading = true;
+        app.ui_tx
+            .send(AppAsyncEvent::UpdateDownloaded {
+                version: "1.0.99".into(),
+                result: Ok(stale_verified),
+                cancelled: false,
+            })
+            .unwrap();
+        app.drain_async_events();
+        assert!(
+            app.updater.downloaded_file.is_none(),
+            "stale download must not attach when updater.available is None"
+        );
+        assert!(
+            !stale_bin.exists(),
+            "stale downloaded file must be cleaned up"
+        );
+
+        app.settings.setup_completed = false;
+        app.show_close_confirm_modal = true;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::views::modals::render_all_modals(app, ui.ctx());
+        })
+        .textures_delta
+        .clear();
+        assert!(app.show_close_confirm_modal);
     });
 }

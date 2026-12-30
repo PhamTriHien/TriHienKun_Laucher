@@ -331,36 +331,41 @@ fn mod_sync_keyring_entry(secret_id: &str) -> ThkResult<Entry> {
 
 #[cfg(not(target_os = "android"))]
 pub fn save_mod_sync_secret(secret_id: &str, value: &str) -> ThkResult<()> {
-    let entry = mod_sync_keyring_entry(secret_id)?;
     if value.is_empty() {
         return delete_mod_sync_secret(secret_id);
     }
-    entry
-        .set_password(value)
-        .map_err(|e| ThkError::Server(format!("Failed saving sync key secret: {e}")))
+    if let Ok(entry) = mod_sync_keyring_entry(secret_id) {
+        if entry.set_password(value).is_ok() {
+            let _ = thk_core::delete_sandboxed_secret(secret_id);
+            return Ok(());
+        }
+        let _ = entry.delete_credential();
+    }
+    thk_core::store_sandboxed_secret(secret_id, value)
 }
 
 #[cfg(not(target_os = "android"))]
 pub fn load_mod_sync_secret(secret_id: &str) -> ThkResult<Option<String>> {
-    let entry = mod_sync_keyring_entry(secret_id)?;
-    match entry.get_password() {
-        Ok(val) => Ok(Some(val)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(ThkError::Server(format!(
-            "Failed reading sync key secret: {e}"
-        ))),
+    if let Ok(entry) = mod_sync_keyring_entry(secret_id) {
+        match entry.get_password() {
+            Ok(val) if !val.is_empty() => return Ok(Some(val)),
+            Ok(_) | Err(keyring::Error::NoEntry) => {}
+            Err(_) => {}
+        }
     }
+    thk_core::load_sandboxed_secret(secret_id)
 }
 
 #[cfg(not(target_os = "android"))]
 pub fn delete_mod_sync_secret(secret_id: &str) -> ThkResult<()> {
-    let entry = mod_sync_keyring_entry(secret_id)?;
-    match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(ThkError::Server(format!(
-            "Failed deleting sync key secret: {e}"
-        ))),
+    let _ = thk_core::delete_sandboxed_secret(secret_id);
+    if let Ok(entry) = mod_sync_keyring_entry(secret_id) {
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => {}
+            Err(_) => {}
+        }
     }
+    Ok(())
 }
 
 #[cfg(target_os = "android")]

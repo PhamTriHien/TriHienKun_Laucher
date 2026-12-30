@@ -163,7 +163,24 @@ pub fn is_cf_file_client_only(game_versions: &[String]) -> bool {
 }
 
 pub fn is_client_only_mod_jar(jar_path: &Path) -> bool {
-    if let Ok(Some(fabric_raw)) = read_zip_entry_string(jar_path, "fabric.mod.json") {
+    use std::io::Read;
+    let Ok(file) = fs::File::open(jar_path) else {
+        return false;
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return false;
+    };
+    let read_entry = |arch: &mut zip::ZipArchive<fs::File>, name: &str| -> Option<String> {
+        let entry = arch.by_name(name).ok()?;
+        if entry.size() > 4 * 1024 * 1024 {
+            return None;
+        }
+        let mut out = String::new();
+        entry.take(4 * 1024 * 1024).read_to_string(&mut out).ok()?;
+        Some(out)
+    };
+
+    if let Some(fabric_raw) = read_entry(&mut archive, "fabric.mod.json") {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&fabric_raw) {
             if val
                 .get("environment")
@@ -175,7 +192,7 @@ pub fn is_client_only_mod_jar(jar_path: &Path) -> bool {
         }
     }
 
-    if let Ok(Some(quilt_raw)) = read_zip_entry_string(jar_path, "quilt.mod.json") {
+    if let Some(quilt_raw) = read_entry(&mut archive, "quilt.mod.json") {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&quilt_raw) {
             let env = val
                 .pointer("/minecraft/environment")
@@ -191,7 +208,7 @@ pub fn is_client_only_mod_jar(jar_path: &Path) -> bool {
     }
 
     for toml_entry in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] {
-        if let Ok(Some(toml_raw)) = read_zip_entry_string(jar_path, toml_entry) {
+        if let Some(toml_raw) = read_entry(&mut archive, toml_entry) {
             if toml_root_declares_client_side_only(&toml_raw) {
                 return true;
             }
@@ -535,21 +552,33 @@ where
     if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
         return Err(ThkError::Cancelled);
     }
-    let inspection = inspect_modpack_for_server_with_hints(
-        archive_path,
-        fallback_title,
-        fallback_mc,
-        fallback_engine,
-    )?;
+    let arch_for_inspect = archive_path.to_path_buf();
+    let fb_title_owned = fallback_title.map(ToString::to_string);
+    let fb_mc_owned = fallback_mc.map(ToString::to_string);
+    let inspection = tokio::task::spawn_blocking(move || {
+        inspect_modpack_for_server_with_hints(
+            &arch_for_inspect,
+            fb_title_owned.as_deref(),
+            fb_mc_owned.as_deref(),
+            fallback_engine,
+        )
+    })
+    .await
+    .map_err(|e| ThkError::Process(format!("Server modpack inspect worker failed: {e}")))??;
     tokio::fs::create_dir_all(server_dir).await?;
     let concurrency = max_concurrent.clamp(1, 24);
 
     match inspection.format {
         ServerModpackFormat::ModrinthMrpack => {
-            let index_raw = read_zip_entry_string(archive_path, "modrinth.index.json")?
-                .ok_or_else(|| {
-                    ThkError::InvalidInput("Missing modrinth.index.json inside .mrpack".into())
-                })?;
+            let arch_for_idx = archive_path.to_path_buf();
+            let index_raw = tokio::task::spawn_blocking(move || {
+                read_zip_entry_string(&arch_for_idx, "modrinth.index.json")
+            })
+            .await
+            .map_err(|e| ThkError::Process(format!("Mrpack index read worker failed: {e}")))??
+            .ok_or_else(|| {
+                ThkError::InvalidInput("Missing modrinth.index.json inside .mrpack".into())
+            })?;
             let index: MrpackServerIndex = serde_json::from_str(&index_raw)?;
             let mut tasks = Vec::new();
             let mut skipped_client = 0usize;
@@ -1043,17 +1072,28 @@ where
                                 )
                                 .await;
 
-                            match dl_ok {
-                                Err(ThkError::Cancelled) => return Err(ThkError::Cancelled),
-                                Ok(())
-                                    if inspect_modpack_for_server_with_hints(
-                                        &tmp_srv,
-                                        Some(&summary.title),
-                                        hint_mc,
+                            let srv_inspected_ok = if dl_ok.is_ok() {
+                                let probe_srv = tmp_srv.clone();
+                                let probe_title = summary.title.clone();
+                                let probe_mc = hint_mc.map(ToString::to_string);
+                                tokio::task::spawn_blocking(move || {
+                                    inspect_modpack_for_server_with_hints(
+                                        &probe_srv,
+                                        Some(&probe_title),
+                                        probe_mc.as_deref(),
                                         hint_engine,
                                     )
-                                    .is_ok() =>
-                                {
+                                    .is_ok()
+                                })
+                                .await
+                                .unwrap_or(false)
+                            } else {
+                                false
+                            };
+
+                            match dl_ok {
+                                Err(ThkError::Cancelled) => return Err(ThkError::Cancelled),
+                                Ok(()) if srv_inspected_ok => {
                                     return populate_server_from_modpack_archive_with_hints(
                                         downloader,
                                         &tmp_srv,

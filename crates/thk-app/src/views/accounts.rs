@@ -16,7 +16,9 @@ pub fn render_accounts_view(
     ui: &mut egui::Ui,
     render_state: Option<&egui_wgpu::RenderState>,
 ) {
-    app.sync_3d_viewport_textures(render_state);
+    if render_state.is_some() {
+        app.sync_3d_viewport_textures(render_state);
+    }
 
     let canvas_height = (ui.available_height() * 0.45).clamp(220.0, 425.0);
     if ui.available_width() < 860.0 {

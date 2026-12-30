@@ -1,7 +1,7 @@
 use crate::config_files::{is_eula_accepted, read_server_properties, write_eula_accepted};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -20,7 +20,7 @@ use thk_network::{
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::Command;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
@@ -107,7 +107,7 @@ struct RunningServerHandle {
     stdin_tx: mpsc::UnboundedSender<String>,
     silent_probe_until_ms: Arc<AtomicU64>,
     force_kill: CancellationToken,
-    exited_notify: Arc<Notify>,
+    exited_rx: watch::Receiver<bool>,
     bound_port: u16,
     bound_ip: Option<IpAddr>,
 }
@@ -229,7 +229,7 @@ pub struct LocalServerSupervisor {
     paths: AppPaths,
     downloader: DownloadManager,
     running: Arc<RwLock<HashMap<String, RunningServerHandle>>>,
-    starting_ids: Arc<Mutex<HashSet<String>>>,
+    starting_cancels: Arc<Mutex<HashMap<String, CancellationToken>>>,
     tunnels: Arc<RwLock<HashMap<String, BoreTunnelHandle>>>,
     tunnel_generations: Arc<RwLock<HashMap<String, u64>>>,
     direct_hosts: Arc<RwLock<HashMap<String, DirectPortHostHandle>>>,
@@ -251,7 +251,7 @@ impl LocalServerSupervisor {
             paths,
             downloader,
             running: Arc::new(RwLock::new(HashMap::new())),
-            starting_ids: Arc::new(Mutex::new(HashSet::new())),
+            starting_cancels: Arc::new(Mutex::new(HashMap::new())),
             tunnels: Arc::new(RwLock::new(HashMap::new())),
             tunnel_generations: Arc::new(RwLock::new(HashMap::new())),
             direct_hosts: Arc::new(RwLock::new(HashMap::new())),
@@ -308,9 +308,24 @@ impl LocalServerSupervisor {
     }
 
     pub async fn resolve_java_for_server(&self, server: &ManagedServer) -> ThkResult<PathBuf> {
+        self.resolve_java_for_server_with_cancel(server, None).await
+    }
+
+    async fn resolve_java_for_server_with_cancel(
+        &self,
+        server: &ManagedServer,
+        cancel: Option<CancellationToken>,
+    ) -> ThkResult<PathBuf> {
+        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err(ThkError::Cancelled);
+        }
         let spec = RequiredJavaSpec::for_minecraft_version(&server.game_version, None, None);
         if let Some(ref custom) = server.java_path {
-            let installation = probe_java_binary(custom, false)?;
+            let custom_owned = custom.clone();
+            let installation =
+                tokio::task::spawn_blocking(move || probe_java_binary(&custom_owned, false))
+                    .await
+                    .map_err(|e| ThkError::Java(format!("Java probe worker failed: {e}")))??;
             if installation.major_version < spec.major_version {
                 return Err(ThkError::Java(format!(
                     "Server '{}' requires Java {} or newer; selected Java is {}",
@@ -334,7 +349,7 @@ impl LocalServerSupervisor {
                 &self.downloader,
                 &self.paths.runtimes_dir,
                 &spec,
-                None,
+                cancel,
                 emit_progress,
             )
             .await?
@@ -343,7 +358,7 @@ impl LocalServerSupervisor {
                 &self.downloader,
                 &self.paths.runtimes_dir,
                 &spec,
-                None,
+                cancel,
                 emit_progress,
             )
             .await?
@@ -362,8 +377,9 @@ impl LocalServerSupervisor {
                 server.name
             )));
         }
-        let _start_reservation =
-            ServerStartReservation::try_acquire(&self.starting_ids, &server.id, &server.name)?;
+        let start_reservation =
+            ServerStartReservation::try_acquire(&self.starting_cancels, &server.id, &server.name)?;
+        let start_cancel = start_reservation.cancel.clone();
         if self.runtime_state(&server.id) != ServerRuntimeState::Offline {
             return Err(ThkError::Process(format!(
                 "Server '{}' is already running.",
@@ -394,8 +410,16 @@ impl LocalServerSupervisor {
             )));
         }
 
-        let java_bin = self.resolve_java_for_server(server).await?;
+        let java_bin = self
+            .resolve_java_for_server_with_cancel(server, Some(start_cancel.clone()))
+            .await?;
+        if start_cancel.is_cancelled() {
+            return Err(ThkError::Cancelled);
+        }
         let launch_args = build_server_jvm_and_target_args(server)?;
+        if start_cancel.is_cancelled() {
+            return Err(ThkError::Cancelled);
+        }
 
         let mut cmd = Command::new(&java_bin);
         thk_java::configure_tokio_java_command_env(&mut cmd, &java_bin, Some(&server.server_dir));
@@ -459,7 +483,7 @@ impl LocalServerSupervisor {
         )));
         let probe_stdin_tx = stdin_tx.clone();
         let force_kill = CancellationToken::new();
-        let exited_notify = Arc::new(Notify::new());
+        let (exited_tx, exited_rx) = watch::channel(false);
 
         {
             let mut guard = self.running.write().unwrap_or_else(|e| e.into_inner());
@@ -472,7 +496,7 @@ impl LocalServerSupervisor {
                     stdin_tx,
                     silent_probe_until_ms: Arc::clone(&silent_probe_until_ms),
                     force_kill: force_kill.clone(),
-                    exited_notify: Arc::clone(&exited_notify),
+                    exited_rx,
                     bound_port: effective_port,
                     bound_ip: bind_ip,
                 },
@@ -509,21 +533,26 @@ impl LocalServerSupervisor {
             let srv_id = server.id.clone();
 
             tokio::spawn(async move {
-                let Ok(mut sys) = System::new() else {
-                    return;
-                };
                 let pid = Pid::from_u32(pid_u32);
                 let refresh_kind = ProcessRefreshKind::nothing().with_cpu().with_memory();
-                sys.refresh_processes_specifics(
-                    ProcessesToUpdate::Some(&[pid]),
-                    true,
-                    refresh_kind,
-                );
+                let Ok(Some((mut sys, mut prev_cpu_ms))) = tokio::task::spawn_blocking(move || {
+                    let mut sys = System::new().ok()?;
+                    sys.refresh_processes_specifics(
+                        ProcessesToUpdate::Some(&[pid]),
+                        true,
+                        refresh_kind,
+                    );
+                    let cpu_ms = sys
+                        .process(pid)
+                        .map(|p| p.accumulated_cpu_time())
+                        .unwrap_or(0);
+                    Some((sys, cpu_ms))
+                })
+                .await
+                else {
+                    return;
+                };
                 let mut prev_sample_at = Instant::now();
-                let mut prev_cpu_ms = sys
-                    .process(pid)
-                    .map(|p| p.accumulated_cpu_time())
-                    .unwrap_or(0);
                 let mut first_tick = true;
 
                 loop {
@@ -538,16 +567,32 @@ impl LocalServerSupervisor {
                         _ = tokio::time::sleep(delay) => {}
                     }
 
-                    sys.refresh_processes_specifics(
-                        ProcessesToUpdate::Some(&[pid]),
-                        true,
-                        refresh_kind,
-                    );
+                    let logical_cores = host_cpu.logical_cores;
+                    let Ok((next_sys, sample_opt)) = tokio::task::spawn_blocking(move || {
+                        sys.refresh_processes_specifics(
+                            ProcessesToUpdate::Some(&[pid]),
+                            true,
+                            refresh_kind,
+                        );
+                        let sample = sys.process(pid).map(|proc_info| {
+                            let current_cpu_ms = proc_info.accumulated_cpu_time();
+                            let rss_mb = proc_info.memory() / (1024 * 1024);
+                            let allowed_cores =
+                                crate::cpu::read_process_allowed_cores(pid_u32, logical_cores);
+                            (current_cpu_ms, rss_mb, allowed_cores)
+                        });
+                        (sys, sample)
+                    })
+                    .await
+                    else {
+                        break;
+                    };
+                    sys = next_sys;
+
                     let now = Instant::now();
                     let elapsed_ms = now.duration_since(prev_sample_at).as_secs_f64() * 1000.0;
 
-                    if let Some(proc_info) = sys.process(pid) {
-                        let current_cpu_ms = proc_info.accumulated_cpu_time();
+                    if let Some((current_cpu_ms, rss_mb, allowed_cores)) = sample_opt {
                         let delta_cpu_ms = current_cpu_ms.saturating_sub(prev_cpu_ms);
                         prev_sample_at = now;
                         prev_cpu_ms = current_cpu_ms;
@@ -557,9 +602,6 @@ impl LocalServerSupervisor {
                             elapsed_ms,
                             host_cpu.logical_cores,
                         );
-                        let allowed_cores =
-                            crate::cpu::read_process_allowed_cores(pid_u32, host_cpu.logical_cores);
-                        let rss_mb = proc_info.memory() / (1024 * 1024);
                         let snapshot = {
                             let mut guard = stats_ref.write().unwrap_or_else(|e| e.into_inner());
                             guard.cpu_percent = cpu_percent;
@@ -709,6 +751,9 @@ impl LocalServerSupervisor {
                                             guard.online_player_names.push(sample);
                                         }
                                     }
+                                    guard
+                                        .online_player_names
+                                        .truncate(ping.online_players as usize);
                                 }
                             }
                         }
@@ -783,7 +828,7 @@ impl LocalServerSupervisor {
                 server_id: srv_id_wait,
                 state: ServerRuntimeState::Offline,
             });
-            exited_notify.notify_waiters();
+            let _ = exited_tx.send(true);
         });
 
         Ok(())
@@ -806,7 +851,16 @@ impl LocalServerSupervisor {
     }
 
     pub async fn stop_server(&self, server_id: &str) -> ThkResult<()> {
-        let (prev_state, stdin_tx, force_kill, exited_notify) = {
+        if let Some(tok) = self
+            .starting_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(server_id)
+            .cloned()
+        {
+            tok.cancel();
+        }
+        let (prev_state, stdin_tx, force_kill, mut exited_rx) = {
             let guard = self.running.read().unwrap_or_else(|e| e.into_inner());
             let Some(handle) = guard.get(server_id) else {
                 return Ok(());
@@ -821,7 +875,7 @@ impl LocalServerSupervisor {
                 prev,
                 handle.stdin_tx.clone(),
                 handle.force_kill.clone(),
-                Arc::clone(&handle.exited_notify),
+                handle.exited_rx.clone(),
             )
         };
 
@@ -830,7 +884,6 @@ impl LocalServerSupervisor {
             state: ServerRuntimeState::Stopping,
         });
 
-        let notified = exited_notify.notified();
         let _ = stdin_tx.send("stop".to_string());
 
         let grace = match prev_state {
@@ -838,9 +891,12 @@ impl LocalServerSupervisor {
             ServerRuntimeState::Starting => Duration::from_secs(5),
             _ => Duration::from_secs(45),
         };
-        if timeout(grace, notified).await.is_err() {
+        if timeout(grace, exited_rx.wait_for(|&done| done))
+            .await
+            .is_err()
+        {
             force_kill.cancel();
-            let _ = timeout(Duration::from_secs(3), exited_notify.notified()).await;
+            let _ = timeout(Duration::from_secs(3), exited_rx.wait_for(|&done| done)).await;
         }
         Ok(())
     }
@@ -933,10 +989,11 @@ impl LocalServerSupervisor {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(server_id.to_string(), handle.clone());
+            Ok(handle)
         } else {
             handle.stop();
+            Err(ThkError::Cancelled)
         }
-        Ok(handle)
     }
 
     pub fn stop_server_tunnel(&self, server_id: &str) {
@@ -1276,10 +1333,11 @@ impl LocalServerSupervisor {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(server_id.to_string(), handle.clone());
+            Ok(handle)
         } else {
             handle.stop();
+            Err(ThkError::Cancelled)
         }
-        Ok(handle)
     }
 
     pub fn stop_server_direct_host(&self, server_id: &str) {
@@ -1339,6 +1397,34 @@ impl LocalServerSupervisor {
     }
 
     pub async fn shutdown_all(&self) {
+        {
+            let guard = self
+                .starting_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for tok in guard.values() {
+                tok.cancel();
+            }
+        }
+        {
+            let mut gens = self
+                .tunnel_generations
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            for g in gens.values_mut() {
+                *g = g.saturating_add(1);
+            }
+        }
+        {
+            let mut gens = self
+                .direct_host_generations
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            for g in gens.values_mut() {
+                *g = g.saturating_add(1);
+            }
+        }
+
         let active_ids: Vec<String> = self
             .running
             .read()
@@ -1390,33 +1476,40 @@ impl LocalServerSupervisor {
 }
 
 struct ServerStartReservation {
-    starting_ids: Arc<Mutex<HashSet<String>>>,
+    starting_cancels: Arc<Mutex<HashMap<String, CancellationToken>>>,
     server_id: String,
+    cancel: CancellationToken,
 }
 
 impl ServerStartReservation {
     fn try_acquire(
-        starting_ids: &Arc<Mutex<HashSet<String>>>,
+        starting_cancels: &Arc<Mutex<HashMap<String, CancellationToken>>>,
         server_id: &str,
         server_name: &str,
     ) -> ThkResult<Self> {
-        let mut guard = starting_ids.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.insert(server_id.to_string()) {
+        let mut guard = starting_cancels.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.contains_key(server_id) {
             return Err(ThkError::Process(format!(
                 "Server '{}' is already starting.",
                 server_name
             )));
         }
+        let cancel = CancellationToken::new();
+        guard.insert(server_id.to_string(), cancel.clone());
         Ok(Self {
-            starting_ids: Arc::clone(starting_ids),
+            starting_cancels: Arc::clone(starting_cancels),
             server_id: server_id.to_string(),
+            cancel,
         })
     }
 }
 
 impl Drop for ServerStartReservation {
     fn drop(&mut self) {
-        let mut guard = self.starting_ids.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .starting_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         guard.remove(&self.server_id);
     }
 }

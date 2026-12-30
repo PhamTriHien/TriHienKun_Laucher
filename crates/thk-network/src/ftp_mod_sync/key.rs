@@ -12,6 +12,7 @@ use thk_core::{ThkError, ThkResult};
 
 pub const MOD_SYNC_KEY_PREFIX: &str = "thkftp1_";
 pub const MOD_SYNC_KEY_VERSION: u8 = 1;
+const MAX_ENCODED_SYNC_KEY_BYTES: usize = 32 * 1024;
 const MAX_DECOMPRESSED_SYNC_KEY_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +114,11 @@ pub fn decode_mod_sync_key(raw: &str) -> ThkResult<ModSyncKeyPayload> {
     let encoded = trimmed.strip_prefix(MOD_SYNC_KEY_PREFIX).ok_or_else(|| {
         ThkError::InvalidInput("Invalid mod sync key format (expected thkftp1_...).".into())
     })?;
+    if encoded.len() > MAX_ENCODED_SYNC_KEY_BYTES {
+        return Err(ThkError::InvalidInput(
+            "Mod sync key exceeds maximum allowed encoded length.".into(),
+        ));
+    }
     let compressed = URL_SAFE_NO_PAD
         .decode(encoded)
         .or_else(|_| URL_SAFE.decode(encoded))

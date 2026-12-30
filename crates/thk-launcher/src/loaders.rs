@@ -613,21 +613,26 @@ where
     F: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
 {
     let (installer_rel, primary_url, fallback_urls, installed_version_id) = if is_neoforge {
-        let is_legacy_neo = raw_loader_ver.starts_with("1.20.1-");
+        let is_legacy_neo = mc_version == "1.20.1" || raw_loader_ver.starts_with("1.20.1-");
+        let effective_neo_ver = if is_legacy_neo && !raw_loader_ver.starts_with("1.20.1-") {
+            format!("1.20.1-{raw_loader_ver}")
+        } else {
+            raw_loader_ver.to_string()
+        };
         let (group, file_name, ver_id) = if is_legacy_neo {
             (
                 "net/neoforged/forge",
-                format!("forge-{raw_loader_ver}-installer.jar"),
-                format!("neoforge-{raw_loader_ver}"),
+                format!("forge-{effective_neo_ver}-installer.jar"),
+                format!("neoforge-{effective_neo_ver}"),
             )
         } else {
             (
                 "net/neoforged/neoforge",
-                format!("neoforge-{raw_loader_ver}-installer.jar"),
-                format!("neoforge-{raw_loader_ver}"),
+                format!("neoforge-{effective_neo_ver}-installer.jar"),
+                format!("neoforge-{effective_neo_ver}"),
             )
         };
-        let rel = format!("{group}/{raw_loader_ver}/{file_name}");
+        let rel = format!("{group}/{effective_neo_ver}/{file_name}");
         let url = format!("{NEOFORGE_MAVEN_BASE}/{rel}");
         (rel, url, Vec::new(), ver_id)
     } else {
@@ -670,9 +675,14 @@ where
             .await?;
     }
 
-    // Check if legacy Forge (<= 1.12.2) embeds a standalone version.json or install_profile.json versionInfo
-    let embedded_ver_raw = read_zip_entry_string(&installer_path, "version.json")?;
-    let embedded_install_raw = read_zip_entry_string(&installer_path, "install_profile.json")?;
+    let installer_for_probe = installer_path.clone();
+    let (embedded_ver_raw, embedded_install_raw) = tokio::task::spawn_blocking(move || {
+        let ver_raw = read_zip_entry_string(&installer_for_probe, "version.json")?;
+        let install_raw = read_zip_entry_string(&installer_for_probe, "install_profile.json")?;
+        Ok::<_, ThkError>((ver_raw, install_raw))
+    })
+    .await
+    .map_err(|e| ThkError::Loader(format!("Installer inspection worker failed: {e}")))??;
 
     if embedded_ver_raw.is_none() {
         if let Some(ref ip_str) = embedded_install_raw {
@@ -691,10 +701,18 @@ where
                         if let Some(rel) = maven_coord_to_rel_path(install_coord) {
                             let dest = SafePath::resolve_child(&paths.libraries_dir, &rel)?;
                             if !dest.is_file() {
-                                let clean_entry = embedded_file.trim_start_matches('/');
-                                if let Some(bytes) =
-                                    read_zip_entry_bytes(&installer_path, clean_entry)?
-                                {
+                                let clean_entry = embedded_file.trim_start_matches('/').to_string();
+                                let installer_for_bytes = installer_path.clone();
+                                let bytes_opt = tokio::task::spawn_blocking(move || {
+                                    read_zip_entry_bytes(&installer_for_bytes, &clean_entry)
+                                })
+                                .await
+                                .map_err(|e| {
+                                    ThkError::Loader(format!(
+                                        "Embedded Forge artifact read worker failed: {e}"
+                                    ))
+                                })??;
+                                if let Some(bytes) = bytes_opt {
                                     if let Some(parent) = dest.parent() {
                                         tokio::fs::create_dir_all(parent).await?;
                                     }
@@ -829,6 +847,42 @@ where
     })
 }
 
+pub(crate) fn contains_exact_version_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let h_bytes = haystack.as_bytes();
+    let n_bytes = needle.as_bytes();
+    for (idx, _) in haystack.match_indices(needle) {
+        let before_ok = idx == 0 || matches!(h_bytes[idx - 1], b'-' | b'_');
+        let end = idx + n_bytes.len();
+        let after_ok = end == h_bytes.len() || matches!(h_bytes[end], b'-' | b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn loader_dir_matches_version(
+    dir_name: &str,
+    mc_version: &str,
+    is_neoforge: bool,
+    build_only: &str,
+) -> bool {
+    if is_neoforge {
+        let legacy_full = format!("1.20.1-{build_only}");
+        dir_name.contains("neoforge")
+            && (contains_exact_version_token(dir_name, build_only)
+                || (mc_version == "1.20.1" && contains_exact_version_token(dir_name, &legacy_full)))
+    } else {
+        dir_name.contains("forge")
+            && !dir_name.contains("neoforge")
+            && contains_exact_version_token(dir_name, mc_version)
+            && contains_exact_version_token(dir_name, build_only)
+    }
+}
+
 fn find_installed_loader_json(
     versions_dir: &Path,
     expected_id: &str,
@@ -850,14 +904,7 @@ fn find_installed_loader_json(
     let entries = std::fs::read_dir(versions_dir).ok()?;
     for entry in entries.flatten() {
         let dir_name = entry.file_name().to_string_lossy().into_owned();
-        let matches = if is_neoforge {
-            dir_name.contains("neoforge") && dir_name.contains(build_only)
-        } else {
-            dir_name.contains("forge")
-                && !dir_name.contains("neoforge")
-                && dir_name.contains(build_only)
-        };
-        if matches {
+        if loader_dir_matches_version(&dir_name, mc_version, is_neoforge, build_only) {
             let candidate = entry.path().join(format!("{dir_name}.json"));
             if candidate.is_file() {
                 return Some(candidate);
@@ -1150,13 +1197,38 @@ fn collect_loader_library_tasks(
         let dest = SafePath::resolve_child(libraries_dir, &rel_path)?;
         paths.push(dest.clone());
 
-        if std::fs::metadata(&dest).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        let has_remote_url = art.is_some_and(|a| !a.url.trim().is_empty())
+            || !lib.url.as_deref().unwrap_or("").trim().is_empty();
+
+        let existing_valid = match std::fs::metadata(&dest) {
+            Ok(meta) if meta.is_file() && meta.len() > 0 => {
+                if !has_remote_url {
+                    true
+                } else {
+                    let expected_size = art.and_then(|a| a.size).filter(|&s| s > 0);
+                    let expected_sha1 = art
+                        .and_then(|a| a.sha1.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let size_ok = expected_size.is_none_or(|exp| meta.len() == exp);
+                    let sha_ok = if expected_size.is_some() {
+                        true
+                    } else {
+                        expected_sha1.is_none_or(|exp| {
+                            thk_core::hash::sha1_file(&dest)
+                                .is_ok_and(|act| act.eq_ignore_ascii_case(exp))
+                        })
+                    };
+                    size_ok && sha_ok
+                }
+            }
+            _ => false,
+        };
+        if existing_valid {
             continue;
         }
 
-        if art.is_some_and(|a| a.url.trim().is_empty())
-            && lib.url.as_deref().unwrap_or("").trim().is_empty()
-        {
+        if !has_remote_url {
             return Err(ThkError::Loader(format!(
                 "Local processor artifact '{rel_path}' for '{}' was not generated by the loader installer",
                 lib.name
@@ -1181,6 +1253,7 @@ fn collect_loader_library_tasks(
             .unwrap_or_else(|| format!("{base_default}/{rel_path}"));
 
         let mut task = DownloadTask::new(url, dest);
+        task.force_overwrite = true;
         if default_maven == FORGE_MAVEN_BASE {
             if lib.name.starts_with("net.minecraftforge:forge:") && lib.name.split(':').count() == 3
             {

@@ -101,6 +101,15 @@ mod tests {
         assert_eq!(leg_img.dimensions(), (64, 64));
         assert_eq!(leg_img.get_pixel(40, 4)[3], 0);
         assert_eq!(*leg_img.get_pixel(23, 52), Rgba([50, 120, 210, 255]));
+
+        let huge_cape = RgbaImage::from_pixel(2048, 1024, Rgba([220, 60, 80, 255]));
+        let cape_bytes =
+            normalize_cape_png_bytes_for_minecraft(&encode_test_png(&huge_cape)).unwrap();
+        let cape_img = image::load_from_memory(&cape_bytes).unwrap().to_rgba8();
+        assert_eq!(cape_img.dimensions(), (1024, 512));
+
+        let over_limit = RgbaImage::from_pixel(4097, 64, Rgba([255, 255, 255, 255]));
+        assert!(normalize_cape_png_bytes_for_minecraft(&encode_test_png(&over_limit)).is_err());
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use thk_core::archive::extract_zip_cancellable_filtered;
 use thk_core::hash::sha256_file;
@@ -174,14 +174,6 @@ pub struct GitModpackSyncSummary {
 #[derive(Deserialize)]
 struct GithubRepoMeta {
     default_branch: Option<String>,
-}
-
-struct TempZipGuard(PathBuf);
-
-impl Drop for TempZipGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
 }
 
 fn validate_http_url(url: &str) -> ThkResult<()> {
@@ -563,10 +555,19 @@ pub fn compare_manifest_against_binding(
         remote_managed_files.insert(rel, entry.sha256.trim().to_ascii_lowercase());
     }
 
+    let binding_managed_lower: HashMap<String, &str> = binding
+        .managed_files
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.as_str()))
+        .collect();
+    let mut remote_managed_lower = HashSet::with_capacity(remote_managed_files.len());
+
     let mut added_files = 0usize;
     let mut updated_files = 0usize;
     for (rel, sha) in &remote_managed_files {
-        match binding.managed_files.get(rel) {
+        let key_lower = rel.to_ascii_lowercase();
+        remote_managed_lower.insert(key_lower.clone());
+        match binding_managed_lower.get(&key_lower) {
             None => added_files += 1,
             Some(prev_sha) if !prev_sha.eq_ignore_ascii_case(sha) => updated_files += 1,
             Some(_) => {}
@@ -576,20 +577,28 @@ pub fn compare_manifest_against_binding(
     let removed_files = binding
         .managed_files
         .keys()
-        .filter(|rel| !remote_managed_files.contains_key(*rel))
+        .filter(|rel| !remote_managed_lower.contains(&rel.to_ascii_lowercase()))
         .count();
 
     let mut updated_archives = 0usize;
+    let mut remote_archive_ids = HashSet::new();
     for arch in &manifest.archives {
         if !arch.side.matches_target(binding.side) {
             continue;
         }
+        remote_archive_ids.insert(arch.id.as_str());
         let expected_sha = arch.sha256.trim().to_ascii_lowercase();
         match binding.installed_archives.get(&arch.id) {
             Some(prev) if prev.eq_ignore_ascii_case(&expected_sha) => {}
             _ => updated_archives += 1,
         }
     }
+    let removed_archives = binding
+        .installed_archives
+        .keys()
+        .filter(|id| !remote_archive_ids.contains(id.as_str()))
+        .count();
+    updated_archives += removed_archives;
 
     let mc_changed = binding
         .installed_mc_version
@@ -738,97 +747,135 @@ fn archive_prefixes_overlap(a: &str, b: &str) -> bool {
         || b.starts_with(&format!("{a}/"))
 }
 
+struct TempZipBatchGuard(Vec<PathBuf>);
+
+impl Drop for TempZipBatchGuard {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn download_and_extract_archive<F>(
+async fn download_and_extract_archives_ordered<F>(
     downloader: &DownloadManager,
-    arch: &GitModpackArchiveEntry,
+    archives: &[&GitModpackArchiveEntry],
     target_dir: &Path,
     cache_dir: &Path,
-    existing_preserved_rels: &HashSet<String>,
+    existing_preserved_lower: &HashSet<String>,
     cancel: Option<CancellationToken>,
     on_progress: &F,
-    phase: &str,
-) -> ThkResult<Vec<String>>
+    download_phase: &str,
+    extract_phase: &str,
+) -> ThkResult<Vec<(String, String, Vec<String>)>>
 where
     F: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
 {
+    if archives.is_empty() {
+        return Ok(Vec::new());
+    }
     check_cancel(cancel.as_ref())?;
     tokio::fs::create_dir_all(cache_dir).await?;
-    let extract_rel = normalize_manifest_rel_path(&arch.extract_to, true)?;
-    let extract_dest = if extract_rel.is_empty() {
-        target_dir.to_path_buf()
-    } else {
-        SafePath::resolve_child(target_dir, &extract_rel)?
-    };
 
-    let tmp_name = format!("git-pack-{}-{}.zip", Uuid::new_v4(), arch.id);
-    let tmp_zip = SafePath::resolve_child(cache_dir, &tmp_name)?;
-    let _guard = TempZipGuard(tmp_zip.clone());
+    let mut staged = Vec::with_capacity(archives.len());
+    let mut temp_paths = Vec::with_capacity(archives.len());
+    let mut tasks = Vec::with_capacity(archives.len());
 
-    let mut task = DownloadTask::new(arch.urls[0].clone(), tmp_zip.clone());
-    if arch.urls.len() > 1 {
-        task.fallback_urls = arch.urls[1..].to_vec();
+    for arch in archives {
+        let extract_rel = normalize_manifest_rel_path(&arch.extract_to, true)?;
+        let extract_dest = if extract_rel.is_empty() {
+            target_dir.to_path_buf()
+        } else {
+            SafePath::resolve_child(target_dir, &extract_rel)?
+        };
+        let tmp_name = format!("git-pack-{}-{}.zip", Uuid::new_v4(), arch.id);
+        let tmp_zip = SafePath::resolve_child(cache_dir, &tmp_name)?;
+        temp_paths.push(tmp_zip.clone());
+
+        let mut task = DownloadTask::new(arch.urls[0].clone(), tmp_zip.clone());
+        if arch.urls.len() > 1 {
+            task.fallback_urls = arch.urls[1..].to_vec();
+        }
+        let expected_sha = arch.sha256.trim().to_ascii_lowercase();
+        task.expected_sha256 = Some(expected_sha.clone());
+        if arch.size > 0 {
+            task.expected_size = Some(arch.size);
+        }
+        task.force_overwrite = true;
+        task.label = format!("archive:{}", arch.id);
+        tasks.push(task);
+
+        staged.push((*arch, tmp_zip, extract_rel, extract_dest, expected_sha));
     }
-    task.expected_sha256 = Some(arch.sha256.trim().to_ascii_lowercase());
-    if arch.size > 0 {
-        task.expected_size = Some(arch.size);
-    }
-    task.force_overwrite = true;
-    task.label = format!("archive:{}", arch.id);
 
+    let _cleanup_guard = TempZipBatchGuard(temp_paths);
+    let archive_concurrency = downloader.max_concurrency().clamp(1, 6);
     downloader
         .download_batch(
-            &format!("Downloading bundle {}", arch.id),
-            vec![task],
-            1,
+            download_phase,
+            tasks,
+            archive_concurrency,
             cancel.clone(),
             on_progress.clone(),
         )
         .await?;
 
-    check_cancel(cancel.as_ref())?;
-    on_progress(DownloadProgress {
-        phase: phase.to_string(),
-        message: format!("Extracting {}...", arch.id),
-        completed_files: 0,
-        total_files: 1,
-        downloaded_bytes: 0,
-        total_bytes: arch.size,
-        bytes_per_sec: 0,
-        percent: 94.0,
-    });
+    let total_archives = staged.len();
+    let mut results = Vec::with_capacity(total_archives);
+    for (idx, (arch, tmp_zip, extract_rel, extract_dest, expected_sha)) in
+        staged.into_iter().enumerate()
+    {
+        check_cancel(cancel.as_ref())?;
+        on_progress(DownloadProgress {
+            phase: extract_phase.to_string(),
+            message: format!("Extracting {}...", arch.id),
+            completed_files: idx,
+            total_files: total_archives,
+            downloaded_bytes: 0,
+            total_bytes: arch.size,
+            bytes_per_sec: 0,
+            percent: 94.0 + ((idx as f32 / total_archives.max(1) as f32) * 5.0),
+        });
 
-    let zip_owned = tmp_zip.clone();
-    let dest_owned = extract_dest.clone();
-    let rel_prefix = extract_rel.clone();
-    let preserved_owned = existing_preserved_rels.clone();
-    let cancel_owned = cancel.clone();
-    tokio::task::spawn_blocking(move || -> ThkResult<Vec<String>> {
-        let recorded: RefCell<BTreeSet<String>> = RefCell::new(BTreeSet::new());
-        extract_zip_cancellable_filtered(
-            &zip_owned,
-            &dest_owned,
-            cancel_owned.as_ref(),
-            |raw_entry| {
-                if raw_entry.ends_with('/') || raw_entry.ends_with('\\') {
-                    return true;
-                }
-                let Ok(clean_entry) = normalize_manifest_rel_path(raw_entry, false) else {
-                    return true;
-                };
-                let full_rel = if rel_prefix.is_empty() {
-                    clean_entry
-                } else {
-                    format!("{rel_prefix}/{clean_entry}")
-                };
-                recorded.borrow_mut().insert(full_rel.clone());
-                !preserved_owned.contains(&full_rel)
-            },
-        )?;
-        Ok(recorded.into_inner().into_iter().collect())
-    })
-    .await
-    .map_err(|e| ThkError::Process(format!("Archive extraction worker failed: {e}")))?
+        let preserved_owned = existing_preserved_lower.clone();
+        let cancel_owned = cancel.clone();
+        let tmp_zip_for_rm = tmp_zip.clone();
+        let extracted = tokio::task::spawn_blocking(move || -> ThkResult<Vec<String>> {
+            let recorded: RefCell<BTreeSet<String>> = RefCell::new(BTreeSet::new());
+            extract_zip_cancellable_filtered(
+                &tmp_zip,
+                &extract_dest,
+                cancel_owned.as_ref(),
+                |raw_entry| {
+                    if raw_entry.ends_with('/') || raw_entry.ends_with('\\') {
+                        return true;
+                    }
+                    let Ok(clean_entry) = normalize_manifest_rel_path(raw_entry, false) else {
+                        return true;
+                    };
+                    let full_rel = if extract_rel.is_empty() {
+                        clean_entry
+                    } else {
+                        format!("{extract_rel}/{clean_entry}")
+                    };
+                    if preserved_owned.contains(&full_rel.to_ascii_lowercase()) {
+                        return false;
+                    }
+                    recorded.borrow_mut().insert(full_rel);
+                    true
+                },
+            )?;
+            Ok(recorded.into_inner().into_iter().collect())
+        })
+        .await
+        .map_err(|e| ThkError::Process(format!("Archive extraction worker failed: {e}")))??;
+
+        let _ = tokio::fs::remove_file(&tmp_zip_for_rm).await;
+        results.push((arch.id.clone(), expected_sha, extracted));
+    }
+
+    Ok(results)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -862,7 +909,7 @@ where
 
     let mut tasks = Vec::with_capacity(matching_files.len());
     let mut managed_files = BTreeMap::new();
-    let mut existing_preserved_rels = HashSet::new();
+    let mut existing_preserved_lower = HashSet::new();
     let mut installed_content = Vec::new();
     let now = Utc::now().timestamp();
 
@@ -870,11 +917,11 @@ where
         let rel = normalize_manifest_rel_path(&entry.path, false)?;
         let dest = SafePath::resolve_child(dest_dir, &rel)?;
         if entry.preserve_if_exists && dest.is_file() {
-            existing_preserved_rels.insert(rel.clone());
+            existing_preserved_lower.insert(rel.to_ascii_lowercase());
         } else {
             tasks.push(build_download_task_for_file(entry, dest, false));
             if entry.preserve_if_exists {
-                existing_preserved_rels.insert(rel.clone());
+                existing_preserved_lower.insert(rel.to_ascii_lowercase());
             }
         }
         if !entry.preserve_if_exists {
@@ -900,20 +947,21 @@ where
 
     let mut installed_archives = BTreeMap::new();
     let mut installed_archive_files = BTreeMap::new();
-    for arch in &matching_archives {
-        let extracted_files = download_and_extract_archive(
-            downloader,
-            arch,
-            dest_dir,
-            cache_dir,
-            &existing_preserved_rels,
-            cancel.clone(),
-            &on_progress,
-            "Extracting Modpack Bundles",
-        )
-        .await?;
-        installed_archives.insert(arch.id.clone(), arch.sha256.trim().to_ascii_lowercase());
-        installed_archive_files.insert(arch.id.clone(), extracted_files);
+    let archive_outcomes = download_and_extract_archives_ordered(
+        downloader,
+        &matching_archives,
+        dest_dir,
+        cache_dir,
+        &existing_preserved_lower,
+        cancel.clone(),
+        &on_progress,
+        "Downloading Modpack Bundles",
+        "Extracting Modpack Bundles",
+    )
+    .await?;
+    for (arch_id, expected_sha, extracted_files) in archive_outcomes {
+        installed_archives.insert(arch_id.clone(), expected_sha);
+        installed_archive_files.insert(arch_id, extracted_files);
     }
 
     let loader = LoaderType::from_str_lossy(&manifest.loader);
@@ -1013,15 +1061,16 @@ where
     }
     let mut candidates = Vec::with_capacity(matching_files.len());
     let mut new_managed_files = BTreeMap::new();
-    let mut desired_rel_set = HashSet::with_capacity(matching_files.len());
-    let mut existing_preserved_rels = HashSet::new();
+    let mut desired_rel_lower = HashSet::with_capacity(matching_files.len());
+    let mut existing_preserved_lower = HashSet::new();
 
     for entry in matching_files {
         let rel = normalize_manifest_rel_path(&entry.path, false)?;
         let dest = SafePath::resolve_child(target_dir, &rel)?;
-        desired_rel_set.insert(rel.clone());
+        let rel_lower = rel.to_ascii_lowercase();
+        desired_rel_lower.insert(rel_lower.clone());
         if entry.preserve_if_exists {
-            existing_preserved_rels.insert(rel.clone());
+            existing_preserved_lower.insert(rel_lower);
         } else {
             new_managed_files.insert(rel.clone(), entry.sha256.trim().to_ascii_lowercase());
         }
@@ -1048,66 +1097,109 @@ where
 
     let cancel_scan = cancel.clone();
     let scan_outcome = tokio::task::spawn_blocking(move || -> ThkResult<SyncScanOutcome> {
-        let mut tasks = Vec::new();
-        let mut enabled_states = Vec::with_capacity(candidates.len());
-        let mut skipped_files = 0usize;
-        let mut stale_disabled_to_remove = Vec::new();
-
-        for item in candidates {
-            check_cancel(cancel_scan.as_ref())?;
-            if item.entry.preserve_if_exists && item.dest.is_file() {
-                skipped_files += 1;
-                enabled_states.push((item.entry, true));
-                continue;
-            }
-            let expected_sha = item.entry.sha256.trim();
-            let matches_disk = |p: &Path| -> bool {
-                let Ok(meta) = std::fs::metadata(p) else {
-                    return false;
-                };
-                if !meta.is_file() {
-                    return false;
-                }
-                if item.entry.size > 0 && meta.len() != item.entry.size {
-                    return false;
-                }
-                sha256_file(p)
-                    .map(|actual| actual.eq_ignore_ascii_case(expected_sha))
-                    .unwrap_or(false)
-            };
-
-            if matches_disk(&item.dest) {
-                skipped_files += 1;
-                enabled_states.push((item.entry, true));
-                continue;
-            }
-            if let Some(dis) = disabled_variant_path(&item.dest) {
-                if matches_disk(&dis) {
-                    skipped_files += 1;
-                    enabled_states.push((item.entry, false));
-                    continue;
-                }
-                if dis.is_file() {
-                    stale_disabled_to_remove.push(dis);
-                }
-            }
-            let task = build_download_task_for_file(&item.entry, item.dest.clone(), true);
-            enabled_states.push((item.entry, true));
-            tasks.push(task);
+        check_cancel(cancel_scan.as_ref())?;
+        if candidates.is_empty() {
+            return Ok(SyncScanOutcome {
+                tasks: Vec::new(),
+                enabled_states: Vec::new(),
+                skipped_files: 0,
+                stale_disabled_to_remove: Vec::new(),
+            });
         }
-        Ok(SyncScanOutcome {
-            tasks,
-            enabled_states,
-            skipped_files,
-            stale_disabled_to_remove,
-        })
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 8))
+            .unwrap_or(4)
+            .min(candidates.len());
+        let chunk_len = candidates.len().div_ceil(workers);
+        let chunk_results: Vec<ThkResult<SyncScanOutcome>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for slice in candidates.chunks(chunk_len) {
+                let tok = cancel_scan.as_ref();
+                handles.push(scope.spawn(move || -> ThkResult<SyncScanOutcome> {
+                    let mut tasks = Vec::new();
+                    let mut enabled_states = Vec::with_capacity(slice.len());
+                    let mut skipped_files = 0usize;
+                    let mut stale_disabled_to_remove = Vec::new();
+
+                    for item in slice {
+                        check_cancel(tok)?;
+                        if item.entry.preserve_if_exists && item.dest.is_file() {
+                            skipped_files += 1;
+                            enabled_states.push((item.entry.clone(), true));
+                            continue;
+                        }
+                        let expected_sha = item.entry.sha256.trim();
+                        let matches_disk = |p: &Path| -> bool {
+                            let Ok(meta) = std::fs::metadata(p) else {
+                                return false;
+                            };
+                            if !meta.is_file() {
+                                return false;
+                            }
+                            if item.entry.size > 0 && meta.len() != item.entry.size {
+                                return false;
+                            }
+                            sha256_file(p)
+                                .map(|actual| actual.eq_ignore_ascii_case(expected_sha))
+                                .unwrap_or(false)
+                        };
+
+                        if matches_disk(&item.dest) {
+                            skipped_files += 1;
+                            enabled_states.push((item.entry.clone(), true));
+                            continue;
+                        }
+                        if let Some(dis) = disabled_variant_path(&item.dest) {
+                            if matches_disk(&dis) {
+                                skipped_files += 1;
+                                enabled_states.push((item.entry.clone(), false));
+                                continue;
+                            }
+                            if dis.is_file() {
+                                stale_disabled_to_remove.push(dis);
+                            }
+                        }
+                        let task =
+                            build_download_task_for_file(&item.entry, item.dest.clone(), true);
+                        enabled_states.push((item.entry.clone(), true));
+                        tasks.push(task);
+                    }
+                    Ok(SyncScanOutcome {
+                        tasks,
+                        enabled_states,
+                        skipped_files,
+                        stale_disabled_to_remove,
+                    })
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(ThkError::Process("Hash worker panicked".into())))
+                })
+                .collect()
+        });
+
+        let mut merged = SyncScanOutcome {
+            tasks: Vec::new(),
+            enabled_states: Vec::with_capacity(candidates.len()),
+            skipped_files: 0,
+            stale_disabled_to_remove: Vec::new(),
+        };
+        for part_res in chunk_results {
+            let part = part_res?;
+            merged.tasks.extend(part.tasks);
+            merged.enabled_states.extend(part.enabled_states);
+            merged.skipped_files += part.skipped_files;
+            merged
+                .stale_disabled_to_remove
+                .extend(part.stale_disabled_to_remove);
+        }
+        Ok(merged)
     })
     .await
     .map_err(|e| ThkError::Process(format!("Sync verification worker failed: {e}")))??;
-
-    for dis_path in scan_outcome.stale_disabled_to_remove {
-        let _ = remove_file_with_retry(&dis_path).await;
-    }
 
     let skipped_files = scan_outcome.skipped_files;
     let enabled_states = scan_outcome.enabled_states;
@@ -1126,11 +1218,16 @@ where
     }
 
     check_cancel(cancel.as_ref())?;
+    for dis_path in scan_outcome.stale_disabled_to_remove {
+        check_cancel(cancel.as_ref())?;
+        let _ = remove_file_with_retry(&dis_path).await;
+    }
 
     let mut removed_files = 0usize;
     let mut removed_content = Vec::new();
     for old_rel in binding.managed_files.keys() {
-        if desired_rel_set.contains(old_rel) {
+        check_cancel(cancel.as_ref())?;
+        if desired_rel_lower.contains(&old_rel.to_ascii_lowercase()) {
             continue;
         }
         let Ok(target_path) = SafePath::resolve_child(target_dir, old_rel) else {
@@ -1173,11 +1270,11 @@ where
         }
     }
 
-    let mut updated_archives = 0usize;
     let mut skipped_archives = 0usize;
     let mut new_installed_archives = BTreeMap::new();
     let mut new_installed_archive_files: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut reextracted_prefixes: Vec<String> = Vec::new();
+    let mut planned_reextract_prefixes: Vec<String> = Vec::new();
+    let mut archives_to_update: Vec<&GitModpackArchiveEntry> = Vec::new();
 
     for arch in &matching_archives {
         let expected_sha = arch.sha256.trim().to_ascii_lowercase();
@@ -1186,7 +1283,7 @@ where
             && SafePath::resolve_child(target_dir, &extract_rel)
                 .map(|p| !p.is_dir())
                 .unwrap_or(false);
-        let overlapped_by_earlier_update = reextracted_prefixes
+        let overlapped_by_earlier_update = planned_reextract_prefixes
             .iter()
             .any(|prev| archive_prefixes_overlap(prev, &extract_rel));
         let unchanged = binding
@@ -1199,34 +1296,43 @@ where
             if let Some(prev_list) = binding.installed_archive_files.get(&arch.id) {
                 new_installed_archive_files.insert(arch.id.clone(), prev_list.clone());
             }
-            continue;
+        } else {
+            planned_reextract_prefixes.push(extract_rel);
+            archives_to_update.push(arch);
         }
-        let extracted_files = download_and_extract_archive(
+    }
+
+    let updated_archives = archives_to_update.len();
+    if !archives_to_update.is_empty() {
+        let outcomes = download_and_extract_archives_ordered(
             downloader,
-            arch,
+            &archives_to_update,
             target_dir,
             cache_dir,
-            &existing_preserved_rels,
+            &existing_preserved_lower,
             cancel.clone(),
             &on_progress,
+            "Downloading Modpack Bundles",
             "Updating Modpack Bundles",
         )
         .await?;
-        reextracted_prefixes.push(extract_rel);
-        updated_archives += 1;
-        new_installed_archives.insert(arch.id.clone(), expected_sha);
-        new_installed_archive_files.insert(arch.id.clone(), extracted_files);
+        for (arch_id, expected_sha, extracted_files) in outcomes {
+            new_installed_archives.insert(arch_id.clone(), expected_sha);
+            new_installed_archive_files.insert(arch_id, extracted_files);
+        }
     }
 
-    let retained_archive_files: HashSet<&str> = new_installed_archive_files
+    let retained_archive_files_lower: HashSet<String> = new_installed_archive_files
         .values()
         .flatten()
-        .map(String::as_str)
+        .map(|s| s.to_ascii_lowercase())
         .collect();
     for old_arch_rel in binding.installed_archive_files.values().flatten() {
-        if retained_archive_files.contains(old_arch_rel.as_str())
-            || desired_rel_set.contains(old_arch_rel)
-            || existing_preserved_rels.contains(old_arch_rel)
+        check_cancel(cancel.as_ref())?;
+        let old_lower = old_arch_rel.to_ascii_lowercase();
+        if retained_archive_files_lower.contains(&old_lower)
+            || desired_rel_lower.contains(&old_lower)
+            || existing_preserved_lower.contains(&old_lower)
         {
             continue;
         }
@@ -2045,7 +2151,75 @@ mod tests {
             std::fs::read_to_string(client_dir.join("config/user_preserved.toml")).unwrap(),
             "user_value = 'customized'\n"
         );
+        assert!(
+            !synced
+                .binding
+                .installed_archive_files
+                .values()
+                .flatten()
+                .any(|p| p.eq_ignore_ascii_case("config/user_preserved.toml")),
+            "preserve_if_exists file must never be recorded as archive-owned"
+        );
         assert!(!client_dir.join("config/obsolete_in_v2.toml").exists());
+
+        // Case-only path rename on case-insensitive filesystems must NOT delete the file
+        let mod_bytes = b"case-renamed-mod-payload";
+        let mut manifest_v3 = manifest_v2.clone();
+        manifest_v3.wave = "V3".into();
+        manifest_v3.files.push(GitModpackFileEntry {
+            path: "mods/MyCoolMod.jar".into(),
+            side: GitModpackSide::Client,
+            size: mod_bytes.len() as u64,
+            sha256: sha256_bytes(mod_bytes),
+            sha1: Some(sha1_bytes(mod_bytes)),
+            sha512: None,
+            preserve_if_exists: false,
+            urls: vec![format!("{base_url}/MyCoolMod.jar")],
+        });
+        http_state
+            .routes
+            .lock()
+            .unwrap()
+            .insert("/MyCoolMod.jar".into(), mod_bytes.to_vec());
+        http_state.routes.lock().unwrap().insert(
+            "/modpack-manifest.json".into(),
+            serde_json::to_vec(&manifest_v3).unwrap(),
+        );
+        let synced_v3 =
+            sync_git_modpack(&dl, &synced.binding, &client_dir, &cache_dir, None, |_| {})
+                .await
+                .unwrap();
+        assert!(client_dir.join("mods/MyCoolMod.jar").is_file());
+
+        let mut manifest_v4 = manifest_v3.clone();
+        manifest_v4.wave = "V4".into();
+        manifest_v4.files.last_mut().unwrap().path = "mods/mycoolmod.jar".into();
+        manifest_v4.archives.clear();
+        let cmp_removed_arch =
+            compare_manifest_against_binding(&synced_v3.binding, &manifest_v4).unwrap();
+        assert!(cmp_removed_arch.updated_archives >= 2);
+        http_state.routes.lock().unwrap().insert(
+            "/modpack-manifest.json".into(),
+            serde_json::to_vec(&manifest_v4).unwrap(),
+        );
+        let synced_v4 = sync_git_modpack(
+            &dl,
+            &synced_v3.binding,
+            &client_dir,
+            &cache_dir,
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(
+            client_dir.join("mods/mycoolmod.jar").is_file()
+                || client_dir.join("mods/MyCoolMod.jar").is_file()
+        );
+        assert!(synced_v4
+            .binding
+            .managed_files
+            .contains_key("mods/mycoolmod.jar"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

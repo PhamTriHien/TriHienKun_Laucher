@@ -237,6 +237,7 @@ pub struct SkinPreviewViewport {
     back_ibuf: wgpu::Buffer,
     stage_vbuf: wgpu::Buffer,
     stage_ibuf: wgpu::Buffer,
+    stage_index_count: usize,
 
     skin_bg: wgpu::BindGroup,
     cape_bg: wgpu::BindGroup,
@@ -399,6 +400,21 @@ impl SkinPreviewViewport {
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let static_stage = build_stage_pedestal_meshes(0.0);
+        let stage_v_cnt = static_stage.vertices.len().min(MAX_STAGE_VERTICES);
+        let stage_index_count = static_stage.indices.len().min(MAX_STAGE_INDICES);
+        if stage_v_cnt > 0 && stage_index_count > 0 {
+            queue.write_buffer(
+                &stage_vbuf,
+                0,
+                bytemuck::cast_slice(&static_stage.vertices[..stage_v_cnt]),
+            );
+            queue.write_buffer(
+                &stage_ibuf,
+                0,
+                bytemuck::cast_slice(&static_stage.indices[..stage_index_count]),
+            );
+        }
 
         let default_skin = generate_default_steve_skin();
         let default_cape = generate_default_brand_cape();
@@ -451,6 +467,7 @@ impl SkinPreviewViewport {
             back_ibuf,
             stage_vbuf,
             stage_ibuf,
+            stage_index_count,
             skin_bg,
             cape_bg,
             custom_vbuf: None,
@@ -887,25 +904,10 @@ impl SkinPreviewViewport {
             (skin_i_cnt, back_i_cnt)
         };
 
-        let (stage_v_cnt, stage_i_cnt) = if self.show_stage {
-            let st = build_stage_pedestal_meshes(self.stage_time);
-            let vc = st.vertices.len().min(MAX_STAGE_VERTICES);
-            let ic = st.indices.len().min(MAX_STAGE_INDICES);
-            if vc > 0 && ic > 0 {
-                render_state.queue.write_buffer(
-                    &self.stage_vbuf,
-                    0,
-                    bytemuck::cast_slice(&st.vertices[..vc]),
-                );
-                render_state.queue.write_buffer(
-                    &self.stage_ibuf,
-                    0,
-                    bytemuck::cast_slice(&st.indices[..ic]),
-                );
-            }
-            (vc, ic)
+        let stage_i_cnt = if self.show_stage {
+            self.stage_index_count
         } else {
-            (0, 0)
+            0
         };
 
         let mut encoder =
@@ -956,7 +958,7 @@ impl SkinPreviewViewport {
             });
 
             // Pass 0: 3D Arena Pedestal & Orbiting Voxel Crystals
-            if stage_v_cnt > 0 && stage_i_cnt > 0 {
+            if stage_i_cnt > 0 {
                 rpass.set_pipeline(&self.stage_pipeline);
                 rpass.set_bind_group(0, &self.uniform_bg, &[]);
                 rpass.set_vertex_buffer(0, self.stage_vbuf.slice(..));

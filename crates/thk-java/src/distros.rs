@@ -190,6 +190,50 @@ impl Drop for TempInstallCleanupGuard {
     }
 }
 
+pub(crate) async fn acquire_runtime_install_lock(
+    dest_dir: &Path,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let key = dest_dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let mutex = {
+        let map_mutex = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    };
+    mutex.lock_owned().await
+}
+
+pub(crate) async fn find_and_probe_managed_java(
+    dir: PathBuf,
+    max_depth: usize,
+) -> Option<JavaInstallation> {
+    tokio::task::spawn_blocking(move || {
+        let bin = find_java_executable_in_dir(&dir, max_depth)?;
+        probe_java_binary(&bin, true).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+pub(crate) fn java_major_satisfies_requirement(actual_major: u32, required_major: u32) -> bool {
+    if required_major <= 8 {
+        actual_major == required_major || (required_major == 0 && actual_major == 8)
+    } else {
+        actual_major >= required_major
+    }
+}
+
 pub(crate) async fn rename_dir_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
     const MAX_ATTEMPTS: usize = 15;
     const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
@@ -234,6 +278,10 @@ where
 
     let install_folder = format!("{}-{}", pkg.distro.slug(), pkg.major_version);
     let dest_dir = SafePath::resolve_child(runtimes_dir, &install_folder)?;
+    let _install_guard = acquire_runtime_install_lock(&dest_dir).await;
+    if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        return Err(ThkError::Cancelled);
+    }
     let tmp_dir = SafePath::resolve_child(runtimes_dir, ".jre_downloads")?;
     tokio::fs::create_dir_all(&tmp_dir).await?;
 
@@ -307,13 +355,27 @@ where
         return Err(ThkError::Cancelled);
     }
 
-    let staging_bin = find_java_executable_in_dir(&staging_dir, 4).ok_or_else(|| {
-        ThkError::Java(format!(
-            "Java executable not found inside extracted {} archive",
-            pkg.distro.display_name()
-        ))
-    })?;
-    let staged_info = probe_java_binary(&staging_bin, true)?;
+    let staging_probe_dir = staging_dir.clone();
+    let distro_label = pkg.distro.display_name().to_string();
+    let (rel_bin, mut staged_info) =
+        tokio::task::spawn_blocking(move || -> ThkResult<(PathBuf, JavaInstallation)> {
+            let staging_bin =
+                find_java_executable_in_dir(&staging_probe_dir, 4).ok_or_else(|| {
+                    ThkError::Java(format!(
+                        "Java executable not found inside extracted {distro_label} archive"
+                    ))
+                })?;
+            let rel = staging_bin
+                .strip_prefix(&staging_probe_dir)
+                .map(Path::to_path_buf)
+                .map_err(|_| {
+                    ThkError::Java("Extracted Java path escaped staging directory".into())
+                })?;
+            let info = probe_java_binary(&staging_bin, true)?;
+            Ok((rel, info))
+        })
+        .await
+        .map_err(|e| ThkError::Java(format!("Java probe worker failed: {e}")))??;
     if staged_info.major_version < pkg.major_version {
         return Err(ThkError::Java(format!(
             "Extracted {} archive provides Java {}, expected Java {}+",
@@ -348,14 +410,15 @@ where
         let _ = tokio::fs::remove_dir_all(&bkp).await;
     }
 
-    let java_bin = find_java_executable_in_dir(&dest_dir, 4).ok_or_else(|| {
-        ThkError::Java(format!(
+    let java_bin = dest_dir.join(rel_bin);
+    if !java_bin.is_file() {
+        return Err(ThkError::Java(format!(
             "Java executable not found inside installed {} directory",
             pkg.distro.display_name()
-        ))
-    })?;
-
-    probe_java_binary(&java_bin, true)
+        )));
+    }
+    staged_info.path = java_bin;
+    Ok(staged_info)
 }
 
 pub(crate) async fn ensure_fallback_distro_java<F>(
@@ -370,7 +433,7 @@ where
 {
     let candidate_majors: Vec<u32> = SUPPORTED_JAVA_MAJORS
         .into_iter()
-        .filter(|&m| m >= required_major)
+        .filter(|&m| java_major_satisfies_requirement(m, required_major))
         .collect();
     if candidate_majors.is_empty() {
         return Err(ThkError::Java(format!(
@@ -681,11 +744,9 @@ where
 
     if let Some(target_major) = android_openjdk_major_for_spec(spec.major_version) {
         let managed_dir = SafePath::resolve_child(runtimes_dir, format!("openjdk-{target_major}"))?;
-        if let Some(existing_bin) = find_java_executable_in_dir(&managed_dir, 4) {
-            if let Ok(info) = probe_java_binary(&existing_bin, true) {
-                if info.major_version >= spec.major_version {
-                    return Ok(info);
-                }
+        if let Some(info) = find_and_probe_managed_java(managed_dir, 4).await {
+            if java_major_satisfies_requirement(info.major_version, spec.major_version) {
+                return Ok(info);
             }
         }
 
@@ -694,9 +755,15 @@ where
         if let Ok(Some(installed)) = tokio::task::spawn_blocking(move || {
             let list = scan_java_installations(&runtimes_owned);
             list.iter()
-                .find(|j| j.major_version == target_major && j.major_version >= req_major)
+                .find(|j| {
+                    j.major_version == target_major
+                        && java_major_satisfies_requirement(j.major_version, req_major)
+                })
                 .cloned()
-                .or_else(|| list.into_iter().find(|j| j.major_version >= req_major))
+                .or_else(|| {
+                    list.into_iter()
+                        .find(|j| java_major_satisfies_requirement(j.major_version, req_major))
+                })
         })
         .await
         {
@@ -717,7 +784,7 @@ where
     if let Ok(Some(installed)) = tokio::task::spawn_blocking(move || {
         scan_java_installations(&runtimes_owned)
             .into_iter()
-            .find(|j| j.major_version >= req_major)
+            .find(|j| java_major_satisfies_requirement(j.major_version, req_major))
     })
     .await
     {
@@ -750,11 +817,9 @@ where
 
     if let Some(target_major) = optimal_graalvm_major_for_spec(spec.major_version) {
         let managed_dir = SafePath::resolve_child(runtimes_dir, format!("graalvm-{target_major}"))?;
-        if let Some(existing_bin) = find_java_executable_in_dir(&managed_dir, 4) {
-            if let Ok(info) = probe_java_binary(&existing_bin, true) {
-                if info.major_version == target_major && info.major_version >= spec.major_version {
-                    return Ok(info);
-                }
+        if let Some(info) = find_and_probe_managed_java(managed_dir, 4).await {
+            if info.major_version == target_major && info.major_version >= spec.major_version {
+                return Ok(info);
             }
         }
 
